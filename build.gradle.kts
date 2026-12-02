@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "org.cprime"
-version = "0.7.0"
+version = "1.0.0"
 
 /**
  * IDE used to compile against. The release artifact is built against the oldest supported
@@ -130,12 +130,21 @@ intellijPlatform {
 
         changeNotes = """
             <ul>
-              <li><b>Lightweight editing</b>: change cell values, insert and delete rows and columns,
-              undo/redo and save to the same <code>.xls</code> / <code>.xlsx</code> file.</li>
-              <li>Numbers, dates and <code>TRUE</code>/<code>FALSE</code> are recognised; formulas are
-              replaced by values and are not edited in this version.</li>
-              <li>Workbook changes are recalculated and saved through Apache POI; unsupported Excel
-              features may be lost when a workbook is rewritten.</li>
+              <li><b>XLS Viewer 1.0</b>: the viewer, the lightweight editor and the workbook diff
+              in one plugin.</li>
+              <li><b>Viewer</b>: <code>.xls</code> and <code>.xlsx</code> with Excel-like fonts,
+              fills, borders, alignment, merged cells, frozen panes, row heights, column widths,
+              number formats, formulas and colored sheet tabs.</li>
+              <li><b>Diff</b>: side-by-side comparison with change markers, "Only changes" mode and
+              navigation; picked up by Show Diff, Compare with Local and Diff in Commit.</li>
+              <li><b>Editing</b>: change cell values, insert and delete rows and columns, copy and
+              paste cells with formatting, undo/redo and save to the same file. Formulas are not
+              edited; saving rewrites the workbook through Apache POI, so unsupported Excel
+              features may be lost.</li>
+              <li>Header buttons now give hover and pressed feedback, icon-only and zoom buttons are
+              square, and the header wraps on narrow editors instead of hiding actions under the
+              sheet picker.</li>
+              <li>Requires IntelliJ IDEA 2025.2 or newer.</li>
             </ul>
         """.trimIndent()
 
