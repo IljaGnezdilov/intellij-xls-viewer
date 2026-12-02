@@ -31,6 +31,14 @@ class WorkbookEncryptedException(message: String, cause: Throwable? = null) : Wo
 
 class NotAnExcelFileException(message: String, cause: Throwable? = null) : WorkbookParseException(message, cause)
 
+/**
+ * The bytes look like an Excel container but cannot be read: the file is truncated or damaged,
+ * or the IDE holds a stale copy of it after a failed save. Distinct from
+ * [NotAnExcelFileException], which means "this is not a workbook at all".
+ */
+class WorkbookDamagedException(message: String, cause: Throwable? = null) :
+    WorkbookParseException(message, cause)
+
 /** Workbook container formats we can read. The format is detected from the content, not the name. */
 internal enum class WorkbookFormat { XLS, XLSX }
 
@@ -114,8 +122,10 @@ object WorkbookParser {
                 // misleading "not an Excel file" message.
                 Ole2Kind.ENCRYPTED -> throw WorkbookEncryptedException("The workbook is password protected", e)
                 Ole2Kind.NOT_A_WORKBOOK -> throw NotAnExcelFileException("The content is not an Excel workbook", e)
-                Ole2Kind.WORKBOOK -> throw WorkbookParseException(
-                    "The workbook cannot be parsed: ${e.message ?: e.javaClass.simpleName}",
+                // The OLE2 header is there but POIFS cannot even open the container, or the
+                // Workbook stream is unreadable: damaged, truncated or a stale cached copy.
+                Ole2Kind.WORKBOOK, Ole2Kind.UNREADABLE -> throw WorkbookDamagedException(
+                    "The workbook content is damaged or incomplete",
                     e,
                 )
             }
@@ -135,14 +145,14 @@ object WorkbookParser {
             if (!hasContentTypesPart(bytes)) {
                 throw NotAnExcelFileException("The content is not an Excel workbook", e)
             }
-            throw WorkbookParseException(
-                "The workbook cannot be parsed: ${e.message ?: e.javaClass.simpleName}",
+            throw WorkbookDamagedException(
+                "The workbook content is damaged or incomplete: ${e.message ?: e.javaClass.simpleName}",
                 e,
             )
         }
     }
 
-    private enum class Ole2Kind { WORKBOOK, ENCRYPTED, NOT_A_WORKBOOK }
+    private enum class Ole2Kind { WORKBOOK, ENCRYPTED, NOT_A_WORKBOOK, UNREADABLE }
 
     /** An OOXML package always starts with the `[Content_Types].xml` part. */
     private fun hasContentTypesPart(bytes: ByteArray): Boolean = runCatching {
@@ -156,7 +166,7 @@ object WorkbookParser {
         }
     }.getOrDefault(false)
 
-    private fun ole2Kind(bytes: ByteArray): Ole2Kind = runCatching {
+    private fun ole2Kind(bytes: ByteArray): Ole2Kind = try {
         POIFSFileSystem(ByteArrayInputStream(bytes)).use { fileSystem ->
             val root = fileSystem.root
             when {
@@ -165,7 +175,11 @@ object WorkbookParser {
                 else -> Ole2Kind.NOT_A_WORKBOOK
             }
         }
-    }.getOrDefault(Ole2Kind.NOT_A_WORKBOOK)
+    } catch (_: Throwable) {
+        // The OLE2 header is valid (detectFormat said so) but the container cannot be opened:
+        // truncated or damaged, or a stale copy of a longer file kept by the IDE.
+        Ole2Kind.UNREADABLE
+    }
 
     private fun parseWorkbook(
         workbook: Workbook,

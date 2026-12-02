@@ -15,6 +15,7 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.ThrowableComputable
 import com.intellij.openapi.vfs.ReadonlyStatusHandler
+import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
@@ -38,6 +39,7 @@ import org.cprime.xlsviewer.model.SheetTab
 import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.LfsPointer
 import org.cprime.xlsviewer.parse.NotAnExcelFileException
+import org.cprime.xlsviewer.parse.WorkbookDamagedException
 import org.cprime.xlsviewer.parse.WorkbookEncryptedException
 import org.cprime.xlsviewer.parse.WorkbookParseException
 import org.cprime.xlsviewer.parse.WorkbookParser
@@ -62,6 +64,9 @@ import java.awt.event.ActionEvent
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
+import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.file.StandardOpenOption
 import java.util.Locale
 import javax.swing.AbstractAction
 import javax.swing.BorderFactory
@@ -405,13 +410,20 @@ class XlsEditorPanel(
                 indicator.isIndeterminate = true
                 val startedAt = System.nanoTime()
                 try {
-                    val bytes = ApplicationManager.getApplication()
-                        .runReadAction(Computable { file.contentsToByteArray() })
-                    source = bytes
+                    var bytes = readSource()
                     val readAt = System.nanoTime()
-                    result = WorkbookParser.open(bytes, locale) { name ->
-                        indicator.text = XlsViewerBundle.message("task.sheet", name)
+                    try {
+                        result = parseWorkbook(bytes, indicator)
+                    } catch (first: Throwable) {
+                        if (!canBeStaleCopy(first)) throw first
+                        // A failed save can leave the VFS with the new content and the old
+                        // length, so the cached copy does not parse. Drop it and retry on disk.
+                        LOG.info("XLS editor: cached copy of ${file.path} does not parse, reloading from disk")
+                        refreshFromDisk()
+                        bytes = readSource()
+                        result = parseWorkbook(bytes, indicator)
                     }
+                    source = bytes
                     val parsedAt = System.nanoTime()
                     LOG.info(
                         "XLS editor: ${file.path}, ${bytes.size} B, read ${(readAt - startedAt) / 1_000_000} ms, " +
@@ -435,6 +447,34 @@ class XlsEditorPanel(
                 }
             }
         }.queue()
+    }
+
+    private fun readSource(): ByteArray =
+        ApplicationManager.getApplication().runReadAction(Computable { file.contentsToByteArray() })
+
+    private fun parseWorkbook(bytes: ByteArray, indicator: ProgressIndicator): XlsDocument =
+        WorkbookParser.open(bytes, locale) { name ->
+            indicator.text = XlsViewerBundle.message("task.sheet", name)
+        }
+
+    /**
+     * A parse failure may come from a stale VFS copy: when a content write fails halfway, the
+     * VFS can keep the new bytes together with the previous length. Encrypted workbooks and Git
+     * LFS pointers are recognised by their content and cannot be fixed by re-reading the file.
+     */
+    private fun canBeStaleCopy(error: Throwable): Boolean =
+        error is WorkbookParseException &&
+            error !is WorkbookEncryptedException &&
+            error !is XlsLfsPointerException
+
+    /**
+     * Forces the VFS to re-read [file] from disk. A normal timestamp-based refresh can consider
+     * the file up to date, so mark it dirty first. Must not be called from a read action.
+     */
+    private fun refreshFromDisk() {
+        if (!file.isValid || !file.isInLocalFileSystem) return
+        runCatching { VfsUtil.markDirtyAndRefresh(false, false, false, file) }
+            .onFailure { LOG.info("XLS editor: cannot refresh ${file.path}: ${it.message}") }
     }
 
     private fun onDocumentLoaded(loaded: XlsDocument, bytes: ByteArray) {
@@ -509,6 +549,9 @@ class XlsEditorPanel(
 
         is WorkbookEncryptedException -> XlsViewerBundle.message("error.encrypted.title") to
             XlsViewerBundle.message("error.encrypted.text")
+
+        is WorkbookDamagedException -> XlsViewerBundle.message("error.damaged.title") to
+            XlsViewerBundle.message("error.damaged.text")
 
         is NotAnExcelFileException -> XlsViewerBundle.message("error.notExcel.title") to
             XlsViewerBundle.message("error.notExcel.text")
@@ -1106,14 +1149,45 @@ class XlsEditorPanel(
         }
     }
 
-    private fun writeBytes(bytes: ByteArray): Boolean = try {
-        ApplicationManager.getApplication().runWriteAction {
-            file.setBinaryContent(bytes)
+    private fun writeBytes(bytes: ByteArray): Boolean {
+        if (isWriteDenied()) {
+            Messages.showErrorDialog(
+                project,
+                XlsViewerBundle.message("edit.save.locked.text"),
+                XlsViewerBundle.message("edit.save.locked.title"),
+            )
+            return false
         }
-        true
-    } catch (throwable: Throwable) {
-        showEditError(throwable)
-        false
+        return try {
+            ApplicationManager.getApplication().runWriteAction {
+                file.setBinaryContent(bytes)
+            }
+            true
+        } catch (throwable: Throwable) {
+            // setBinaryContent stores the content before the disk write, so a failure can leave
+            // the VFS serving the new bytes with the old length. Drop that copy right away.
+            refreshFromDisk()
+            showEditError(throwable)
+            false
+        }
+    }
+
+    /**
+     * True when the OS refuses to open [file] for writing, e.g. because Excel or LibreOffice has
+     * it open or the file is write-protected. Opening without TRUNCATE_EXISTING does not change
+     * the file and turns a doomed [VirtualFile.setBinaryContent] - which leaves the VFS with a
+     * half-applied content write - into a plain "cannot save" message.
+     */
+    private fun isWriteDenied(): Boolean {
+        if (!file.isValid || !file.isInLocalFileSystem) return false
+        val path = runCatching { file.toNioPath() }.getOrNull() ?: return false
+        return try {
+            FileChannel.open(path, StandardOpenOption.WRITE).use { }
+            false
+        } catch (e: IOException) {
+            LOG.info("XLS editor: ${file.path} cannot be opened for writing: ${e.message}")
+            true
+        }
     }
 
     private fun reloadRequested() {

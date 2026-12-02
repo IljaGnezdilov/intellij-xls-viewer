@@ -102,6 +102,18 @@ class WorkbookParserTest {
     }
 
     @Test
+    fun `reports a truncated workbook as damaged`() {
+        val bytes = buildWorkbook()
+        val truncated = bytes.copyOf(bytes.size - 512)
+
+        val error = assertThrows(WorkbookParseException::class.java) {
+            WorkbookParser.open(truncated)
+        }
+
+        assertTrue(error is WorkbookDamagedException, "unexpected error: $error")
+    }
+
+    @Test
     fun `handles workbooks without sheets`() {
         val buffer = ByteArrayOutputStream()
         HSSFWorkbook().use { it.write(buffer) }

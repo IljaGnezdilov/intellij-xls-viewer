@@ -158,7 +158,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 120 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
+- 121 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
   (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
   `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
   containers and mixed `.xls` vs `.xlsx` comparisons.
@@ -242,6 +242,14 @@ Only when explicitly asked to release:
     prompt; the project-close path uses `VetoableProjectManagerListener`;
   - the viewer's cell editor is an overlay `JTextField` inside `XlsGridComponent`; commit it
     before sheet switches, zoom changes, saves, structural edits and undo/redo.
+  - a workbook opened in Excel/LibreOffice is locked by Windows: `setBinaryContent` fails with
+    a sharing violation *after* the VFS has already stored the new bytes, so the VFS can keep
+    serving the new content cut to the old length (POI then reports a truncated OLE2 block).
+    `XlsEditorPanel.writeBytes` first probes the file with a write-only `FileChannel` (no
+    `TRUNCATE_EXISTING`) and shows `edit.save.locked.*` instead of writing; after any failed
+    write it forces `VfsUtil.markDirtyAndRefresh`, and `load` retries once after the same
+    refresh when the cached copy does not parse. Do not remove these refreshes: without them
+    the editor cannot reopen the file until the IDE restarts.
   - copy/paste pitfalls:
     - formatting is transferred by reusing the source XF record (`WorkbookEdit.SetCellFormat`),
       which only works inside one workbook. `ClipboardBlock.workbookId` decides: a block from
