@@ -179,9 +179,10 @@ object WorkbookParser {
             else -> NoStyleColors
         }
         val styles = StyleTableBuilder(workbook, colors).build()
+        val date1904 = uses1904Dates(workbook)
         val formatter = CellTextFormatter(
             locale = locale,
-            date1904 = uses1904Dates(workbook),
+            date1904 = date1904,
         )
 
         val sheets = ArrayList<SheetModel>()
@@ -209,8 +210,23 @@ object WorkbookParser {
             }
         }
 
-        return XlsDocument(sheets, warnings)
+        return XlsDocument(
+            sheets = sheets,
+            warnings = warnings,
+            date1904 = date1904,
+            maxRows = when (format) {
+                WorkbookFormat.XLS -> MAX_ROWS_XLS
+                WorkbookFormat.XLSX -> MAX_ROWS_XLSX
+            },
+            maxCols = when (format) {
+                WorkbookFormat.XLS -> MAX_COLS_XLS
+                WorkbookFormat.XLSX -> MAX_COLS_XLSX
+            },
+        )
     }
+
+    /** Container format of already validated workbook bytes. */
+    internal fun formatOf(bytes: ByteArray): WorkbookFormat = detectFormat(bytes)
 
     private fun parseSheet(
         workbook: Workbook,
@@ -338,7 +354,12 @@ object WorkbookParser {
         } else {
             null
         }
-        return CellModel(row, col, kind, text, styleId, formula)
+        val numericValue = if (kind == CellKind.NUMBER || kind == CellKind.DATE) {
+            runCatching { cell.numericCellValue }.getOrNull()
+        } else {
+            null
+        }
+        return CellModel(row, col, kind, text, styleId, formula, numericValue = numericValue)
     }
 
     private fun columnWidthPx(sheet: Sheet, col: Int): Float {

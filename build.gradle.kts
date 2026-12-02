@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "org.cprime"
-version = "0.6.0"
+version = "0.7.0"
 
 /**
  * IDE used to compile against. The release artifact is built against the oldest supported
@@ -95,7 +95,7 @@ intellijPlatform {
         // The first sentence is what the Marketplace search card shows (about 40 characters),
         // so it must stay short and start with the value proposition.
         description = """
-            <p>Read-only XLS/XLSX viewer with workbook diff.</p>
+            <p>XLS/XLSX viewer, lightweight editor and workbook diff.</p>
             <p>Open Excel workbooks (<code>.xls</code>, Excel 97-2003, and <code>.xlsx</code>) right in the IDE and see
             them the way Excel draws them: fonts, fills, borders, alignment, text wrapping, merged cells, frozen panes,
             row heights, column widths, number formats, theme colors and colored sheet tabs.</p>
@@ -104,6 +104,15 @@ intellijPlatform {
               <li>Range selection and <code>Ctrl+C</code> as TSV, ready to paste into Excel</li>
               <li>Zoom 50-300%, gridlines toggle, IDE theme aware colors</li>
               <li>Formula results are shown, the formula itself is available in a tooltip</li>
+            </ul>
+            <p><b>Lightweight editing</b> for writable workbooks:</p>
+            <ul>
+              <li>double-click, <code>F2</code> or start typing to edit a cell value; numbers, dates and
+              <code>TRUE</code>/<code>FALSE</code> are recognised; <code>Delete</code> clears a cell</li>
+              <li>insert and delete rows and columns from the header or grid context menu</li>
+              <li><code>Ctrl+S</code> / Save All, Undo and Redo; changes are written to the same file</li>
+              <li>saving rewrites the workbook with Apache POI, so unsupported Excel features may be lost;
+              keep the file in version control or make a backup</li>
             </ul>
             <p><b>Workbook diff</b> is picked up automatically for Show Diff, Compare with Local and Diff in Commit:</p>
             <ul>
@@ -114,19 +123,19 @@ intellijPlatform {
               <li><code>Alt+Arrow</code> and <code>F7</code> / <code>Shift+F7</code> navigation between changes</li>
               <li>an <code>.xls</code> revision can be compared with an <code>.xlsx</code> one</li>
             </ul>
-            <p>Requires IntelliJ IDEA 2025.2 or newer. The plugin only reads workbooks and never modifies them.
+            <p>Requires IntelliJ IDEA 2025.2 or newer.
             Source code and issue tracker: <a href="https://github.com/IljaGnezdilov/intellij-xls-viewer">GitHub</a>.
             Licensed under MIT.</p>
         """.trimIndent()
 
         changeNotes = """
             <ul>
-              <li>Support for modern <b>.xlsx</b> workbooks in the viewer and in the diff viewer, including
-              theme colors, tinted fills and colored sheet tabs.</li>
-              <li>An <code>.xls</code> revision can be compared with an <code>.xlsx</code> one: both are rendered
-              in the same grid with the same change markers, "Only changes" mode and navigation.</li>
-              <li>Large <code>.xlsx</code> sheets are protected by a cell budget so that a badly formatted file
-              cannot exhaust the IDE heap.</li>
+              <li><b>Lightweight editing</b>: change cell values, insert and delete rows and columns,
+              undo/redo and save to the same <code>.xls</code> / <code>.xlsx</code> file.</li>
+              <li>Numbers, dates and <code>TRUE</code>/<code>FALSE</code> are recognised; formulas are
+              replaced by values and are not edited in this version.</li>
+              <li>Workbook changes are recalculated and saved through Apache POI; unsupported Excel
+              features may be lost when a workbook is rewritten.</li>
             </ul>
         """.trimIndent()
 

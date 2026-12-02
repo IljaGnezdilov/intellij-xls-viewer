@@ -88,7 +88,72 @@ class SheetModel(
 
     fun heightOf(row: Int): Float = if (isHidden(row)) 0f else rowHeights.getOrElse(row) { 17f }
 
+    /**
+     * Returns a copy of this sheet with one cell replaced. The row model is rebuilt because
+     * [RowModel] trims trailing empty cells, and the used range is kept up to date.
+     */
+    fun withCell(row: Int, col: Int, cell: CellModel?): SheetModel {
+        if (row !in 0 until rowCount || col !in 0 until colCount) return this
+        val oldRow = rows[row]
+        val oldCells = oldRow?.cells ?: EMPTY_CELLS
+        val size = maxOf(oldCells.size, col + 1)
+        val cells = arrayOfNulls<CellModel>(size)
+        oldCells.copyInto(cells, 0, 0, minOf(oldCells.size, size))
+        cells[col] = cell
+        val newRow = RowModel(
+            index = row,
+            heightPx = oldRow?.heightPx ?: rowHeights.getOrElse(row) { 17f },
+            hidden = oldRow?.hidden ?: isHidden(row),
+            cells = cells,
+        ).takeUnless { it.isEmpty }
+
+        val newRows = rows.copyOf()
+        newRows[row] = newRow
+
+        var newUsedRows = usedRows
+        var newUsedCols = usedCols
+        if (cell != null && !cell.isEmpty) {
+            newUsedRows = maxOf(newUsedRows, row + 1)
+            newUsedCols = maxOf(newUsedCols, col + 1)
+        } else if (row + 1 >= usedRows || col + 1 >= usedCols) {
+            // The edit may have removed the last value in the used range.
+            newUsedRows = 0
+            newUsedCols = 0
+            for (index in newRows.indices) {
+                val candidate = newRows[index] ?: continue
+                if (candidate.isEmpty) continue
+                newUsedRows = index + 1
+                newUsedCols = maxOf(newUsedCols, candidate.cells.size)
+            }
+        }
+
+        return SheetModel(
+            index = index,
+            name = name,
+            hidden = hidden,
+            tabColor = tabColor,
+            rowCount = rowCount,
+            colCount = colCount,
+            rows = newRows,
+            rowHeights = rowHeights,
+            colWidths = colWidths,
+            hiddenRows = hiddenRows,
+            hiddenCols = hiddenCols,
+            merged = merged,
+            freezeRows = freezeRows,
+            freezeCols = freezeCols,
+            showGridlines = showGridlines,
+            rtl = rtl,
+            styles = styles,
+            usedRows = newUsedRows,
+            usedCols = newUsedCols,
+            diff = diff,
+        )
+    }
+
     companion object {
+        private val EMPTY_CELLS = emptyArray<CellModel?>()
+
         /** Placeholder used by UI components before a real sheet is attached. */
         fun empty(): SheetModel = SheetModel(
             index = 0,
@@ -121,9 +186,22 @@ class SheetModel(
 class XlsDocument(
     val sheets: List<SheetModel>,
     val warnings: List<String> = emptyList(),
+    /** OOXML workbooks may use the 1904 date system; needed to format edited dates. */
+    val date1904: Boolean = false,
+    /** Hard limit of the container format, used to validate insert/delete operations. */
+    val maxRows: Int = 65_536,
+    val maxCols: Int = 256,
 ) {
     val firstVisibleSheet: Int
         get() = sheets.indexOfFirst { !it.hidden }.let { if (it >= 0) it else 0 }
+
+    fun replaceSheet(index: Int, sheet: SheetModel): XlsDocument = XlsDocument(
+        sheets = sheets.map { if (it.index == index) sheet else it },
+        warnings = warnings,
+        date1904 = date1904,
+        maxRows = maxRows,
+        maxCols = maxCols,
+    )
 
     companion object {
         val EMPTY = XlsDocument(emptyList())

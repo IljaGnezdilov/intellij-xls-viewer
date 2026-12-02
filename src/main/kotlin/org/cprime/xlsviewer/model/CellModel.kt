@@ -15,6 +15,13 @@ class CellModel(
     val text: String,
     val styleId: Int,
     val formula: String? = null,
+    /**
+     * Number format used only for this cell when the user entered a date into a cell whose
+     * style has no date format. `null` means "use the style's format".
+     */
+    val formatOverride: String? = null,
+    /** Raw numeric value for numeric and date cells, used to detect no-op edits. */
+    val numericValue: Double? = null,
 ) {
     val hasFormula: Boolean get() = formula != null
 

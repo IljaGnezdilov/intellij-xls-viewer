@@ -5,11 +5,12 @@
     <vendor url="https://c-prime.org" email="ilja_gnezdilov@mail.ru">c-prime</vendor>
 
     <description><![CDATA[
-        <p>Read-only XLS/XLSX viewer with workbook diff.</p>
+        <p>XLS/XLSX viewer, lightweight editor and workbook diff.</p>
         <p>Opens Excel workbooks (<code>.xls</code>, Excel 97-2003, and <code>.xlsx</code>) and renders them the way
         Excel does: fonts, fills, borders, alignment, text wrapping, merged cells, frozen panes, row heights,
-        column widths, number formats, theme colors and colored sheet tabs. Two workbooks can be compared side
-        by side with change markers, and unchanged rows and columns can be collapsed.</p>
+        column widths, number formats, theme colors and colored sheet tabs. Cell values can be edited, rows and
+        columns can be inserted or deleted, and changes are saved to the same file. Two workbooks can be compared
+        side by side with change markers, and unchanged rows and columns can be collapsed.</p>
     ]]></description>
 
     <idea-version since-build="252"/>
@@ -20,7 +21,14 @@
         <fileEditorProvider id="xls-viewer"
                             implementation="org.cprime.xlsviewer.editor.XlsFileEditorProvider"/>
         <postStartupActivity implementation="org.cprime.xlsviewer.diff.XlsDiffToolRegistrar"/>
+        <postStartupActivity implementation="org.cprime.xlsviewer.editor.XlsEditorStartup"/>
         <applicationService serviceImplementation="org.cprime.xlsviewer.XlsViewerSettings"/>
+        <virtualFilePreCloseCheck implementation="org.cprime.xlsviewer.editor.XlsFilePreCloseCheck"/>
     </extensions>
+
+    <applicationListeners>
+        <listener class="org.cprime.xlsviewer.editor.XlsSaveListener"
+                  topic="com.intellij.openapi.fileEditor.FileDocumentManagerListener"/>
+    </applicationListeners>
 </idea-plugin>
 

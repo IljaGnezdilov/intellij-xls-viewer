@@ -17,6 +17,8 @@ class XlsViewerSettings : PersistentStateComponent<XlsViewerSettings.State> {
         var onlyDiffs: Boolean = true
         var diffContext: Int = 1
         var showEmptyChanges: Boolean = false
+        /** Set after the user has acknowledged that saving rewrites the workbook with POI. */
+        var warnedAboutRewrite: Boolean = false
         var files: MutableList<FileState> = mutableListOf()
     }
 

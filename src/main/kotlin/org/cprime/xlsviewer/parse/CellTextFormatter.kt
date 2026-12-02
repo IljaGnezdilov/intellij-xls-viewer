@@ -2,7 +2,6 @@ package org.cprime.xlsviewer.parse
 
 import org.apache.poi.ss.usermodel.Cell
 import org.apache.poi.ss.usermodel.CellType
-import org.apache.poi.ss.usermodel.DataFormatter
 import org.apache.poi.ss.usermodel.DateUtil
 import org.apache.poi.ss.usermodel.FormulaError
 import org.cprime.xlsviewer.model.CellKind
@@ -17,7 +16,6 @@ internal class CellTextFormatter(
     /** OOXML workbooks may use the 1904 date system; BIFF8 almost always uses 1900. */
     private val date1904: Boolean = false,
 ) {
-    private val formatter = DataFormatter(locale)
 
     fun kind(cell: Cell): CellKind {
         val type = effectiveType(cell)
@@ -55,16 +53,7 @@ internal class CellTextFormatter(
         val style = cell.cellStyle
         val formatIndex = runCatching { style.dataFormat.toInt() }.getOrDefault(0)
         val formatString = runCatching { style.dataFormatString }.getOrNull() ?: "General"
-        return runCatching {
-            formatter.formatRawCellContents(value, formatIndex, formatString, date1904)
-        }.getOrElse { defaultNumber(value) }
-    }
-
-    private fun defaultNumber(value: Double): String {
-        if (value == value.toLong().toDouble() && kotlin.math.abs(value) < 1e15) {
-            return value.toLong().toString()
-        }
-        return java.text.NumberFormat.getInstance(locale).format(value)
+        return CellFormatting.formatNumber(value, formatIndex, formatString, date1904, locale)
     }
 
     private fun errorText(cell: Cell): String {

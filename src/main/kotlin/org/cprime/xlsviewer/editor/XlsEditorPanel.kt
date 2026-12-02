@@ -5,12 +5,16 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileEditor.FileEditorState
 import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.progress.ProcessCanceledException
 import com.intellij.openapi.progress.ProgressIndicator
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.progress.Task
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
-import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.util.Computable
+import com.intellij.openapi.util.ThrowableComputable
+import com.intellij.openapi.vfs.ReadonlyStatusHandler
+import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
@@ -18,14 +22,23 @@ import com.intellij.ui.components.JBTextArea
 import com.intellij.util.ui.JBUI
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.XlsViewerSettings
+import org.cprime.xlsviewer.edit.CellParseResult
+import org.cprime.xlsviewer.edit.CellValue
+import org.cprime.xlsviewer.edit.CellValueParser
+import org.cprime.xlsviewer.edit.EditException
+import org.cprime.xlsviewer.edit.EditSession
+import org.cprime.xlsviewer.edit.EditSession.RedoPlan
+import org.cprime.xlsviewer.edit.EditSession.UndoPlan
+import org.cprime.xlsviewer.edit.WorkbookEdit
+import org.cprime.xlsviewer.edit.WorkbookWriter
 import org.cprime.xlsviewer.model.SheetTab
 import org.cprime.xlsviewer.model.XlsDocument
+import org.cprime.xlsviewer.parse.LfsPointer
 import org.cprime.xlsviewer.parse.NotAnExcelFileException
 import org.cprime.xlsviewer.parse.WorkbookEncryptedException
-import org.cprime.xlsviewer.parse.XlsLfsPointerException
 import org.cprime.xlsviewer.parse.WorkbookParseException
 import org.cprime.xlsviewer.parse.WorkbookParser
-import org.cprime.xlsviewer.parse.LfsPointer
+import org.cprime.xlsviewer.parse.XlsLfsPointerException
 import org.cprime.xlsviewer.ui.XlsColumnHeader
 import org.cprime.xlsviewer.ui.XlsCorner
 import org.cprime.xlsviewer.ui.XlsGridComponent
@@ -44,6 +57,7 @@ import java.awt.datatransfer.StringSelection
 import java.awt.event.ActionEvent
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
+import java.awt.event.MouseEvent
 import java.util.Locale
 import javax.swing.AbstractAction
 import javax.swing.BorderFactory
@@ -51,12 +65,15 @@ import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
 import javax.swing.JComponent
+import javax.swing.JMenuItem
 import javax.swing.JPanel
+import javax.swing.JPopupMenu
 import javax.swing.JScrollPane
 import javax.swing.KeyStroke
 import javax.swing.SwingConstants
 import javax.swing.UIManager
 import javax.swing.event.ChangeListener
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -83,22 +100,69 @@ class XlsEditorPanel(
     private val errorTitle = JBLabel("")
     private val errorText = JBTextArea()
     private val copyCommandButton = JButton(XlsViewerBundle.message("error.lfs.copy"))
+    private val saveButton = JButton(XlsViewerBundle.message("toolbar.save"))
+    private val undoButton = JButton(XlsViewerBundle.message("toolbar.undo"))
+    private val redoButton = JButton(XlsViewerBundle.message("toolbar.redo"))
     private val headerSync = ChangeListener { syncHeaders() }
     private val LOG = Logger.getInstance(XlsEditorPanel::class.java)
+    private val locale = Locale.getDefault()
 
     private var document: XlsDocument? = null
+    private var editSession: EditSession? = null
+    private var loadedStamp = -1L
+    private var readOnly = false
+    private var readOnlyBecauseOfSize = false
+    private var saving = false
+    private var busy = false
+    private var lastModified = false
+    private var loadGeneration = 0
     private var zoom = 1f
     private var updatingUi = false
     private var disposed = false
     private var pendingState: XlsEditorState? = null
 
+    /** Called by [XlsFileEditor] so the platform can update the tab's modified marker. */
+    var onModifiedStateChanged: ((Boolean) -> Unit)? = null
+
+    val isModified: Boolean get() = editSession?.isModified == true
+
+    val hasPendingEdit: Boolean get() = grid.isEditing
+
+    internal fun currentSessionForTests(): EditSession? = editSession
+
+    internal fun editCellForTests(row: Int, col: Int, text: String): Boolean = commitCell(row, col, text)
+
     init {
         grid.onSelectionChanged = { updateStatus() }
+        grid.onCellEditCommitted = { row, col, text -> commitCell(row, col, text) }
+        grid.onClearSelection = { clearActiveCell() }
+        grid.onUndo = { undo() }
+        grid.onRedo = { redo() }
+        grid.onRowHeaderClick = { row ->
+            grid.selectRow(row)
+            updateStatus()
+        }
+        grid.onColumnHeaderClick = { col ->
+            grid.selectColumn(col)
+            updateStatus()
+        }
+        grid.onPopup = { row, col, event -> showCellMenu(row, col, event) }
+        rowHeader.onPopup = { row, event ->
+            grid.selectRow(row)
+            updateStatus()
+            showRowMenu(row, event)
+        }
+        columnHeader.onPopup = { col, event ->
+            grid.selectColumn(col)
+            updateStatus()
+            showColumnMenu(col, event)
+        }
         add(createToolbar(), BorderLayout.NORTH)
         add(createCards(), BorderLayout.CENTER)
         add(createTabs(), BorderLayout.SOUTH)
         installSheetShortcuts()
         applySettings()
+        updateEditActions()
         load()
     }
 
@@ -122,6 +186,18 @@ class XlsEditorPanel(
         left.add(sheetCombo)
 
         val right = JPanel(FlowLayout(FlowLayout.RIGHT, 4, 0))
+        saveButton.isFocusable = false
+        saveButton.margin = Insets(2, 8, 2, 8)
+        saveButton.addActionListener { requestSave() }
+        undoButton.isFocusable = false
+        undoButton.margin = Insets(2, 8, 2, 8)
+        undoButton.addActionListener { undo() }
+        redoButton.isFocusable = false
+        redoButton.margin = Insets(2, 8, 2, 8)
+        redoButton.addActionListener { redo() }
+        right.add(undoButton)
+        right.add(redoButton)
+        right.add(saveButton)
         right.add(createButton("\u2212") { changeZoom(-1) })
         zoomLabel.horizontalAlignment = SwingConstants.CENTER
         zoomLabel.preferredSize = Dimension(JBUI.scale(52), zoomLabel.preferredSize.height)
@@ -129,7 +205,7 @@ class XlsEditorPanel(
         right.add(createButton("+") { changeZoom(1) })
         right.add(gridlinesToggle)
         right.add(colorsToggle)
-        right.add(createButton(XlsViewerBundle.message("toolbar.reload")) { load() })
+        right.add(createButton(XlsViewerBundle.message("toolbar.reload")) { reloadRequested() })
         right.add(createButton(XlsViewerBundle.message("toolbar.openInSystem")) { openInSystem() })
 
         panel.add(left, BorderLayout.WEST)
@@ -287,9 +363,16 @@ class XlsEditorPanel(
     // ------------------------------------------------------------------ loading
 
     private fun load() {
+        val generation = ++loadGeneration
+        editSession = null
+        document = null
+        grid.editingEnabled = false
+        syncModifiedState()
+        updateEditActions()
         showCard(CARD_LOADING)
         object : Task.Backgroundable(project, XlsViewerBundle.message("task.reading"), false) {
             private var result: XlsDocument? = null
+            private var source: ByteArray? = null
             private var failure: Throwable? = null
 
             override fun run(indicator: ProgressIndicator) {
@@ -298,8 +381,9 @@ class XlsEditorPanel(
                 try {
                     val bytes = ApplicationManager.getApplication()
                         .runReadAction(Computable { file.contentsToByteArray() })
+                    source = bytes
                     val readAt = System.nanoTime()
-                    result = WorkbookParser.open(bytes, Locale.getDefault()) { name ->
+                    result = WorkbookParser.open(bytes, locale) { name ->
                         indicator.text = XlsViewerBundle.message("task.sheet", name)
                     }
                     val parsedAt = System.nanoTime()
@@ -314,11 +398,12 @@ class XlsEditorPanel(
             }
 
             override fun onSuccess() {
-                if (disposed) return
+                if (disposed || generation != loadGeneration) return
                 val loaded = result
+                val bytes = source
                 val error = failure
-                if (loaded != null) {
-                    onDocumentLoaded(loaded)
+                if (loaded != null && bytes != null) {
+                    onDocumentLoaded(loaded, bytes)
                 } else if (error != null) {
                     showError(error)
                 }
@@ -326,8 +411,14 @@ class XlsEditorPanel(
         }.queue()
     }
 
-    private fun onDocumentLoaded(loaded: XlsDocument) {
+    private fun onDocumentLoaded(loaded: XlsDocument, bytes: ByteArray) {
         document = loaded
+        editSession = EditSession(locale, bytes, loaded)
+        loadedStamp = file.modificationStamp
+        val truncated = loaded.warnings.any { it.contains("too large", ignoreCase = true) }
+        readOnlyBecauseOfSize = bytes.size > MAX_EDITABLE_BYTES || truncated
+        readOnly = !canEdit(file) || readOnlyBecauseOfSize
+        grid.editingEnabled = !readOnly
         updatingUi = true
         sheetCombo.removeAllItems()
         for (sheet in loaded.sheets) {
@@ -356,9 +447,15 @@ class XlsEditorPanel(
         )
         pendingState = null
         showCard(CARD_GRID)
+        syncModifiedState()
+        updateEditActions()
     }
 
     private fun showError(throwable: Throwable) {
+        editSession = null
+        grid.editingEnabled = false
+        readOnly = true
+        readOnlyBecauseOfSize = false
         copyCommandButton.isVisible = throwable is XlsLfsPointerException
         val (title, text) = describeError(throwable)
         LOG.warn("XLS editor error: ${throwable.message}", throwable)
@@ -366,6 +463,7 @@ class XlsEditorPanel(
         errorText.text = text
         errorText.caretPosition = 0
         showCard(CARD_ERROR)
+        updateEditActions()
     }
 
     private fun copyLfsCommand() {
@@ -393,6 +491,7 @@ class XlsEditorPanel(
     // ------------------------------------------------------------------ sheets and zoom
 
     private fun selectSheet(sheetIndex: Int, row: Int = 0, col: Int = 0) {
+        if (grid.isEditing && !grid.commitEdit()) return
         val loaded = document ?: run {
             pendingState = XlsEditorState(sheetIndex, row, col, zoom)
             return
@@ -475,8 +574,531 @@ class XlsEditorPanel(
                 }
             }
         }
+        val state = when {
+            readOnlyBecauseOfSize -> XlsViewerBundle.message("status.readOnlyLarge")
+            readOnly -> XlsViewerBundle.message("status.readOnly")
+            isModified -> XlsViewerBundle.message("status.modified")
+            else -> null
+        }
+        if (state != null) {
+            statusLabel.text = statusLabel.text + "   \u00b7   " + state
+        }
         rowHeader.repaint()
         columnHeader.repaint()
+    }
+
+    // ------------------------------------------------------------------ editing
+
+    fun commitPendingEdit() {
+        if (grid.isEditing) grid.commitEdit()
+    }
+
+    fun discardChanges() {
+        grid.cancelEdit()
+        val session = editSession ?: return
+        document = session.discardChanges()
+        refreshSheet(session)
+        syncModifiedState()
+        updateEditActions()
+        updateStatus()
+    }
+
+    fun requestSave() {
+        if (!editableNow()) return
+        if (!grid.commitEdit()) return
+        val session = editSession ?: return
+        if (!session.isModified) return
+        if (!confirmRewrite()) return
+        if (!ensureWritable()) return
+        if (!checkExternalChangeBeforeSave()) return
+
+        val source = session.baselineBytes
+        val edits = session.journalSnapshot()
+        saving = true
+        updateEditActions()
+        object : Task.Backgroundable(project, XlsViewerBundle.message("edit.save.title"), false) {
+            private var rendered: RenderedWorkbook? = null
+            private var failure: Throwable? = null
+
+            override fun run(indicator: ProgressIndicator) {
+                indicator.isIndeterminate = true
+                try {
+                    val bytes = WorkbookWriter.render(source, edits, locale)
+                    val document = runCatching { WorkbookParser.open(bytes, locale) }.getOrNull()
+                    rendered = RenderedWorkbook(bytes, document)
+                } catch (canceled: ProcessCanceledException) {
+                    throw canceled
+                } catch (throwable: Throwable) {
+                    failure = throwable
+                }
+            }
+
+            override fun onSuccess() {
+                saving = false
+                if (disposed) return
+                val result = rendered
+                if (result == null) {
+                    showEditError(failure)
+                    updateEditActions()
+                    return
+                }
+                if (!checkExternalChangeBeforeSave() || !writeBytes(result.bytes)) {
+                    updateEditActions()
+                    return
+                }
+                session.commitSave(result.bytes, result.document)
+                loadedStamp = file.modificationStamp
+                if (result.document != null) refreshSheet(session)
+                syncModifiedState()
+                updateEditActions()
+                updateStatus()
+            }
+
+            override fun onThrowable(error: Throwable) {
+                saving = false
+                if (!disposed) showEditError(error)
+                updateEditActions()
+            }
+        }.queue()
+    }
+
+    /** Synchronous save used when the tab or project is being closed. */
+    fun saveBlocking(): Boolean {
+        if (readOnly || busy || saving) return false
+        if (!grid.commitEdit()) return false
+        val session = editSession ?: return true
+        if (!session.isModified) return true
+        if (!confirmRewrite()) return false
+        if (!ensureWritable()) return false
+        if (!checkExternalChangeBeforeSave()) return false
+
+        val source = session.baselineBytes
+        val edits = session.journalSnapshot()
+        val result = try {
+            ProgressManager.getInstance().runProcessWithProgressSynchronously(
+                ThrowableComputable<RenderedWorkbook, RuntimeException> {
+                    val bytes = WorkbookWriter.render(source, edits, locale)
+                    RenderedWorkbook(bytes, runCatching { WorkbookParser.open(bytes, locale) }.getOrNull())
+                },
+                XlsViewerBundle.message("edit.save.title"),
+                false,
+                project,
+            )
+        } catch (throwable: Throwable) {
+            showEditError(throwable)
+            return false
+        }
+
+        if (!checkExternalChangeBeforeSave() || !writeBytes(result.bytes)) return false
+        session.commitSave(result.bytes, result.document)
+        loadedStamp = file.modificationStamp
+        if (result.document != null) refreshSheet(session)
+        syncModifiedState()
+        updateEditActions()
+        updateStatus()
+        return true
+    }
+
+    private fun commitCell(row: Int, col: Int, text: String): Boolean {
+        val session = editSession ?: return false
+        if (!editableNow()) return false
+        val sheet = grid.sheet ?: return false
+        val current = sheet.cell(row, col)
+        // An unchanged formula cell must not be replaced by its displayed value.
+        if (current?.formula != null && text == current.text) return true
+        val style = sheet.styles[current?.styleId ?: 0]
+        return when (val result = CellValueParser(locale).parse(text, style)) {
+            is CellParseResult.Success -> {
+                session.applyCell(sheet.index, row, col, result.value)
+                refreshSheet(session, structural = false)
+                updateAfterEdit()
+                true
+            }
+
+            CellParseResult.FormulaNotSupported -> {
+                Messages.showWarningDialog(
+                    project,
+                    XlsViewerBundle.message("edit.formula.notSupported"),
+                    XlsViewerBundle.message("edit.title"),
+                )
+                false
+            }
+        }
+    }
+
+    private fun clearActiveCell() {
+        if (!editableNow()) return
+        val session = editSession ?: return
+        val sheet = grid.sheet ?: return
+        if (sheet.cell(grid.activeRow, grid.activeCol) == null) return
+        session.applyCell(sheet.index, grid.activeRow, grid.activeCol, CellValue.Blank)
+        refreshSheet(session, structural = false)
+        updateAfterEdit()
+    }
+
+    private fun undo() {
+        if (!editableNow()) return
+        if (!grid.commitEdit()) return
+        val session = editSession ?: return
+        when (val plan = session.planUndo()) {
+            null -> return
+            is UndoPlan.Cell -> {
+                if (session.commitUndoCell(plan.entry)) {
+                    refreshSheet(session, structural = false)
+                    updateAfterEdit()
+                }
+            }
+
+            is UndoPlan.Render -> renderInBackground(
+                plan.edits,
+                XlsViewerBundle.message("edit.undo.title"),
+            ) { newDocument ->
+                session.commitUndoRender(plan.entry, newDocument)
+                refreshSheet(session)
+                updateAfterEdit()
+            }
+        }
+    }
+
+    private fun redo() {
+        if (!editableNow()) return
+        if (!grid.commitEdit()) return
+        val session = editSession ?: return
+        when (val plan = session.planRedo()) {
+            null -> return
+            is RedoPlan.Cell -> {
+                if (session.commitRedoCell(plan.entry)) {
+                    refreshSheet(session, structural = false)
+                    updateAfterEdit()
+                }
+            }
+
+            is RedoPlan.Render -> renderInBackground(
+                plan.edits,
+                XlsViewerBundle.message("edit.redo.title"),
+            ) { newDocument ->
+                session.commitRedoRender(plan.entry, newDocument)
+                refreshSheet(session)
+                updateAfterEdit()
+            }
+        }
+    }
+
+    private fun applyStructural(edit: WorkbookEdit) {
+        if (!editableNow()) return
+        if (!grid.commitEdit()) return
+        val session = editSession ?: return
+        val plan = session.planStructural(edit)
+        if (plan == null) {
+            Messages.showWarningDialog(
+                project,
+                XlsViewerBundle.message("edit.invalidChange"),
+                XlsViewerBundle.message("edit.title"),
+            )
+            return
+        }
+        renderInBackground(plan.edits, XlsViewerBundle.message("edit.update.title")) { newDocument ->
+            session.commitStructural(plan, newDocument)
+            refreshSheet(session)
+            updateAfterEdit()
+        }
+    }
+
+    private fun renderInBackground(
+        edits: List<WorkbookEdit>,
+        title: String,
+        onRendered: (XlsDocument) -> Unit,
+    ) {
+        if (!editableNow()) return
+        val session = editSession ?: return
+        val source = session.baselineBytes
+        busy = true
+        updateEditActions()
+        object : Task.Modal(project, title, false) {
+            private var rendered: XlsDocument? = null
+            private var failure: Throwable? = null
+
+            override fun run(indicator: ProgressIndicator) {
+                indicator.isIndeterminate = true
+                try {
+                    indicator.text = XlsViewerBundle.message("edit.rendering")
+                    val bytes = WorkbookWriter.render(source, edits, locale)
+                    indicator.text = XlsViewerBundle.message("edit.parsing")
+                    rendered = WorkbookParser.open(bytes, locale)
+                } catch (canceled: ProcessCanceledException) {
+                    throw canceled
+                } catch (throwable: Throwable) {
+                    failure = throwable
+                }
+            }
+
+            override fun onSuccess() {
+                busy = false
+                if (disposed) return
+                val document = rendered
+                if (document != null) onRendered(document) else showEditError(failure)
+                updateEditActions()
+            }
+
+            override fun onThrowable(error: Throwable) {
+                busy = false
+                if (!disposed) showEditError(error)
+                updateEditActions()
+            }
+        }.queue()
+    }
+
+    private fun refreshSheet(session: EditSession, structural: Boolean = true) {
+        document = session.document
+        val index = grid.sheet?.index ?: return
+        val sheet = session.document.sheets.firstOrNull { it.index == index }
+            ?: session.document.sheets.firstOrNull()
+            ?: return
+        if (!structural) {
+            grid.updateCellValues(sheet)
+            updateStatus()
+            return
+        }
+        grid.updateSheet(sheet)
+        // The preferred size of the grid changed, so the viewport extent (and the range of the
+        // scroll bars) must be recalculated as well.
+        scrollPane.revalidate()
+        rowHeader.revalidate()
+        columnHeader.revalidate()
+        corner.revalidate()
+        rowHeader.repaint()
+        columnHeader.repaint()
+        corner.repaint()
+        tabs.repaint()
+        updateStatus()
+    }
+
+    private fun updateAfterEdit() {
+        syncModifiedState()
+        updateEditActions()
+        updateStatus()
+        persist()
+    }
+
+    private fun syncModifiedState() {
+        val modified = isModified
+        if (modified != lastModified) {
+            lastModified = modified
+            onModifiedStateChanged?.invoke(modified)
+        }
+    }
+
+    private fun updateEditActions() {
+        val session = editSession
+        val editable = editableNow()
+        grid.editingEnabled = editable
+        undoButton.isEnabled = editable && session?.canUndo == true
+        redoButton.isEnabled = editable && session?.canRedo == true
+        saveButton.isEnabled = editable && session?.isModified == true
+    }
+
+    private fun editableNow(): Boolean = !readOnly && !busy && !saving && editSession != null
+
+    private fun canEdit(file: VirtualFile): Boolean =
+        file.isValid && !file.fileSystem.isReadOnly && file.isWritable
+
+    private fun confirmRewrite(): Boolean {
+        if (settings.state.warnedAboutRewrite) return true
+        val choice = Messages.showOkCancelDialog(
+            project,
+            XlsViewerBundle.message("edit.rewrite.text"),
+            XlsViewerBundle.message("edit.rewrite.title"),
+            XlsViewerBundle.message("edit.save"),
+            XlsViewerBundle.message("edit.cancel"),
+            Messages.getWarningIcon(),
+        )
+        if (choice != Messages.OK) return false
+        settings.state.warnedAboutRewrite = true
+        return true
+    }
+
+    private fun ensureWritable(): Boolean {
+        if (!file.isValid) {
+            showEditError(EditException(XlsViewerBundle.message("edit.fileMissing")))
+            return false
+        }
+        return ReadonlyStatusHandler.ensureFilesWritable(project, file)
+    }
+
+    private fun checkExternalChangeBeforeSave(): Boolean {
+        if (file.modificationStamp == loadedStamp) return true
+        val choice = Messages.showDialog(
+            project,
+            XlsViewerBundle.message("edit.external.text"),
+            XlsViewerBundle.message("edit.external.title"),
+            arrayOf(
+                XlsViewerBundle.message("edit.overwrite"),
+                XlsViewerBundle.message("edit.reload"),
+                XlsViewerBundle.message("edit.cancel"),
+            ),
+            0,
+            Messages.getWarningIcon(),
+        )
+        return when (choice) {
+            0 -> true
+            1 -> {
+                load()
+                false
+            }
+
+            else -> false
+        }
+    }
+
+    private fun writeBytes(bytes: ByteArray): Boolean = try {
+        ApplicationManager.getApplication().runWriteAction {
+            file.setBinaryContent(bytes)
+        }
+        true
+    } catch (throwable: Throwable) {
+        showEditError(throwable)
+        false
+    }
+
+    private fun reloadRequested() {
+        if (busy || saving) return
+        if (grid.isEditing && !grid.commitEdit()) return
+        if (editSession?.isModified == true) {
+            val choice = Messages.showYesNoDialog(
+                project,
+                XlsViewerBundle.message("edit.reload.discard"),
+                XlsViewerBundle.message("edit.reload.title"),
+                XlsViewerBundle.message("edit.discard"),
+                XlsViewerBundle.message("edit.cancel"),
+                Messages.getWarningIcon(),
+            )
+            if (choice != Messages.YES) return
+        }
+        load()
+    }
+
+    private fun showEditError(throwable: Throwable?) {
+        LOG.warn("XLS editor edit failed", throwable)
+        val text = throwable?.message ?: throwable?.javaClass?.simpleName
+            ?: XlsViewerBundle.message("edit.error.unknown")
+        Messages.showErrorDialog(project, text, XlsViewerBundle.message("edit.error.title"))
+    }
+
+    // ------------------------------------------------------------------ context menus
+
+    private fun showRowMenu(row: Int, event: MouseEvent) {
+        val sheet = grid.sheet ?: return
+        val maxRows = editSession?.document?.maxRows ?: Int.MAX_VALUE
+        val menu = JPopupMenu()
+        val above = menuItem("edit.menu.insertRowAbove") {
+            applyStructural(WorkbookEdit.InsertRows(sheet.index, row, 1))
+        }
+        val below = menuItem("edit.menu.insertRowBelow") {
+            applyStructural(WorkbookEdit.InsertRows(sheet.index, min(row + 1, maxRows - 1), 1))
+        }
+        below.isEnabled = editableNow() && row + 1 < maxRows
+        above.isEnabled = editableNow()
+        menu.add(above)
+        menu.add(below)
+        menu.addSeparator()
+        val delete = menuItem("edit.menu.deleteRows") { deleteSelectedRows() }
+        delete.isEnabled = editableNow()
+        menu.add(delete)
+        menu.show(event.component, event.x, event.y)
+    }
+
+    private fun showColumnMenu(col: Int, event: MouseEvent) {
+        val sheet = grid.sheet ?: return
+        val maxCols = editSession?.document?.maxCols ?: Int.MAX_VALUE
+        val menu = JPopupMenu()
+        val left = menuItem("edit.menu.insertColumnLeft") {
+            applyStructural(WorkbookEdit.InsertColumns(sheet.index, col, 1))
+        }
+        val right = menuItem("edit.menu.insertColumnRight") {
+            applyStructural(WorkbookEdit.InsertColumns(sheet.index, min(col + 1, maxCols - 1), 1))
+        }
+        left.isEnabled = editableNow()
+        right.isEnabled = editableNow() && col + 1 < maxCols
+        menu.add(left)
+        menu.add(right)
+        menu.addSeparator()
+        val delete = menuItem("edit.menu.deleteColumns") { deleteSelectedColumns() }
+        delete.isEnabled = editableNow()
+        menu.add(delete)
+        menu.show(event.component, event.x, event.y)
+    }
+
+    private fun showCellMenu(row: Int, col: Int, event: MouseEvent) {
+        val sheet = grid.sheet ?: return
+        val maxRows = editSession?.document?.maxRows ?: Int.MAX_VALUE
+        val maxCols = editSession?.document?.maxCols ?: Int.MAX_VALUE
+        val menu = JPopupMenu()
+        val editCell = menuItem("edit.menu.editCell") { grid.beginEdit(row, col) }
+        editCell.isEnabled = editableNow()
+        menu.add(editCell)
+        val clear = menuItem("edit.menu.clear") { clearActiveCell() }
+        clear.isEnabled = editableNow()
+        menu.add(clear)
+        menu.addSeparator()
+
+        val rowAbove = menuItem("edit.menu.insertRowAbove") {
+            applyStructural(WorkbookEdit.InsertRows(sheet.index, row, 1))
+        }
+        val rowBelow = menuItem("edit.menu.insertRowBelow") {
+            applyStructural(WorkbookEdit.InsertRows(sheet.index, min(row + 1, maxRows - 1), 1))
+        }
+        rowAbove.isEnabled = editableNow()
+        rowBelow.isEnabled = editableNow() && row + 1 < maxRows
+        menu.add(rowAbove)
+        menu.add(rowBelow)
+        val deleteRows = menuItem("edit.menu.deleteRows") { deleteSelectedRows() }
+        deleteRows.isEnabled = editableNow()
+        menu.add(deleteRows)
+        menu.addSeparator()
+
+        val colLeft = menuItem("edit.menu.insertColumnLeft") {
+            applyStructural(WorkbookEdit.InsertColumns(sheet.index, col, 1))
+        }
+        val colRight = menuItem("edit.menu.insertColumnRight") {
+            applyStructural(WorkbookEdit.InsertColumns(sheet.index, min(col + 1, maxCols - 1), 1))
+        }
+        colLeft.isEnabled = editableNow()
+        colRight.isEnabled = editableNow() && col + 1 < maxCols
+        menu.add(colLeft)
+        menu.add(colRight)
+        val deleteCols = menuItem("edit.menu.deleteColumns") { deleteSelectedColumns() }
+        deleteCols.isEnabled = editableNow()
+        menu.add(deleteCols)
+        menu.addSeparator()
+
+        val undoItem = menuItem("toolbar.undo") { undo() }
+        undoItem.isEnabled = editableNow() && editSession?.canUndo == true
+        val redoItem = menuItem("toolbar.redo") { redo() }
+        redoItem.isEnabled = editableNow() && editSession?.canRedo == true
+        val saveItem = menuItem("toolbar.save") { requestSave() }
+        saveItem.isEnabled = editableNow() && editSession?.isModified == true
+        menu.add(undoItem)
+        menu.add(redoItem)
+        menu.add(saveItem)
+        menu.show(event.component, event.x, event.y)
+    }
+
+    private fun deleteSelectedRows() {
+        val sheet = grid.sheet ?: return
+        val selection = grid.selection
+        applyStructural(WorkbookEdit.DeleteRows(sheet.index, selection.startRow, selection.rowCount))
+    }
+
+    private fun deleteSelectedColumns() {
+        val sheet = grid.sheet ?: return
+        val selection = grid.selection
+        applyStructural(WorkbookEdit.DeleteColumns(sheet.index, selection.startCol, selection.colCount))
+    }
+
+    private fun menuItem(key: String, action: () -> Unit): JMenuItem {
+        val item = JMenuItem(XlsViewerBundle.message(key))
+        item.addActionListener { action() }
+        return item
     }
 
     private fun persist() {
@@ -499,6 +1121,7 @@ class XlsEditorPanel(
     }
 
     private fun openInSystem() {
+        if (grid.isEditing && !grid.commitEdit()) return
         try {
             java.awt.Desktop.getDesktop().open(java.io.File(file.path))
         } catch (throwable: Exception) {
@@ -515,7 +1138,19 @@ class XlsEditorPanel(
         persist()
         scrollPane.viewport.removeChangeListener(headerSync)
         grid.onSelectionChanged = null
+        grid.onCellEditCommitted = null
+        grid.onClearSelection = null
+        grid.onUndo = null
+        grid.onRedo = null
+        grid.onRowHeaderClick = null
+        grid.onColumnHeaderClick = null
+        grid.onPopup = null
+        rowHeader.onPopup = null
+        columnHeader.onPopup = null
+        onModifiedStateChanged = null
     }
+
+    private data class RenderedWorkbook(val bytes: ByteArray, val document: XlsDocument?)
 
     private data class SheetItem(val index: Int, val name: String, val hidden: Boolean) {
         override fun toString(): String =
@@ -529,6 +1164,8 @@ class XlsEditorPanel(
 
         const val MIN_ZOOM = 0.5f
         const val MAX_ZOOM = 3f
+        /** POI rewrites the whole workbook on save, so very large files are opened read-only. */
+        const val MAX_EDITABLE_BYTES = 50L * 1024 * 1024
 
         val ZOOM_LEVELS = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
     }

@@ -6,11 +6,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 Plugin for IntelliJ IDEA **2025.2+ (build 252)**: views Excel workbooks —
-legacy `.xls` (BIFF8) and modern `.xlsx` — and renders the formatting the way
-Excel shows it, and compares two workbooks in a diff view (including from Git)
-in the same grid, markers and "Only changes" mode.
+legacy `.xls` (BIFF8) and modern `.xlsx` — renders the formatting the way Excel
+shows it, provides lightweight editing of cell values and rows/columns, and
+compares two workbooks in a diff view (including from Git) in the same grid,
+markers and "Only changes" mode.
 
-The plugin only reads files and never modifies them.
+Saving an edited workbook rewrites it with Apache POI, so keep important files
+in version control or make a backup before saving.
 
 ![Workbook viewer](docs/viewer.png)
 
@@ -68,8 +70,30 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
 - "Reload" and "Open in System" buttons;
 - clear messages for password-protected files and unsupported formats.
 
-`.xlsx` files additionally use theme colors and tints from the workbook theme,
+`.xlsx` files additionally use colors and tints from the workbook theme,
 inline and shared strings, and the 1904 date system.
+
+## Editing
+
+Writable workbooks open with editing enabled:
+
+- double-click a cell, press `F2`, or just start typing to edit its value;
+- `Enter` commits and moves down, `Tab` commits and moves right, `Esc` cancels,
+  clicking another cell commits;
+- `Delete` / `Backspace` clears the active cell;
+- numbers, dates and `TRUE`/`FALSE` are recognised. A leading apostrophe forces
+  text (for example `'=1+1`), and a value starting with `=` is rejected because
+  formula editing is not supported yet;
+- right-click a row or column header (or the grid) to insert a row above/below,
+  insert a column left/right, or delete the selected rows/columns;
+- `Ctrl+S` / Save All saves the workbook, `Ctrl+Z` / `Ctrl+Y` undo and redo.
+  Closing a tab or the project with unsaved changes asks Save / Discard / Cancel.
+
+Edits are applied to an in-memory journal. Saving replays the journal on the
+original bytes with Apache POI, so formulas, merged cells, hyperlinks, conditional
+formatting and untouched workbook parts are handled by the same library that
+reads them. Rows and columns are re-parsed after each structural change, so the
+grid matches the bytes that will be written.
 
 ## Workbook diff (v2)
 
@@ -148,14 +172,24 @@ git lfs pull
 
 - formats: `.xls` (BIFF8) and `.xlsx`; `.xlsm`, `.xltx`, `.xlsb` and `.ods` are
   not claimed by the editor or the diff tool;
-- read-only, no editing;
+- editing covers cell values and row/column insertion/deletion only: cell and
+  sheet formatting, formulas, copy/paste, sheet management and comments cannot
+  be edited;
+- saving rewrites the whole workbook with Apache POI. Unsupported Excel features
+  may be lost; keep the file in version control or make a backup;
+- data validation ranges, table ranges, named ranges and some other advanced
+  ranges may not follow inserted/deleted rows and columns; formulas are
+  recalculated on save where POI supports them, otherwise Excel recalculates
+  them on open;
+- read-only files, workbooks larger than 50 MiB and workbooks truncated by the five-million-cell
+  budget open in view-only mode;
 - not supported: charts, images, comments, conditional formatting, autofilter,
   row/column grouping, hyperlinks, formatting of individual characters inside a
   cell (rich text), password-protected workbooks;
 - sheet tab colors are only available for `.xlsx` (Apache POI does not expose
   them for HSSF sheets);
-- formula values come from the workbook cache; formulas are never recalculated,
-  so a file saved without cached results shows empty formula cells;
+- formula values come from the workbook cache before a save; saving recalculates
+  formulas where POI can, and Excel recalculates the rest on open;
 - the diff takes the used range of a sheet into account; "empty" trailing rows
   and columns do not participate in the diff;
 - a workbook with more than five million materialized cells is truncated (a

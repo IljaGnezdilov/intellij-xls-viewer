@@ -61,6 +61,8 @@ internal class StyleTableBuilder(
             wrap = runCatching { style.wrapText }.getOrDefault(false),
             shrinkToFit = runCatching { style.shrinkToFit }.getOrDefault(false),
             rotation = normalizeRotation(runCatching { style.rotation.toInt() }.getOrDefault(0)),
+            dataFormatIndex = runCatching { style.dataFormat.toInt() }.getOrDefault(0),
+            dataFormat = runCatching { style.dataFormatString }.getOrDefault("General"),
         )
     }
 

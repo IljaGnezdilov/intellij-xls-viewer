@@ -26,12 +26,17 @@ import java.awt.Rectangle
 import java.awt.RenderingHints
 import java.awt.datatransfer.StringSelection
 import java.awt.event.ActionEvent
+import java.awt.event.FocusAdapter
+import java.awt.event.FocusEvent
+import java.awt.event.KeyAdapter
 import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.event.MouseMotionAdapter
 import javax.swing.AbstractAction
+import javax.swing.BorderFactory
 import javax.swing.JComponent
+import javax.swing.JTextField
 import javax.swing.KeyStroke
 import javax.swing.Scrollable
 import javax.swing.SwingConstants
@@ -80,6 +85,27 @@ class XlsGridComponent : JComponent(), Scrollable {
     var onRowHeaderClick: ((Int) -> Unit)? = null
     var onColumnHeaderClick: ((Int) -> Unit)? = null
 
+    /** Context-menu callback for the grid body. */
+    var onPopup: ((row: Int, col: Int, event: MouseEvent) -> Unit)? = null
+
+    /** Editing is enabled only for writable workbooks in the normal viewer (not in the diff). */
+    var editingEnabled: Boolean = false
+        set(value) {
+            field = value
+            if (!value) cancelEdit()
+            repaint()
+        }
+
+    /**
+     * Called when the in-place editor is committed. Returning `false` keeps the editor open,
+     * which is used for unsupported input such as a formula.
+     */
+    var onCellEditCommitted: ((row: Int, col: Int, text: String) -> Boolean)? = null
+
+    var onClearSelection: (() -> Unit)? = null
+    var onUndo: (() -> Unit)? = null
+    var onRedo: (() -> Unit)? = null
+
     /** When set, overrides the workbook "show gridlines" flag. */
     var gridlinesOverride: Boolean? = null
         set(value) {
@@ -91,10 +117,18 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     private val fontCache = HashMap<FontKey, Font>()
 
+    private val cellEditor = JTextField()
+    private var editRow = -1
+    private var editCol = -1
+    private var committing = false
+
+    val isEditing: Boolean get() = cellEditor.isVisible
+
     init {
         isOpaque = true
         isFocusable = true
         ToolTipManager.sharedInstance().registerComponent(this)
+        installCellEditor()
 
         bindKey(KeyEvent.VK_DOWN, 0) { move(1, 0, false) }
         bindKey(KeyEvent.VK_UP, 0) { move(-1, 0, false) }
@@ -109,10 +143,34 @@ class XlsGridComponent : JComponent(), Scrollable {
         bindKey(KeyEvent.VK_ENTER, 0) { move(1, 0, false) }
         bindKey(KeyEvent.VK_TAB, 0) { move(0, 1, false) }
         bindKey(KeyEvent.VK_C, KeyEvent.CTRL_DOWN_MASK) { copySelection() }
+        bindKey(KeyEvent.VK_F2, 0) { beginEdit(activeRow, activeCol, selectAll = true) }
+        bindKey(KeyEvent.VK_DELETE, 0) { if (!isEditing) onClearSelection?.invoke() }
+        bindKey(KeyEvent.VK_BACK_SPACE, 0) { if (!isEditing) onClearSelection?.invoke() }
+        bindKey(KeyEvent.VK_Z, KeyEvent.CTRL_DOWN_MASK) { if (!isEditing) onUndo?.invoke() }
+        bindKey(KeyEvent.VK_Y, KeyEvent.CTRL_DOWN_MASK) { if (!isEditing) onRedo?.invoke() }
+        bindKey(KeyEvent.VK_Z, KeyEvent.CTRL_DOWN_MASK or KeyEvent.SHIFT_DOWN_MASK) {
+            if (!isEditing) onRedo?.invoke()
+        }
 
-        addMouseListener(object : MouseAdapter() {            override fun mousePressed(event: MouseEvent) {
+        addKeyListener(object : KeyAdapter() {
+            override fun keyTyped(event: KeyEvent) {
+                if (!editingEnabled || isEditing) return
+                if (event.isControlDown || event.isAltDown || event.isMetaDown) return
+                val char = event.keyChar
+                if (char.isISOControl()) return
+                beginEdit(activeRow, activeCol, initialText = char.toString(), selectAll = false)
+            }
+        })
+
+        addMouseListener(object : MouseAdapter() {
+            override fun mousePressed(event: MouseEvent) {
+                if (event.isPopupTrigger) {
+                    showPopup(event)
+                    return
+                }
                 if (!SwingUtilities.isLeftMouseButton(event) && !SwingUtilities.isRightMouseButton(event)) return
                 requestFocusInWindow()
+                if (isEditing && !commitEdit()) return
                 val cell = cellAt(event.x, event.y) ?: return
                 val region = sheet?.anchorOf(cell.first, cell.second) ?: return
                 if (event.isShiftDown && SwingUtilities.isLeftMouseButton(event)) {
@@ -127,12 +185,20 @@ class XlsGridComponent : JComponent(), Scrollable {
 
             override fun mouseReleased(event: MouseEvent) {
                 dragging = false
+                if (event.isPopupTrigger) showPopup(event)
+            }
+
+            override fun mouseClicked(event: MouseEvent) {
+                if (!SwingUtilities.isLeftMouseButton(event) || event.clickCount != 2) return
+                if (!editingEnabled || isEditing) return
+                val cell = cellAt(event.x, event.y) ?: return
+                beginEdit(cell.first, cell.second, selectAll = true)
             }
         })
 
         addMouseMotionListener(object : MouseMotionAdapter() {
             override fun mouseDragged(event: MouseEvent) {
-                if (!dragging) return
+                if (!dragging || isEditing) return
                 val cell = cellAt(event.x, event.y) ?: return
                 val region = sheet?.anchorOf(cell.first, cell.second) ?: return
                 selectRange(anchorRow, anchorCol, region.startRow, region.startCol, true)
@@ -140,7 +206,46 @@ class XlsGridComponent : JComponent(), Scrollable {
         })
     }
 
+    private fun showPopup(event: MouseEvent) {
+        val cell = cellAt(event.x, event.y) ?: return
+        requestFocusInWindow()
+        if (isEditing && !commitEdit()) return
+        val region = sheet?.anchorOf(cell.first, cell.second) ?: return
+        anchorRow = region.startRow
+        anchorCol = region.startCol
+        selectRange(anchorRow, anchorCol, region.startRow, region.startCol, false)
+        onPopup?.invoke(region.startRow, region.startCol, event)
+    }
+
+    private fun installCellEditor() {
+        cellEditor.isVisible = false
+        cellEditor.focusTraversalKeysEnabled = false
+        cellEditor.addActionListener { commitEditAndMove(1, 0) }
+        cellEditor.addFocusListener(object : FocusAdapter() {
+            override fun focusLost(event: FocusEvent) {
+                if (!committing && cellEditor.isVisible) commitEdit()
+            }
+        })
+        cellEditor.inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_TAB, 0), "xls-editor-tab")
+        cellEditor.actionMap.put("xls-editor-tab", object : AbstractAction() {
+            override fun actionPerformed(event: ActionEvent) = commitEditAndMove(0, 1)
+        })
+        cellEditor.inputMap.put(
+            KeyStroke.getKeyStroke(KeyEvent.VK_TAB, KeyEvent.SHIFT_DOWN_MASK),
+            "xls-editor-shift-tab",
+        )
+        cellEditor.actionMap.put("xls-editor-shift-tab", object : AbstractAction() {
+            override fun actionPerformed(event: ActionEvent) = commitEditAndMove(0, -1)
+        })
+        cellEditor.inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "xls-editor-cancel")
+        cellEditor.actionMap.put("xls-editor-cancel", object : AbstractAction() {
+            override fun actionPerformed(event: ActionEvent) = cancelEdit()
+        })
+        add(cellEditor)
+    }
+
     fun setSheet(sheet: SheetModel, zoom: Float) {
+        cancelEdit()
         this.sheet = sheet
         this.zoom = zoom
         fontCache.clear()
@@ -154,8 +259,37 @@ class XlsGridComponent : JComponent(), Scrollable {
         repaint()
     }
 
+    /** Replaces the sheet after an edit while keeping the active cell and scroll position. */
+    fun updateSheet(newSheet: SheetModel) {
+        cancelEdit()
+        this.sheet = newSheet
+        fontCache.clear()
+        rebuildGeometry()
+        val row = activeRow.coerceIn(0, newSheet.rowCount - 1)
+        val col = activeCol.coerceIn(0, newSheet.colCount - 1)
+        val region = newSheet.regionAt(row, col)
+        activeRow = region?.startRow ?: row
+        activeCol = region?.startCol ?: col
+        anchorRow = activeRow
+        anchorCol = activeCol
+        selection = region ?: CellRange.single(activeRow, activeCol)
+        onSelectionChanged?.invoke(selection)
+        revalidate()
+        repaint()
+    }
+
+    /**
+     * Replaces cell contents without rebuilding geometry. Only valid for edits that do not
+     * change row/column counts, widths, heights, hidden flags or freeze panes.
+     */
+    fun updateCellValues(newSheet: SheetModel) {
+        this.sheet = newSheet
+        repaint()
+    }
+
     fun setZoom(zoom: Float) {
         if (this.zoom == zoom) return
+        if (isEditing) commitEdit()
         this.zoom = zoom
         fontCache.clear()
         rebuildGeometry()
@@ -183,6 +317,108 @@ class XlsGridComponent : JComponent(), Scrollable {
         selection = region
         notifySelection(true)
         scrollToActive()
+    }
+
+    fun selectRow(row: Int) {
+        if (isEditing && !commitEdit()) return
+        val sheet = sheet ?: return
+        val index = row.coerceIn(0, sheet.rowCount - 1)
+        anchorRow = index
+        anchorCol = 0
+        activeRow = index
+        activeCol = 0
+        selection = CellRange(index, 0, index, sheet.colCount - 1)
+        notifySelection(true)
+        requestFocusInWindow()
+    }
+
+    fun selectColumn(col: Int) {
+        if (isEditing && !commitEdit()) return
+        val sheet = sheet ?: return
+        val index = col.coerceIn(0, sheet.colCount - 1)
+        activeCol = index
+        activeRow = activeRow.coerceIn(0, sheet.rowCount - 1)
+        anchorRow = activeRow
+        anchorCol = index
+        selection = CellRange(0, index, sheet.rowCount - 1, index)
+        notifySelection(true)
+        requestFocusInWindow()
+    }
+
+    // ------------------------------------------------------------------ in-place editing
+
+    fun beginEdit(row: Int, col: Int, initialText: String? = null, selectAll: Boolean = true) {
+        if (!editingEnabled) return
+        if (isEditing && !commitEdit()) return
+        val sheet = sheet ?: return
+        val region = sheet.anchorOf(
+            row.coerceIn(0, sheet.rowCount - 1),
+            col.coerceIn(0, sheet.colCount - 1),
+        )
+        val rect = geometry.rectOf(region.startRow, region.startCol, region.endRow, region.endCol)
+        if (rect.width <= 0 || rect.height <= 0) return
+        val cell = sheet.cell(region.startRow, region.startCol)
+        val style = sheet.styles[cell?.styleId ?: 0]
+        editRow = region.startRow
+        editCol = region.startCol
+        cellEditor.font = fontFor(style.font)
+        cellEditor.horizontalAlignment = when (effectiveAlign(style, cell?.kind ?: CellKind.TEXT)) {
+            HAlign.RIGHT -> SwingConstants.RIGHT
+            HAlign.CENTER, HAlign.CENTER_ACROSS -> SwingConstants.CENTER
+            else -> SwingConstants.LEFT
+        }
+        cellEditor.background = theme.sheetBackground
+        cellEditor.foreground = theme.textColor(style)
+        cellEditor.caretColor = theme.textColor(style)
+        cellEditor.border = BorderFactory.createLineBorder(theme.activeCellOutline, 1)
+        cellEditor.text = initialText ?: cell?.text ?: ""
+        cellEditor.setBounds(rect.x, rect.y, max(rect.width, 1), max(rect.height, 1))
+        scrollRectToVisible(Rectangle(rect.x, rect.y, max(rect.width, 1), max(rect.height, 1)))
+        cellEditor.isVisible = true
+        if (selectAll) cellEditor.selectAll() else cellEditor.caretPosition = cellEditor.text.length
+        cellEditor.requestFocusInWindow()
+        revalidate()
+        repaint()
+    }
+
+    /** Commits the editor. Returns false when the owner rejected the input and the editor stays open. */
+    fun commitEdit(): Boolean {
+        if (!isEditing) return true
+        committing = true
+        val row = editRow
+        val col = editCol
+        val text = cellEditor.text
+        val accepted = onCellEditCommitted?.invoke(row, col, text) ?: true
+        if (!accepted) {
+            committing = false
+            cellEditor.requestFocusInWindow()
+            return false
+        }
+        hideEditor()
+        committing = false
+        return true
+    }
+
+    fun commitEditAndMove(deltaRow: Int, deltaCol: Int) {
+        if (!commitEdit()) return
+        move(deltaRow, deltaCol, false)
+        requestFocusInWindow()
+    }
+
+    fun cancelEdit() {
+        if (!isEditing) return
+        committing = true
+        hideEditor()
+        committing = false
+        requestFocusInWindow()
+    }
+
+    private fun hideEditor() {
+        cellEditor.isVisible = false
+        editRow = -1
+        editCol = -1
+        revalidate()
+        repaint()
     }
 
     private fun rebuildGeometry() {
@@ -496,7 +732,9 @@ class XlsGridComponent : JComponent(), Scrollable {
 
         if (style.borders.visible) paintBorders(g2, rect, style.borders)
 
-        if (cell != null && cell.text.isNotEmpty()) {
+        if (cell != null && cell.text.isNotEmpty() &&
+            !(isEditing && row == editRow && col == editCol)
+        ) {
             paintText(g2, cell, style, rect)
         }
 

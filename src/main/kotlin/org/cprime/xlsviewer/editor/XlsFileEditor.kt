@@ -15,12 +15,21 @@ import javax.swing.JComponent
  * Read-only spreadsheet editor for a single `.xls` or `.xlsx` file.
  */
 class XlsFileEditor(
-    project: Project,
+    val project: Project,
     private val file: VirtualFile,
 ) : UserDataHolderBase(), FileEditor, DumbAware {
 
     private val panel = XlsEditorPanel(project, file)
     private val listeners = PropertyChangeSupport(this)
+    private var modified = false
+
+    init {
+        panel.onModifiedStateChanged = { isModified ->
+            val previous = modified
+            modified = isModified
+            listeners.firePropertyChange(FileEditor.getPropModified(), previous, isModified)
+        }
+    }
 
     override fun getComponent(): JComponent = panel
 
@@ -34,9 +43,20 @@ class XlsFileEditor(
 
     override fun setState(state: FileEditorState) = panel.restoreState(state)
 
-    override fun isModified(): Boolean = false
+    override fun isModified(): Boolean = modified
 
     override fun isValid(): Boolean = file.isValid
+
+    val hasPendingEdit: Boolean get() = panel.hasPendingEdit
+
+    /** Commits the active cell editor, so Save All sees the latest value. */
+    fun commitPendingEdit() = panel.commitPendingEdit()
+
+    fun requestSave() = panel.requestSave()
+
+    fun saveBlocking(): Boolean = panel.saveBlocking()
+
+    fun discardChanges() = panel.discardChanges()
 
     override fun addPropertyChangeListener(listener: PropertyChangeListener) {
         listeners.addPropertyChangeListener(listener)

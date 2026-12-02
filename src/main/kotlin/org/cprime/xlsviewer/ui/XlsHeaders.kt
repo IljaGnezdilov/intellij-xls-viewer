@@ -18,12 +18,23 @@ import kotlin.math.min
 /** Row numbers on the left of the grid, with frozen rows pinned to the top. */
 class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
 
+    var onPopup: ((row: Int, event: MouseEvent) -> Unit)? = null
+
     init {
         isOpaque = false
         addMouseListener(object : MouseAdapter() {
             override fun mousePressed(event: MouseEvent) {
+                val row = grid.rowAtViewportY(event.y)
+                if (event.isPopupTrigger) {
+                    onPopup?.invoke(row, event)
+                    return
+                }
                 if (!SwingUtilities.isLeftMouseButton(event)) return
-                grid.onRowHeaderClick?.invoke(grid.rowAtViewportY(event.y))
+                grid.onRowHeaderClick?.invoke(row)
+            }
+
+            override fun mouseReleased(event: MouseEvent) {
+                if (event.isPopupTrigger) onPopup?.invoke(grid.rowAtViewportY(event.y), event)
             }
         })
     }
@@ -126,12 +137,23 @@ private fun drawDot(g2: Graphics2D, centerX: Int, centerY: Int, diameter: Int, c
 /** Column letters (A, B, ... AA) above the grid, with frozen columns pinned to the left. */
 class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
 
+    var onPopup: ((col: Int, event: MouseEvent) -> Unit)? = null
+
     init {
         isOpaque = false
         addMouseListener(object : MouseAdapter() {
             override fun mousePressed(event: MouseEvent) {
+                val col = grid.colAtViewportX(event.x)
+                if (event.isPopupTrigger) {
+                    onPopup?.invoke(col, event)
+                    return
+                }
                 if (!SwingUtilities.isLeftMouseButton(event)) return
-                grid.onColumnHeaderClick?.invoke(grid.colAtViewportX(event.x))
+                grid.onColumnHeaderClick?.invoke(col)
+            }
+
+            override fun mouseReleased(event: MouseEvent) {
+                if (event.isPopupTrigger) onPopup?.invoke(grid.colAtViewportX(event.x), event)
             }
         })
     }

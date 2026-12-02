@@ -6,15 +6,26 @@ build, change and ship the plugin without breaking it.
 
 ## Project
 
-IntelliJ IDEA plugin **XLS Viewer** (`org.cprime.xlsviewer`, group `org.cprime`): a read-only
-viewer for Excel workbooks - legacy `.xls` (BIFF8) and modern `.xlsx` (OOXML) - plus a
-two-workbook diff that is picked up by the platform diff view for Git and file comparisons.
-One artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2026.3
-and newer.
+IntelliJ IDEA plugin **XLS Viewer** (`org.cprime.xlsviewer`, group `org.cprime`): a viewer for
+Excel workbooks - legacy `.xls` (BIFF8) and modern `.xlsx` (OOXML) - with lightweight editing of
+cell values and rows/columns, plus a two-workbook diff that is picked up by the platform diff
+view for Git and file comparisons. One artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`),
+i.e. 2025.2 through 2026.3 and newer.
 
 ## Non-negotiable constraints
 
-- The plugin is **read-only**. Never add code that writes or modifies workbooks.
+- **Editing is deliberately narrow**: cell values (text, number, date, boolean), and inserting
+  or deleting rows/columns. Do not add formatting, formula editing, sheet management or
+  copy/paste without revisiting the journal/save design.
+- **All saves go through `edit.WorkbookWriter`**: it replays the `EditSession` journal on the
+  original bytes with POI. Never write a workbook by serialising `SheetModel`, and never write
+  a file directly to the `VirtualFile` outside `XlsEditorPanel.writeBytes` (write action,
+  read-only check, external-change check).
+- **The diff viewer stays read-only.** `XlsGridComponent.editingEnabled` is false in
+  `XlsDiffPanel`; keep it that way.
+- **Saving is lossy by nature**: POI rewrites the workbook. Keep the first-save warning, the
+  50 MiB editable limit, formula recalculation and the "reparse after structural edit" pipeline
+  intact. Any change that silently alters unrelated workbook parts is a bug.
 - **No internal platform API.** `verifyPlugin` fails on `INTERNAL_API_USAGES`, and the
   Marketplace review rejects such builds. The diff tool is registered programmatically by
   `XlsDiffToolRegistrar`; do not reintroduce `com.intellij.diff.impl.DiffToolSubstitutor`
@@ -85,14 +96,18 @@ parse/   WorkbookParser      content sniffing: BIFF8 (HSSF) or OOXML (XSSF) -> i
          LfsPointer           Git LFS pointer detection for diff sides
 model/   XlsDocument, SheetModel, CellModel, CellStyleModel, CellRange,
          SheetDiffMarks, SheetTab (tab color included)
+edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands and input parsing
+         EditSession           current model, journal, undo/redo, dirty state
+         WorkbookWriter        POI replay of the journal, row/column shifts, formula recalc
 ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsGridComponent      owner-drawn virtualized grid (merges, freeze, borders,
-                               diff tint/outlines, filler hatching, selection)
+                               diff tint/outlines, filler hatching, selection, cell editor)
          XlsHeaders            row/column headers, marker dots, tab colors
          XlsSheetTabs          sheet tabs with dots
          XlsNavPad             hand-drawn 2x2 navigation pad
          XlsTheme              IDE-theme colors, "Excel colors", diff colors
 editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorPanel, XlsEditorState
+         XlsSaveListener       Save All hook; XlsEditorLifecycle: pre-close/project-close prompts
 diff/    XlsDiffTool, XlsDiffToolRegistrar, XlsDiffViewer, XlsDiffPanel
          SheetDiffer           sheet/row/column alignment, patience diff
          DiffSides             synthetic SheetModel for each pane
@@ -121,7 +136,7 @@ Diff flow: `XlsDiffContents` reads both sides (handling LFS pointers and OLE2 ch
 
 ## Version and metadata
 
-`version = "0.6.0"` in `build.gradle.kts` is the **only** place with the version. Everything
+`version = "0.7.0"` in `build.gradle.kts` is the **only** place with the version. Everything
 else derives from it:
 
 - `patchPluginXml` injects `<version>`, `<description>`, `<change-notes>`, vendor and
@@ -137,7 +152,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 54 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
+- 83 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
   (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
   `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
   containers and mixed `.xls` vs `.xlsx` comparisons.
@@ -157,7 +172,9 @@ Only when explicitly asked to release:
 1. Bump `version`, write `changeNotes` in `build.gradle.kts`.
 2. Release build against 2025.2 (the default command); tests must be green.
 3. `verifyPlugin` against 2025.2, 2026.2 and 2026.3 (configured in `pluginVerification`).
-   Requirements: **Compatible, 0 internal API usages, 0 deprecated API usages**.
+   Requirements: **Compatible, 0 internal API usages, 0 deprecated API usages**. Two
+   experimental API usages from `VirtualFilePreCloseCheck` are expected: they implement the
+   tab-close Save/Discard/Cancel prompt and are reported by the Verifier.
 4. `git tag -a v<version>` and `gh release create v<version> "build/distributions/xls-viewer-<version>.zip" --title ... --notes-file ...`.
 5. Marketplace upload is a browser action on the plugin page (artifact is >5 MiB, so the upload
    needs the OS file dialog). Automated publishing uses
@@ -187,6 +204,38 @@ Only when explicitly asked to release:
   width (`RowModel` trims to the last filled column) and keep the 5M-cell budget in
   `WorkbookParser` intact. Encrypted `.xlsx` is an OLE2 container with `EncryptedPackage`,
   not a ZIP; detect it before reporting "not an Excel file".
+- Editing pitfalls:
+  - cell edits update `SheetModel` immediately; structural edits must be rendered by
+    `WorkbookWriter` and re-parsed through `WorkbookParser`, otherwise merged ranges, formulas
+    and column widths drift from the saved file;
+  - `WorkbookWriter` removes merged regions before calling POI shifts and restores shifted
+    regions afterwards; HSSF `shiftColumns` does not do that itself;
+  - column widths and hidden flags are not shifted by POI `shiftColumns`; `WorkbookWriter`
+    restores them explicitly; freeze-pane split counts are adjusted after row/column shifts;
+  - HSSF column shifts are wrapped by `shiftColumnsLeft`/`shiftColumnsRight`: POI assumes every
+    row's `cells` array reaches the global last column (ragged rows throw `ArrayIndexOutOfBounds`)
+    and writes formatted blank cells back at their old columns. The wrapper extends short rows,
+    removes/restores formatted blanks, and rebuilds affected rows so the low-level value records
+    match the new columns. Row rebuild preserves height, hidden flag, row style, cell styles,
+    values, formulas (cached results are recalculated later), comments and hyperlinks; HSSF does
+    not expose a setter for row outline level, so grouped-row outlines can be lost. Do not call
+    `HSSFSheet.shiftColumns` directly from new code;
+  - formulas are recalculated best-effort on save (50k cell cap); unsupported functions keep
+    cached values and are recalculated by Excel;
+  - dates entered into General cells get a number format; `CellModel.formatOverride` keeps the
+    in-session display correct and `WorkbookWriter` clones the POI cell style on save;
+  - an insert past the last cell shifts nothing, so `WorkbookWriter` writes one unstyled blank
+    cell at the end of the inserted range (`ensureInsertedColumnsVisible`/`ensureInsertedRowsVisible`).
+    The parser either drops it or keeps it as a formatting-only empty cell, but counts it through
+    `lastCellNum`/`lastRowNum`, so `colCount`/`rowCount` grow and the scroll range reaches the
+    inserted empty column or row;
+  - files larger than 50 MiB, workbooks truncated by the 5M-cell budget and read-only VFS
+    entries are view-only; do not remove the guard without measuring POI save memory on large
+    `.xlsx` files;
+  - `VirtualFilePreCloseCheck` is an experimental public API and is used for the tab-close
+    prompt; the project-close path uses `VetoableProjectManagerListener`;
+  - the viewer's cell editor is an overlay `JTextField` inside `XlsGridComponent`; commit it
+    before sheet switches, zoom changes, saves, structural edits and undo/redo.
 - `Log4j API could not find a logging provider` on the first parse is harmless.
 - `install-plugin.ps1` needs the target IDE closed: it fails fast when plugin jars are locked.
 - Git normalizes line endings via `.gitattributes`; the working tree may show CRLF. Do not

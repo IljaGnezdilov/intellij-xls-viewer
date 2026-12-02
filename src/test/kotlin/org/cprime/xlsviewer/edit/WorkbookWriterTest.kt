@@ -1,0 +1,533 @@
+package org.cprime.xlsviewer.edit
+
+import org.apache.poi.hssf.usermodel.HSSFWorkbook
+import org.apache.poi.ss.usermodel.CellType
+import org.apache.poi.ss.usermodel.FillPatternType
+import org.apache.poi.ss.usermodel.IndexedColors
+import org.apache.poi.ss.usermodel.Workbook
+import org.apache.poi.ss.util.CellRangeAddress
+import org.apache.poi.xssf.usermodel.XSSFWorkbook
+import org.cprime.xlsviewer.model.CellKind
+import org.cprime.xlsviewer.model.CellRange
+import org.cprime.xlsviewer.parse.WorkbookParser
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import java.io.ByteArrayOutputStream
+import java.time.LocalDate
+import java.util.Locale
+import kotlin.math.abs
+
+class WorkbookWriterTest {
+
+    private enum class Format { XLS, XLSX }
+
+    @Test
+    fun `writes cell values, booleans and dates in both formats`() {
+        for (format in Format.values()) {
+            val source = build(format)
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.SetCell(0, 1, 1, CellValue.Text("changed")),
+                    WorkbookEdit.SetCell(0, 1, 2, CellValue.Number(42.5)),
+                    WorkbookEdit.SetCell(0, 1, 3, CellValue.BooleanValue(true)),
+                    WorkbookEdit.SetCell(0, 1, 4, CellValue.DateValue(LocalDate.of(2026, 12, 1), "dd.MM.yyyy")),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals("changed", sheet.cell(1, 1)!!.text)
+            assertEquals(CellKind.NUMBER, sheet.cell(1, 2)!!.kind)
+            assertEquals("42.5", sheet.cell(1, 2)!!.text)
+            assertEquals(CellKind.BOOLEAN, sheet.cell(1, 3)!!.kind)
+            assertEquals("TRUE", sheet.cell(1, 3)!!.text)
+            assertEquals(CellKind.DATE, sheet.cell(1, 4)!!.kind)
+            assertEquals("01.12.2026", sheet.cell(1, 4)!!.text)
+            assertEquals("dd.MM.yyyy", sheet.styles[sheet.cell(1, 4)!!.styleId].dataFormat)
+        }
+    }
+
+    @Test
+    fun `inserts rows and shifts values, formulas and merged regions`() {
+        for (format in Format.values()) {
+            val source = buildRowFixture(format)
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.InsertRows(0, 1, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals("1", sheet.cell(0, 0)?.text)
+            assertEquals(null, sheet.cell(1, 0))
+            assertEquals("2", sheet.cell(2, 0)?.text)
+            assertEquals("3", sheet.cell(3, 0)?.text)
+            assertEquals("A1+A4", sheet.cell(0, 1)?.formula)
+            assertEquals(CellRange(6, 0, 6, 1), sheet.regionAt(6, 0))
+        }
+    }
+
+    @Test
+    fun `deletes rows and shifts values, formulas and merged regions`() {
+        for (format in Format.values()) {
+            val source = buildRowFixture(format)
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.DeleteRows(0, 1, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals("1", sheet.cell(0, 0)?.text)
+            assertEquals("3", sheet.cell(1, 0)?.text)
+            assertEquals("A1+A2", sheet.cell(0, 1)?.formula)
+            assertEquals(CellRange(4, 0, 4, 1), sheet.regionAt(4, 0))
+        }
+    }
+
+    @Test
+    fun `inserts columns and shifts values, formulas, widths and merges`() {
+        for (format in Format.values()) {
+            val source = buildColumnFixture(format)
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.InsertColumns(0, 1, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals("1", sheet.cell(0, 0)?.text)
+            assertEquals(null, sheet.cell(0, 1))
+            assertEquals("10", sheet.cell(0, 2)?.text)
+            assertEquals("20", sheet.cell(0, 3)?.text)
+            assertEquals("A1+D1", sheet.cell(0, 4)?.formula)
+            assertEquals(CellRange(5, 0, 5, 2), sheet.regionAt(5, 0))
+            assertFalse(sheet.isHiddenColumn(1))
+            assertTrue(sheet.isHiddenColumn(2))
+            assertTrue(abs(sheet.colWidths[1] - sheet.colWidths[2]) < 1f)
+            assertTrue(sheet.colWidths[3] > sheet.colWidths[2])
+        }
+    }
+
+    @Test
+    fun `deletes columns and shifts values, formulas and widths`() {
+        for (format in Format.values()) {
+            val source = buildColumnFixture(format)
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.DeleteColumns(0, 1, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals("1", sheet.cell(0, 0)?.text)
+            assertEquals("20", sheet.cell(0, 1)?.text)
+            assertEquals("A1+B1", sheet.cell(0, 2)?.formula)
+            assertFalse(sheet.isHiddenColumn(1))
+            assertTrue(sheet.colWidths[1] > sheet.colWidths[0])
+        }
+    }
+
+    @Test
+    fun `replaces a formula with a value`() {
+        for (format in Format.values()) {
+            val source = write(format) { workbook, sheet ->
+                val row = sheet.createRow(0)
+                row.createCell(0).setCellValue(2.0)
+                row.createCell(1).cellFormula = "A1*2"
+                evaluate(workbook, row.getCell(1))
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetCell(0, 0, 1, CellValue.Text("manual"))),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals("manual", sheet.cell(0, 1)?.text)
+            assertEquals(null, sheet.cell(0, 1)?.formula)
+        }
+    }
+
+    @Test
+    fun `recalculates formulas after a value edit`() {
+        for (format in Format.values()) {
+            val source = write(format) { workbook, sheet ->
+                val row = sheet.createRow(0)
+                row.createCell(0).setCellValue(1.0)
+                row.createCell(1).cellFormula = "A1*2"
+                evaluate(workbook, row.getCell(1))
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetCell(0, 0, 0, CellValue.Number(5.0))),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals("5", sheet.cell(0, 0)?.text)
+            assertEquals("10", sheet.cell(0, 1)?.text)
+            assertEquals("A1*2", sheet.cell(0, 1)?.formula)
+        }
+    }
+
+    @Test
+    fun `writes dates using the 1904 date system`() {
+        val workbook = XSSFWorkbook()
+        val bytes = workbook.use {
+            val workbookPr = if (workbook.ctWorkbook.isSetWorkbookPr) {
+                workbook.ctWorkbook.workbookPr
+            } else {
+                workbook.ctWorkbook.addNewWorkbookPr()
+            }
+            workbookPr.date1904 = true
+            val sheet = workbook.createSheet("Data")
+            sheet.createRow(0).createCell(0).setCellValue(0.0)
+            ByteArrayOutputStream().use { output ->
+                workbook.write(output)
+                output.toByteArray()
+            }
+        }
+
+        val rendered = WorkbookWriter.render(
+            bytes,
+            listOf(
+                WorkbookEdit.SetCell(
+                    0,
+                    0,
+                    0,
+                    CellValue.DateValue(LocalDate.of(2026, 12, 1), "dd.MM.yyyy"),
+                ),
+            ),
+            Locale.US,
+        )
+        val document = WorkbookParser.open(rendered, Locale.US)
+        val cell = document.sheets.single().cell(0, 0)!!
+        assertTrue(document.date1904)
+        assertEquals(CellKind.DATE, cell.kind)
+        assertEquals("01.12.2026", cell.text)
+    }
+
+    @Test
+    fun `inserts a column after the last used column and keeps the sheet wide enough`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                val row = sheet.createRow(0)
+                for (col in 0..12) row.createCell(col).setCellValue("c$col")
+            }
+            val sourceSheet = WorkbookParser.open(source, Locale.US).sheets.single()
+            assertEquals(13, sourceSheet.colCount, "source columns")
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.InsertColumns(0, 13, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals(14, sheet.colCount, "reparsed columns")
+            assertEquals(14, sheet.usedCols)
+            for (col in 0..12) assertEquals("c$col", sheet.cell(0, col)?.text)
+            // The marker is an unstyled blank cell: it extends the sheet but adds no content.
+            val marker = sheet.cell(0, 13)
+            assertTrue(marker == null || marker.isEmpty, "marker must stay invisible: $marker")
+        }
+    }
+
+    @Test
+    fun `inserts a row after the last used row and keeps the sheet tall enough`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                sheet.createRow(0).createCell(0).setCellValue("value")
+            }
+            val sourceSheet = WorkbookParser.open(source, Locale.US).sheets.single()
+            assertEquals(50, sourceSheet.rowCount, "source rows use the minimum")
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.InsertRows(0, 60, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals(61, sheet.rowCount, "reparsed rows")
+            assertEquals(61, sheet.usedRows)
+            assertEquals("value", sheet.cell(0, 0)?.text)
+            val marker = sheet.cell(60, 0)
+            assertTrue(marker == null || marker.isEmpty, "marker must stay invisible: $marker")
+        }
+    }
+
+    @Test
+    fun `inserts rows and columns before a freeze pane`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                sheet.createRow(0).createCell(0).setCellValue(1.0)
+                sheet.createFreezePane(1, 1)
+            }
+            val sourceSheet = WorkbookParser.open(source, Locale.US).sheets.single()
+            assertEquals(1, sourceSheet.freezeRows, "source freeze rows")
+            assertEquals(1, sourceSheet.freezeCols, "source freeze cols")
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.InsertRows(0, 0, 1),
+                    WorkbookEdit.InsertColumns(0, 0, 1),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals(2, sheet.freezeRows)
+            assertEquals(2, sheet.freezeCols)
+        }
+    }
+
+    @Test
+    fun `deletes a column when rows end at different columns`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                val wide = sheet.createRow(0)
+                for (col in 0..11) wide.createCell(col).setCellValue("r0c$col")
+                val short = sheet.createRow(1)
+                for (col in 0..4) short.createCell(col).setCellValue("r1c$col")
+                val medium = sheet.createRow(2)
+                for (col in 0..6) medium.createCell(col).setCellValue("r2c$col")
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.DeleteColumns(0, 5, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals("r0c6", sheet.cell(0, 5)?.text)
+            assertEquals("r0c11", sheet.cell(0, 10)?.text)
+            assertNull(sheet.cell(0, 11))
+            for (col in 0..4) assertEquals("r1c$col", sheet.cell(1, col)?.text)
+            assertNull(sheet.cell(1, 5))
+            assertEquals("r2c6", sheet.cell(2, 5)?.text)
+            assertNull(sheet.cell(2, 6))
+        }
+    }
+
+    @Test
+    fun `preserves formatted blank cells when a column is deleted`() {
+        for (format in Format.values()) {
+            val source = write(format) { workbook, sheet ->
+                val row = sheet.createRow(0)
+                for (col in 0..8) row.createCell(col).setCellValue("c$col")
+                val yellow = workbook.createCellStyle().apply {
+                    fillForegroundColor = IndexedColors.YELLOW.index
+                    fillPattern = FillPatternType.SOLID_FOREGROUND
+                }
+                val red = workbook.createCellStyle().apply {
+                    fillForegroundColor = IndexedColors.RED.index
+                    fillPattern = FillPatternType.SOLID_FOREGROUND
+                }
+                row.createCell(9).apply { setBlank(); cellStyle = yellow }
+                row.createCell(10).apply { setBlank(); cellStyle = red }
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.DeleteColumns(0, 5, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            for (col in 0..4) assertEquals("c$col", sheet.cell(0, col)?.text)
+            assertEquals("c6", sheet.cell(0, 5)?.text)
+            assertEquals("c7", sheet.cell(0, 6)?.text)
+            assertEquals("c8", sheet.cell(0, 7)?.text)
+            assertEquals(CellKind.BLANK, sheet.cell(0, 8)?.kind)
+            assertEquals(CellKind.BLANK, sheet.cell(0, 9)?.kind)
+            val firstBlankStyle = sheet.styles[sheet.cell(0, 8)!!.styleId]
+            val secondBlankStyle = sheet.styles[sheet.cell(0, 9)!!.styleId]
+            assertNotNull(firstBlankStyle.fillColor)
+            assertNotNull(secondBlankStyle.fillColor)
+            assertNotEquals(firstBlankStyle.fillColor, secondBlankStyle.fillColor)
+            assertNull(sheet.cell(0, 10))
+        }
+    }
+
+    @Test
+    fun `preserves formatted blank cells when a column is inserted`() {
+        for (format in Format.values()) {
+            val source = write(format) { workbook, sheet ->
+                val row = sheet.createRow(0)
+                for (col in 0..3) row.createCell(col).setCellValue("c$col")
+                val yellow = workbook.createCellStyle().apply {
+                    fillForegroundColor = IndexedColors.YELLOW.index
+                    fillPattern = FillPatternType.SOLID_FOREGROUND
+                }
+                row.createCell(5).apply { setBlank(); cellStyle = yellow }
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.InsertColumns(0, 2, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals("c0", sheet.cell(0, 0)?.text)
+            assertEquals("c1", sheet.cell(0, 1)?.text)
+            assertNull(sheet.cell(0, 2))
+            assertEquals("c2", sheet.cell(0, 3)?.text)
+            assertEquals("c3", sheet.cell(0, 4)?.text)
+            assertEquals(CellKind.BLANK, sheet.cell(0, 6)?.kind)
+            assertNotNull(sheet.styles[sheet.cell(0, 6)!!.styleId].fillColor)
+        }
+    }
+
+    @Test
+    fun `applies cell edits, a row insert and a column delete together`() {
+        for (format in Format.values()) {
+            val source = write(format) { workbook, sheet ->
+                val wide = sheet.createRow(0)
+                for (col in 0..11) wide.createCell(col).setCellValue("r0c$col")
+                val short = sheet.createRow(1)
+                for (col in 0..4) short.createCell(col).setCellValue("r1c$col")
+                val blankStyle = workbook.createCellStyle().apply {
+                    fillForegroundColor = IndexedColors.GREEN.index
+                    fillPattern = FillPatternType.SOLID_FOREGROUND
+                }
+                short.createCell(9).apply { setBlank(); cellStyle = blankStyle }
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.SetCell(0, 0, 1, CellValue.Text("edited")),
+                    WorkbookEdit.InsertRows(0, 1, 1),
+                    WorkbookEdit.DeleteColumns(0, 5, 1),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals("edited", sheet.cell(0, 1)?.text)
+            assertEquals("r0c6", sheet.cell(0, 5)?.text)
+            assertEquals("r0c7", sheet.cell(0, 6)?.text)
+            assertEquals("r1c4", sheet.cell(2, 4)?.text)
+            assertEquals(CellKind.BLANK, sheet.cell(2, 8)?.kind)
+        }
+    }
+
+    @Test
+    fun `deletes a column when a merged region extends past the cells`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                val row = sheet.createRow(0)
+                for (col in 0..4) row.createCell(col).setCellValue("r0c$col")
+                sheet.addMergedRegion(CellRangeAddress(0, 0, 0, 7))
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.DeleteColumns(0, 5, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals(CellRange(0, 0, 0, 6), sheet.regionAt(0, 0))
+            assertEquals("r0c4", sheet.cell(0, 4)?.text)
+            assertNull(sheet.cell(0, 5))
+        }
+    }
+
+    @Test
+    fun `keeps cell styling when a value is replaced`() {
+        for (format in Format.values()) {
+            val source = build(format)
+            val before = WorkbookParser.open(source, Locale.US).sheets.single()
+            val edited = WorkbookParser.open(
+                WorkbookWriter.render(
+                    source,
+                    listOf(WorkbookEdit.SetCell(0, 1, 1, CellValue.Text("changed"))),
+                    Locale.US,
+                ),
+                Locale.US,
+            ).sheets.single()
+
+            val oldStyle = before.styles[before.cell(1, 1)!!.styleId]
+            val newStyle = edited.styles[edited.cell(1, 1)!!.styleId]
+            assertEquals(oldStyle.font.bold, newStyle.font.bold)
+            assertEquals(oldStyle.fillColor, newStyle.fillColor)
+        }
+    }
+
+    private fun build(format: Format): ByteArray = write(format) { workbook, sheet ->
+        val header = sheet.createRow(0)
+        header.heightInPoints = 30f
+        header.createCell(0).setCellValue("Name")
+        header.createCell(1).setCellValue("Value")
+        header.createCell(2).setCellValue("Calc")
+        header.createCell(3).setCellValue("Flag")
+        header.createCell(4).setCellValue("Date")
+
+        val row = sheet.createRow(1)
+        val bold = workbook.createFont().apply { bold = true }
+        val style = workbook.createCellStyle().apply {
+            setFont(bold)
+            fillForegroundColor = org.apache.poi.ss.usermodel.IndexedColors.YELLOW.index
+            fillPattern = org.apache.poi.ss.usermodel.FillPatternType.SOLID_FOREGROUND
+        }
+        row.createCell(1).apply {
+            setCellValue("original")
+            cellStyle = style
+        }
+        row.createCell(2).setCellValue(1.5)
+        row.createCell(3).setCellValue(false)
+        row.createCell(4).setCellValue(0.0)
+        val dateStyle = workbook.createCellStyle().apply {
+            dataFormat = workbook.createDataFormat().getFormat("dd.MM.yyyy")
+        }
+        row.getCell(4).cellStyle = dateStyle
+    }
+
+    private fun buildRowFixture(format: Format): ByteArray = write(format) { workbook, sheet ->
+        sheet.createRow(0).createCell(0).setCellValue(1.0)
+        sheet.getRow(0).createCell(1).cellFormula = "A1+A3"
+        sheet.createRow(1).createCell(0).setCellValue(2.0)
+        sheet.createRow(2).createCell(0).setCellValue(3.0)
+        sheet.createRow(5).createCell(0).setCellValue("merged")
+        sheet.addMergedRegion(CellRangeAddress(5, 5, 0, 1))
+        evaluate(workbook, sheet.getRow(0).getCell(1))
+    }
+
+    private fun buildColumnFixture(format: Format): ByteArray = write(format) { workbook, sheet ->
+        val row = sheet.createRow(0)
+        row.createCell(0).setCellValue(1.0)
+        row.createCell(1).setCellValue(10.0)
+        row.createCell(2).setCellValue(20.0)
+        row.createCell(3).cellFormula = "A1+C1"
+        sheet.createRow(5).createCell(0).setCellValue("merged")
+        sheet.addMergedRegion(CellRangeAddress(5, 5, 0, 1))
+        sheet.setColumnWidth(0, 20 * 256)
+        sheet.setColumnWidth(1, 30 * 256)
+        sheet.setColumnWidth(2, 40 * 256)
+        sheet.setColumnWidth(3, 50 * 256)
+        sheet.setColumnHidden(1, true)
+        evaluate(workbook, row.getCell(3))
+    }
+
+    private fun write(format: Format, block: (Workbook, org.apache.poi.ss.usermodel.Sheet) -> Unit): ByteArray {
+        val workbook: Workbook = when (format) {
+            Format.XLS -> HSSFWorkbook()
+            Format.XLSX -> XSSFWorkbook()
+        }
+        return workbook.use {
+            val sheet = workbook.createSheet("Data")
+            block(workbook, sheet)
+            ByteArrayOutputStream().use { output ->
+                workbook.write(output)
+                output.toByteArray()
+            }
+        }
+    }
+
+    private fun evaluate(workbook: Workbook, cell: org.apache.poi.ss.usermodel.Cell) {
+        if (cell.cellType != CellType.FORMULA) return
+        workbook.creationHelper.createFormulaEvaluator().evaluateFormulaCell(cell)
+    }
+}

@@ -69,6 +69,10 @@ data class CellStyleModel(
     val wrap: Boolean = false,
     val shrinkToFit: Boolean = false,
     val rotation: Int = 0,
+    /** Excel number format index, needed to format values after an in-place edit. */
+    val dataFormatIndex: Int = 0,
+    /** Excel number format string, for example `dd.MM.yyyy` or `0.00`. */
+    val dataFormat: String = "General",
 )
 
 /**
