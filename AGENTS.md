@@ -59,6 +59,18 @@ i.e. 2025.2 through 2026.3 and newer.
     right-button press in `XlsGridComponent.mousePressed` must not fall through to
     `selectRange` - `showPopup` decides on the release. A row/column header right-click still
     selects that row/column, as in Excel.
+  - buttons in the editor and diff headers are flat `XlsToolbarButton`s: transparent at rest,
+    `ActionButton.hoverBackground` on hover, `ActionButton.pressedBackground` while pressed.
+    They carry their own `disabledIcon`, because the flat look removes the background difference
+    between enabled and disabled. Do not go back to a plain `JButton` with
+    `JButton.buttonType = "toolbar"`: the LAF ignores that value and never paints hover/pressed.
+  - icon-only and zoom buttons are square (`XlsToolbarButton(square = true)`): the LAF gives them
+    a wide minimum width (about 86 px for a 16 px icon), so the wide rectangle has to be
+    overridden, while the height stays the theme-provided one;
+  - the editor and diff headers use `XlsHeaderLayout`, not `BorderLayout` with WEST/EAST groups:
+    a `BorderLayout` never shrinks a side, so the actions overlapped the sheet picker as soon as
+    the editor got narrow. The layout keeps one row while everything fits (actions right-aligned)
+    and moves the actions below the sheet group, wrapping them, otherwise.
 
 ## Environment
 
@@ -117,6 +129,8 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsHeaders            row/column headers, marker dots, tab colors
          XlsSheetTabs          sheet tabs with dots
          XlsNavPad             hand-drawn 2x2 navigation pad
+         XlsToolbarButton      flat header button with hover/pressed feedback
+         XlsHeaderLayout       one-row header that wraps actions on narrow editors
          XlsTheme              IDE-theme colors, "Excel colors", diff colors
 editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorPanel, XlsEditorState
          XlsSaveListener       Save All hook; XlsEditorLifecycle: pre-close/project-close prompts
@@ -164,14 +178,14 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 121 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
+- 131 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
   (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
   `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
   containers and mixed `.xls` vs `.xlsx` comparisons.
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
-  `diff-empty-shown`). These are generated offscreen and are
+  `diff-empty-shown`, `toolbar-states`). These are generated offscreen and are
   the fastest way to check visuals without launching the IDE.
 - Public screenshots for the README are `docs/viewer.png` and `docs/diff.png` and are tracked.
   `docs/marketplace/` (raw shots and normalized 1600×800 Marketplace images) is gitignored and

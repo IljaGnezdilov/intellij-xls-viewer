@@ -30,10 +30,12 @@ import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.ui.XlsColumnHeader
 import org.cprime.xlsviewer.ui.XlsCorner
 import org.cprime.xlsviewer.ui.XlsGridComponent
+import org.cprime.xlsviewer.ui.XlsHeaderLayout
 import org.cprime.xlsviewer.ui.XlsNavPad
 import org.cprime.xlsviewer.ui.XlsRowHeader
 import org.cprime.xlsviewer.ui.XlsSheetTabs
 import org.cprime.xlsviewer.ui.XlsTheme
+import org.cprime.xlsviewer.ui.XlsToolbarButton
 import org.cprime.xlsviewer.ui.cellAddress
 import java.awt.BorderLayout
 import java.awt.CardLayout
@@ -41,7 +43,6 @@ import java.awt.Component
 import java.awt.Dimension
 import java.awt.FlowLayout
 import java.awt.Font
-import java.awt.Insets
 import java.awt.Point
 import java.awt.datatransfer.StringSelection
 import java.awt.event.ActionEvent
@@ -135,11 +136,10 @@ class XlsDiffPanel(
     // ------------------------------------------------------------------ UI
 
     private fun createToolbar(): JComponent {
-        val panel = JPanel(BorderLayout())
+        val panel = JPanel(XlsHeaderLayout(leftCount = 7))
         panel.border = JBUI.Borders.empty(4, 6)
 
-        val left = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0))
-        left.add(JBLabel(XlsViewerBundle.message("diff.sheet")))
+        panel.add(JBLabel(XlsViewerBundle.message("diff.sheet")))
         sheetCombo.isFocusable = false
         sheetCombo.preferredSize = Dimension(JBUI.scale(240), sheetCombo.preferredSize.height)
         sheetCombo.addActionListener {
@@ -147,8 +147,8 @@ class XlsDiffPanel(
             val item = sheetCombo.selectedItem as? SheetItem ?: return@addActionListener
             applySheet(item.index)
         }
-        left.add(sheetCombo)
-        left.add(createNavigationPad())
+        panel.add(sheetCombo)
+        panel.add(createNavigationPad())
 
         onlyDiffsToggle.isFocusable = false
         onlyDiffsToggle.isSelected = onlyDiffs
@@ -159,7 +159,7 @@ class XlsDiffPanel(
             contextCombo.isEnabled = onlyDiffs
             applyDisplayOptions()
         }
-        left.add(onlyDiffsToggle)
+        panel.add(onlyDiffsToggle)
 
         contextCombo.isFocusable = false
         contextCombo.isEditable = false
@@ -173,8 +173,8 @@ class XlsDiffPanel(
             XlsViewerSettings.getInstance().state.diffContext = diffContext
             if (onlyDiffs) applyDisplayOptions()
         }
-        left.add(JBLabel(XlsViewerBundle.message("diff.context")))
-        left.add(contextCombo)
+        panel.add(JBLabel(XlsViewerBundle.message("diff.context")))
+        panel.add(contextCombo)
 
         emptyChangesToggle.isFocusable = false
         emptyChangesToggle.isSelected = showEmptyChanges
@@ -189,24 +189,21 @@ class XlsDiffPanel(
             updateStats()
             applyDisplayOptions()
         }
-        left.add(emptyChangesToggle)
+        panel.add(emptyChangesToggle)
 
-        val right = JPanel(FlowLayout(FlowLayout.RIGHT, 4, 0))
-        right.add(createSquareButton("\u2212", XlsViewerBundle.message("diff.zoomOut")) { changeZoom(-1) })
+        panel.add(createSquareButton("\u2212", XlsViewerBundle.message("diff.zoomOut")) { changeZoom(-1) })
         zoomLabel.horizontalAlignment = javax.swing.SwingConstants.CENTER
         zoomLabel.preferredSize = Dimension(JBUI.scale(52), zoomLabel.preferredSize.height)
-        right.add(zoomLabel)
-        right.add(createSquareButton("+", XlsViewerBundle.message("diff.zoomIn")) { changeZoom(1) })
+        panel.add(zoomLabel)
+        panel.add(createSquareButton("+", XlsViewerBundle.message("diff.zoomIn")) { changeZoom(1) })
 
-        panel.add(left, BorderLayout.WEST)
-        panel.add(right, BorderLayout.EAST)
         return panel
     }
 
     private fun createSquareButton(text: String, tooltip: String?, action: () -> Unit): JButton {
-        val button = JButton(text)
+        val button = XlsToolbarButton(text)
         button.isFocusable = false
-        button.margin = Insets(0, 0, 0, 0)
+        button.margin = JBUI.emptyInsets()
         val size = JBUI.scale(25)
         button.preferredSize = Dimension(size, size)
         if (tooltip != null) button.toolTipText = tooltip

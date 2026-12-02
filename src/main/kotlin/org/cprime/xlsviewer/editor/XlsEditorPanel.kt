@@ -47,9 +47,11 @@ import org.cprime.xlsviewer.ui.XlsClipboard
 import org.cprime.xlsviewer.ui.XlsColumnHeader
 import org.cprime.xlsviewer.ui.XlsCorner
 import org.cprime.xlsviewer.ui.XlsGridComponent
+import org.cprime.xlsviewer.ui.XlsHeaderLayout
 import org.cprime.xlsviewer.ui.XlsRowHeader
 import org.cprime.xlsviewer.ui.XlsSheetTabs
 import org.cprime.xlsviewer.ui.XlsTheme
+import org.cprime.xlsviewer.ui.XlsToolbarButton
 import org.cprime.xlsviewer.ui.cellAddress
 import java.awt.BorderLayout
 import java.awt.CardLayout
@@ -70,6 +72,7 @@ import java.nio.file.StandardOpenOption
 import java.util.Locale
 import javax.swing.AbstractAction
 import javax.swing.BorderFactory
+import javax.swing.Icon
 import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
@@ -110,10 +113,10 @@ class XlsEditorPanel(
     private val errorText = JBTextArea()
     private val copyCommandButton = JButton(XlsViewerBundle.message("error.lfs.copy"))
     private val repairButton = JButton(XlsViewerBundle.message("error.staleCache.repair"))
-    private val saveButton = JButton(AllIcons.Actions.MenuSaveall)
-    private val undoButton = JButton(AllIcons.Actions.Undo)
-    private val redoButton = JButton(AllIcons.Actions.Redo)
-    private val reloadButton = JButton(AllIcons.Actions.Refresh)
+    private val saveButton = XlsToolbarButton(square = true)
+    private val undoButton = XlsToolbarButton(square = true)
+    private val redoButton = XlsToolbarButton(square = true)
+    private val reloadButton = XlsToolbarButton(square = true)
     private val headerSync = ChangeListener { syncHeaders() }
     private val LOG = Logger.getInstance(XlsEditorPanel::class.java)
     private val locale = Locale.getDefault()
@@ -196,11 +199,10 @@ class XlsEditorPanel(
     // ------------------------------------------------------------------ UI construction
 
     private fun createToolbar(): JComponent {
-        val panel = JPanel(BorderLayout())
+        val panel = JPanel(XlsHeaderLayout(leftCount = 2))
         panel.border = JBUI.Borders.empty(4, 6)
 
-        val left = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0))
-        left.add(JBLabel(XlsViewerBundle.message("toolbar.sheet")))
+        panel.add(JBLabel(XlsViewerBundle.message("toolbar.sheet")))
         sheetCombo.isFocusable = false
         sheetCombo.preferredSize = Dimension(JBUI.scale(190), sheetCombo.preferredSize.height)
         sheetCombo.addActionListener {
@@ -208,28 +210,24 @@ class XlsEditorPanel(
             val item = sheetCombo.selectedItem as? SheetItem ?: return@addActionListener
             selectSheet(item.index)
         }
-        left.add(sheetCombo)
+        panel.add(sheetCombo)
 
-        val right = JPanel(FlowLayout(FlowLayout.RIGHT, 4, 0))
-        configureIconButton(undoButton, "toolbar.undo") { undo() }
-        configureIconButton(redoButton, "toolbar.redo") { redo() }
-        configureIconButton(saveButton, "toolbar.save") { requestSave() }
-        right.add(undoButton)
-        right.add(redoButton)
-        right.add(saveButton)
-        right.add(createButton("\u2212") { changeZoom(-1) })
+        configureIconButton(undoButton, AllIcons.Actions.Undo, "toolbar.undo") { undo() }
+        configureIconButton(redoButton, AllIcons.Actions.Redo, "toolbar.redo") { redo() }
+        configureIconButton(saveButton, AllIcons.Actions.MenuSaveall, "toolbar.save") { requestSave() }
+        panel.add(undoButton)
+        panel.add(redoButton)
+        panel.add(saveButton)
+        panel.add(createToolbarButton("\u2212", square = true, tooltipKey = "toolbar.zoomOut") { changeZoom(-1) })
         zoomLabel.horizontalAlignment = SwingConstants.CENTER
         zoomLabel.preferredSize = Dimension(JBUI.scale(52), zoomLabel.preferredSize.height)
-        right.add(zoomLabel)
-        right.add(createButton("+") { changeZoom(1) })
-        right.add(gridlinesToggle)
-        right.add(colorsToggle)
-        configureIconButton(reloadButton, "toolbar.reload") { reloadRequested() }
-        right.add(reloadButton)
-        right.add(createButton(XlsViewerBundle.message("toolbar.openInSystem")) { openInSystem() })
-
-        panel.add(left, BorderLayout.WEST)
-        panel.add(right, BorderLayout.EAST)
+        panel.add(zoomLabel)
+        panel.add(createToolbarButton("+", square = true, tooltipKey = "toolbar.zoomIn") { changeZoom(1) })
+        panel.add(gridlinesToggle)
+        panel.add(colorsToggle)
+        configureIconButton(reloadButton, AllIcons.Actions.Refresh, "toolbar.reload") { reloadRequested() }
+        panel.add(reloadButton)
+        panel.add(createToolbarButton(XlsViewerBundle.message("toolbar.openInSystem")) { openInSystem() })
 
         gridlinesToggle.isFocusable = false
         colorsToggle.isFocusable = false
@@ -257,13 +255,31 @@ class XlsEditorPanel(
         return button
     }
 
+    /** Text button in the header: flat, with the same hover and pressed feedback as the icons. */
+    private fun createToolbarButton(
+        text: String,
+        square: Boolean = false,
+        tooltipKey: String? = null,
+        action: () -> Unit,
+    ): XlsToolbarButton {
+        val button = XlsToolbarButton(text, square)
+        button.margin = JBUI.insets(2, 8)
+        if (tooltipKey != null) {
+            val tooltip = XlsViewerBundle.message(tooltipKey)
+            button.toolTipText = tooltip
+            button.accessibleContext.accessibleName = tooltip
+        }
+        button.addActionListener { action() }
+        return button
+    }
+
     /** Flat icon-only toolbar button with a localized tooltip and an accessible name. */
-    private fun configureIconButton(button: JButton, tooltipKey: String, action: () -> Unit) {
+    private fun configureIconButton(button: XlsToolbarButton, icon: Icon, tooltipKey: String, action: () -> Unit) {
         val tooltip = XlsViewerBundle.message(tooltipKey)
+        button.icon = icon
         button.isFocusable = false
         button.toolTipText = tooltip
         button.accessibleContext.accessibleName = tooltip
-        button.putClientProperty("JButton.buttonType", "toolbar")
         button.margin = JBUI.insets(4)
         button.addActionListener { action() }
     }

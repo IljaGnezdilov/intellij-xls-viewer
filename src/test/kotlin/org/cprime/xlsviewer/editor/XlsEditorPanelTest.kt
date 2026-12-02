@@ -5,6 +5,7 @@ import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.intellij.util.ui.JBUI
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.XlsViewerSettings
 import org.cprime.xlsviewer.edit.TsvCodec
@@ -13,11 +14,15 @@ import org.cprime.xlsviewer.model.CellRange
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createFormattingSample
 import org.cprime.xlsviewer.ui.XlsClipboard
+import org.cprime.xlsviewer.ui.XlsToolbarButton
 import java.awt.Component
 import java.awt.Container
+import java.awt.Dimension
 import java.awt.datatransfer.StringSelection
 import java.util.Locale
 import javax.swing.JButton
+import javax.swing.JComboBox
+import javax.swing.JComponent
 
 class XlsEditorPanelTest : BasePlatformTestCase() {
 
@@ -206,10 +211,44 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
         )
         for ((key, icon) in expected) {
             val button = buttons.getValue(XlsViewerBundle.message(key))
+            assertTrue("$key must be a flat header button", button is XlsToolbarButton)
             assertSame("$key icon", icon, button.icon)
             assertTrue("$key must be icon-only, text was '${button.text}'", button.text.isNullOrEmpty())
-            assertEquals("toolbar", button.getClientProperty("JButton.buttonType"))
+            assertFalse("$key must not paint the LAF background", button.isContentAreaFilled)
+            assertFalse("$key must not paint the LAF border", button.isBorderPainted)
+            assertNotNull("$key needs a greyed-out icon when disabled", button.disabledIcon)
+            assertEquals("$key must be square", button.preferredSize.height, button.preferredSize.width)
         }
+        panel.dispose()
+    }
+
+    fun testToolbarZoomButtonsAreSquare() {
+        val panel = loadFormattingPanel("zoom-buttons.xls")
+        val buttons = buttonsByTooltip(panel)
+        for (key in listOf("toolbar.zoomIn", "toolbar.zoomOut")) {
+            val button = buttons.getValue(XlsViewerBundle.message(key))
+            assertTrue("$key must be a flat header button", button is XlsToolbarButton)
+            assertEquals("$key must be square", button.preferredSize.height, button.preferredSize.width)
+        }
+        panel.dispose()
+    }
+
+    fun testToolbarWrapsInsteadOfOverlappingTheSheetCombo() {
+        val panel = loadFormattingPanel("narrow-header.xls")
+        val header = panel.getComponent(0) as JComponent
+
+        header.size = Dimension(JBUI.scale(480), JBUI.scale(200))
+        header.doLayout()
+        val combo = header.components.filterIsInstance<JComboBox<*>>().first()
+        val undo = buttonsByTooltip(header).getValue(XlsViewerBundle.message("toolbar.undo"))
+        assertFalse("the actions must not cover the sheet picker", combo.bounds.intersects(undo.bounds))
+        assertTrue("the actions must move below the sheet picker", undo.y >= combo.y + combo.height)
+
+        header.size = Dimension(JBUI.scale(1400), JBUI.scale(200))
+        header.doLayout()
+        assertFalse("the wide header must keep the groups apart", combo.bounds.intersects(undo.bounds))
+        assertTrue("the actions must return to the first row", undo.y < combo.y + combo.height)
+
         panel.dispose()
     }
 
