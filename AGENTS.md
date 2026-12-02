@@ -245,9 +245,10 @@ Only when explicitly asked to release:
   - a workbook opened in Excel/LibreOffice is locked by Windows: `setBinaryContent` stores the
     new content in the VFS *before* it writes the file, and on failure `PersistentFSImpl`
     resets the recorded length/timestamp from the disk. The VFS record then serves the new
-    bytes cut to the old length (POI reports a truncated OLE2 block), and `contentsToByteArray`
-    ignores the `MUST_RELOAD_CONTENT` flag, so neither `VfsUtil.markDirtyAndRefresh` nor
-    "Reload All from Disk" drops that copy. Therefore:
+    bytes cut to the old length (POI reports a truncated OLE2 block), and the record is
+    persisted. A plain refresh only re-reads attributes, which match the disk (the failed write
+    reset the timestamp), so neither `VfsUtil.markDirtyAndRefresh` nor "Reload All from Disk"
+    drops that copy. Therefore:
     - `XlsEditorPanel.writeBytes` probes the file with a write-only `FileChannel` (no
       `TRUNCATE_EXISTING`) and shows `edit.save.locked.*` instead of writing;
     - `XlsEditorPanel.load` distinguishes a stale cached copy from a damaged file by parsing
@@ -255,7 +256,9 @@ Only when explicitly asked to release:
       writes the disk bytes back through `setBinaryContent` (the same trick as copying the file
       over itself) and reloads. Never open the disk copy silently and never refresh instead.
     - when the repair cannot help, the UI points at `File | Invalidate Caches…` with "Clear
-      file system cache", which is the only public way to drop the cached content.
+      file system cache": clearing the VFS content records is the only public way to drop the
+      stale copy (internally `PersistentFSImpl.cleanPersistedContent` sets
+      `MUST_RELOAD_CONTENT`, which `contentsToByteArray` does honour).
   - copy/paste pitfalls:
     - formatting is transferred by reusing the source XF record (`WorkbookEdit.SetCellFormat`),
       which only works inside one workbook. `ClipboardBlock.workbookId` decides: a block from

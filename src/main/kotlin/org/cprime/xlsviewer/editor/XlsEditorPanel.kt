@@ -476,9 +476,9 @@ class XlsEditorPanel(
 
     /**
      * Reads the file straight from the local file system, bypassing the VFS content cache. The
-     * cache can keep the bytes of a failed save cut to the previous length, and neither a refresh
-     * nor "Reload All from Disk" drops it: `contentsToByteArray` ignores the MUST_RELOAD_CONTENT
-     * flag. Returns null for non-local files and on I/O errors.
+     * cache can keep the bytes of a failed save cut to the previous length, and a plain refresh
+     * keeps that copy: the failed write resets the recorded timestamp to the disk one, so the
+     * refresh sees no change. Returns null for non-local files and on I/O errors.
      */
     private fun readSourceFromDisk(): ByteArray? {
         val path = ApplicationManager.getApplication().runReadAction(Computable {
