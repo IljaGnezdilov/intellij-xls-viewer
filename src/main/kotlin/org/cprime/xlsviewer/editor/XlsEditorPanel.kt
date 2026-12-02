@@ -1,5 +1,6 @@
 package org.cprime.xlsviewer.editor
 
+import com.intellij.icons.AllIcons
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
@@ -100,9 +101,10 @@ class XlsEditorPanel(
     private val errorTitle = JBLabel("")
     private val errorText = JBTextArea()
     private val copyCommandButton = JButton(XlsViewerBundle.message("error.lfs.copy"))
-    private val saveButton = JButton(XlsViewerBundle.message("toolbar.save"))
-    private val undoButton = JButton(XlsViewerBundle.message("toolbar.undo"))
-    private val redoButton = JButton(XlsViewerBundle.message("toolbar.redo"))
+    private val saveButton = JButton(AllIcons.Actions.MenuSaveall)
+    private val undoButton = JButton(AllIcons.Actions.Undo)
+    private val redoButton = JButton(AllIcons.Actions.Redo)
+    private val reloadButton = JButton(AllIcons.Actions.Refresh)
     private val headerSync = ChangeListener { syncHeaders() }
     private val LOG = Logger.getInstance(XlsEditorPanel::class.java)
     private val locale = Locale.getDefault()
@@ -186,15 +188,9 @@ class XlsEditorPanel(
         left.add(sheetCombo)
 
         val right = JPanel(FlowLayout(FlowLayout.RIGHT, 4, 0))
-        saveButton.isFocusable = false
-        saveButton.margin = Insets(2, 8, 2, 8)
-        saveButton.addActionListener { requestSave() }
-        undoButton.isFocusable = false
-        undoButton.margin = Insets(2, 8, 2, 8)
-        undoButton.addActionListener { undo() }
-        redoButton.isFocusable = false
-        redoButton.margin = Insets(2, 8, 2, 8)
-        redoButton.addActionListener { redo() }
+        configureIconButton(undoButton, "toolbar.undo") { undo() }
+        configureIconButton(redoButton, "toolbar.redo") { redo() }
+        configureIconButton(saveButton, "toolbar.save") { requestSave() }
         right.add(undoButton)
         right.add(redoButton)
         right.add(saveButton)
@@ -205,7 +201,8 @@ class XlsEditorPanel(
         right.add(createButton("+") { changeZoom(1) })
         right.add(gridlinesToggle)
         right.add(colorsToggle)
-        right.add(createButton(XlsViewerBundle.message("toolbar.reload")) { reloadRequested() })
+        configureIconButton(reloadButton, "toolbar.reload") { reloadRequested() }
+        right.add(reloadButton)
         right.add(createButton(XlsViewerBundle.message("toolbar.openInSystem")) { openInSystem() })
 
         panel.add(left, BorderLayout.WEST)
@@ -235,6 +232,17 @@ class XlsEditorPanel(
         button.margin = Insets(2, 8, 2, 8)
         button.addActionListener { action() }
         return button
+    }
+
+    /** Flat icon-only toolbar button with a localized tooltip and an accessible name. */
+    private fun configureIconButton(button: JButton, tooltipKey: String, action: () -> Unit) {
+        val tooltip = XlsViewerBundle.message(tooltipKey)
+        button.isFocusable = false
+        button.toolTipText = tooltip
+        button.accessibleContext.accessibleName = tooltip
+        button.putClientProperty("JButton.buttonType", "toolbar")
+        button.margin = JBUI.insets(4)
+        button.addActionListener { action() }
     }
 
     private fun createCards(): JComponent {
