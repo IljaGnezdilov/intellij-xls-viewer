@@ -7,6 +7,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.awt.event.InputEvent
+import java.awt.event.MouseEvent
 import java.util.Locale
 
 class GridEditingTest {
@@ -132,6 +134,56 @@ class GridEditingTest {
         assertEquals(6, block.colCount)
         assertEquals(sheet.cell(0, 0)!!.styleId, block.rows[0][0].styleId)
         assertEquals(sheet.cell(0, 0)!!.text, block.rows[0][0].text)
+    }
+
+    @Test
+    fun `right click inside the selection keeps the block`() {
+        val grid = XlsGridComponent()
+        grid.editingEnabled = true
+        grid.setSheet(sheet, 1f)
+        grid.selectArea(CellRange(1, 1, 2, 3))
+        var popup: Pair<Int, Int>? = null
+        grid.onPopup = { row, col, _ -> popup = row to col }
+
+        rightClick(grid, 2, 2)
+
+        assertEquals(CellRange(1, 1, 2, 3), grid.selection)
+        assertEquals(1, grid.activeRow)
+        assertEquals(1, grid.activeCol)
+        assertEquals(2 to 2, popup)
+    }
+
+    @Test
+    fun `right click outside the selection selects the clicked cell`() {
+        val grid = XlsGridComponent()
+        grid.editingEnabled = true
+        grid.setSheet(sheet, 1f)
+        grid.selectArea(CellRange(1, 1, 2, 3))
+        var popup: Pair<Int, Int>? = null
+        grid.onPopup = { row, col, _ -> popup = row to col }
+
+        rightClick(grid, 4, 3)
+
+        assertEquals(CellRange(4, 3, 4, 3), grid.selection)
+        assertEquals(4, grid.activeRow)
+        assertEquals(3, grid.activeCol)
+        assertEquals(4 to 3, popup)
+    }
+
+    /** Windows reports the popup trigger on release; the press must keep the block selection. */
+    private fun rightClick(grid: XlsGridComponent, row: Int, col: Int) {
+        val x = grid.geometry.colX[col] + 2
+        val y = grid.geometry.rowY[row] + 2
+        val now = System.currentTimeMillis()
+        grid.dispatchEvent(
+            MouseEvent(
+                grid, MouseEvent.MOUSE_PRESSED, now, InputEvent.BUTTON3_DOWN_MASK,
+                x, y, 1, false, MouseEvent.BUTTON3,
+            ),
+        )
+        grid.dispatchEvent(
+            MouseEvent(grid, MouseEvent.MOUSE_RELEASED, now, 0, x, y, 1, true, MouseEvent.BUTTON3),
+        )
     }
 
     @Test

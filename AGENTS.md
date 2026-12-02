@@ -52,7 +52,13 @@ i.e. 2025.2 through 2026.3 and newer.
     text) are hidden by default - not marked, not counted, not kept visible in "Only
     changes" - and the status bar reports how many were hidden. The "Show empty changes"
     checkbox (off by default, persisted) brings the old behaviour back. Added/deleted rows
-    and columns are always shown, even when empty (`ignoreEmptyChanges` in `SheetDiffer`).
+    and columns are always shown, even when empty (`ignoreEmptyChanges` in `SheetDiffer`);
+  - a right-click inside the selected block keeps the selection, so "Clear formatting",
+    "Clear contents" and paste act on the whole block; only a right-click outside the block
+    selects the clicked cell. Windows reports the popup trigger on *release*, so the
+    right-button press in `XlsGridComponent.mousePressed` must not fall through to
+    `selectRange` - `showPopup` decides on the release. A row/column header right-click still
+    selects that row/column, as in Excel.
 
 ## Environment
 

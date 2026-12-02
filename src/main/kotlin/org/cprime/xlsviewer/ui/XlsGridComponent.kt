@@ -187,19 +187,27 @@ class XlsGridComponent : JComponent(), Scrollable {
                     showPopup(event)
                     return
                 }
-                if (!SwingUtilities.isLeftMouseButton(event) && !SwingUtilities.isRightMouseButton(event)) return
+                if (SwingUtilities.isRightMouseButton(event)) {
+                    // Windows reports the popup trigger on release, so a right press must not
+                    // collapse the selected block: showPopup keeps it when the click is inside
+                    // the selection and only then replaces it.
+                    requestFocusInWindow()
+                    if (isEditing) commitEdit()
+                    return
+                }
+                if (!SwingUtilities.isLeftMouseButton(event)) return
                 requestFocusInWindow()
                 if (isEditing && !commitEdit()) return
                 val cell = cellAt(event.x, event.y) ?: return
                 val region = sheet?.anchorOf(cell.first, cell.second) ?: return
-                if (event.isShiftDown && SwingUtilities.isLeftMouseButton(event)) {
+                if (event.isShiftDown) {
                     selectRange(anchorRow, anchorCol, region.startRow, region.startCol, true)
                 } else {
                     anchorRow = region.startRow
                     anchorCol = region.startCol
                     selectRange(anchorRow, anchorCol, region.startRow, region.startCol, false)
                 }
-                dragging = SwingUtilities.isLeftMouseButton(event)
+                dragging = true
             }
 
             override fun mouseReleased(event: MouseEvent) {
