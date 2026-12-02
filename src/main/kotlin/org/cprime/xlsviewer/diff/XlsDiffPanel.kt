@@ -22,6 +22,7 @@ import org.cprime.xlsviewer.model.SheetTab
 import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.LfsPointer
 import org.cprime.xlsviewer.parse.NotAnExcelFileException
+import org.cprime.xlsviewer.parse.WorkbookDamagedException
 import org.cprime.xlsviewer.parse.WorkbookEncryptedException
 import org.cprime.xlsviewer.parse.XlsLfsPointerException
 import org.cprime.xlsviewer.parse.WorkbookParseException
@@ -522,6 +523,7 @@ class XlsDiffPanel(
         val title = when (throwable) {
             is XlsLfsPointerException -> XlsViewerBundle.message("error.lfs.title")
             is WorkbookEncryptedException -> XlsViewerBundle.message("error.encrypted.title")
+            is WorkbookDamagedException -> XlsViewerBundle.message("error.damaged.title")
             is NotAnExcelFileException -> XlsViewerBundle.message("error.notExcel.title")
             else -> XlsViewerBundle.message("diff.error.title")
         }
@@ -533,6 +535,7 @@ class XlsDiffPanel(
             )
 
             is WorkbookEncryptedException -> XlsViewerBundle.message("error.encrypted.text")
+            is WorkbookDamagedException -> XlsViewerBundle.message("error.damaged.text")
             is NotAnExcelFileException -> XlsViewerBundle.message("error.notExcel.text")
             is WorkbookParseException -> throwable.message ?: XlsViewerBundle.message("error.generic.text")
             else -> throwable.message ?: throwable.javaClass.simpleName

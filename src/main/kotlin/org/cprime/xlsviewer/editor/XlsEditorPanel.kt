@@ -15,7 +15,6 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.util.ThrowableComputable
 import com.intellij.openapi.vfs.ReadonlyStatusHandler
-import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.ui.JBColor
 import com.intellij.ui.components.JBLabel
@@ -66,6 +65,7 @@ import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
 import java.io.IOException
 import java.nio.channels.FileChannel
+import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 import java.util.Locale
 import javax.swing.AbstractAction
@@ -109,6 +109,7 @@ class XlsEditorPanel(
     private val errorTitle = JBLabel("")
     private val errorText = JBTextArea()
     private val copyCommandButton = JButton(XlsViewerBundle.message("error.lfs.copy"))
+    private val repairButton = JButton(XlsViewerBundle.message("error.staleCache.repair"))
     private val saveButton = JButton(AllIcons.Actions.MenuSaveall)
     private val undoButton = JButton(AllIcons.Actions.Undo)
     private val redoButton = JButton(AllIcons.Actions.Redo)
@@ -324,6 +325,11 @@ class XlsEditorPanel(
         copyCommandButton.margin = Insets(2, 8, 2, 8)
         copyCommandButton.addActionListener { copyLfsCommand() }
         buttons.add(copyCommandButton)
+        repairButton.isFocusable = false
+        repairButton.isVisible = false
+        repairButton.margin = Insets(2, 8, 2, 8)
+        repairButton.addActionListener { repairStaleCopy() }
+        buttons.add(repairButton)
 
         val panel = JPanel(BorderLayout(0, 12))
         panel.border = JBUI.Borders.empty(28)
@@ -405,23 +411,35 @@ class XlsEditorPanel(
             private var result: XlsDocument? = null
             private var source: ByteArray? = null
             private var failure: Throwable? = null
+            private var staleCopy = false
 
             override fun run(indicator: ProgressIndicator) {
                 indicator.isIndeterminate = true
                 val startedAt = System.nanoTime()
                 try {
-                    var bytes = readSource()
+                    val bytes = readSource()
                     val readAt = System.nanoTime()
                     try {
                         result = parseWorkbook(bytes, indicator)
                     } catch (first: Throwable) {
                         if (!canBeStaleCopy(first)) throw first
                         // A failed save can leave the VFS with the new content and the old
-                        // length, so the cached copy does not parse. Drop it and retry on disk.
-                        LOG.info("XLS editor: cached copy of ${file.path} does not parse, reloading from disk")
-                        refreshFromDisk()
-                        bytes = readSource()
-                        result = parseWorkbook(bytes, indicator)
+                        // length, and neither a refresh nor "Reload All from Disk" drops that
+                        // copy. Check the file on disk: when it parses, only the IDE copy is
+                        // stale, and the user can repair it from the error card. The plugin only
+                        // ever saves files it may edit, so larger workbooks are not diagnosed.
+                        val diskBytes = if (bytes.size.toLong() <= MAX_EDITABLE_BYTES) readSourceFromDisk() else null
+                        if (diskBytes == null) throw first
+                        try {
+                            parseWorkbook(diskBytes, indicator)
+                        } catch (canceled: ProcessCanceledException) {
+                            throw canceled
+                        } catch (second: Throwable) {
+                            throw first
+                        }
+                        LOG.info("XLS editor: the cached copy of ${file.path} is stale, the disk copy is fine")
+                        staleCopy = true
+                        return
                     }
                     source = bytes
                     val parsedAt = System.nanoTime()
@@ -437,6 +455,10 @@ class XlsEditorPanel(
 
             override fun onSuccess() {
                 if (disposed || generation != loadGeneration) return
+                if (staleCopy) {
+                    showStaleCache()
+                    return
+                }
                 val loaded = result
                 val bytes = source
                 val error = failure
@@ -451,6 +473,21 @@ class XlsEditorPanel(
 
     private fun readSource(): ByteArray =
         ApplicationManager.getApplication().runReadAction(Computable { file.contentsToByteArray() })
+
+    /**
+     * Reads the file straight from the local file system, bypassing the VFS content cache. The
+     * cache can keep the bytes of a failed save cut to the previous length, and neither a refresh
+     * nor "Reload All from Disk" drops it: `contentsToByteArray` ignores the MUST_RELOAD_CONTENT
+     * flag. Returns null for non-local files and on I/O errors.
+     */
+    private fun readSourceFromDisk(): ByteArray? {
+        val path = ApplicationManager.getApplication().runReadAction(Computable {
+            if (file.isValid && file.isInLocalFileSystem) runCatching { file.toNioPath() }.getOrNull() else null
+        }) ?: return null
+        return runCatching { Files.readAllBytes(path) }
+            .onFailure { LOG.info("XLS editor: cannot read ${file.path} from disk: ${it.message}") }
+            .getOrNull()
+    }
 
     private fun parseWorkbook(bytes: ByteArray, indicator: ProgressIndicator): XlsDocument =
         WorkbookParser.open(bytes, locale) { name ->
@@ -468,13 +505,45 @@ class XlsEditorPanel(
             error !is XlsLfsPointerException
 
     /**
-     * Forces the VFS to re-read [file] from disk. A normal timestamp-based refresh can consider
-     * the file up to date, so mark it dirty first. Must not be called from a read action.
+     * Repairs the stale VFS copy the way a manual "copy the file over itself" does: writing the
+     * disk bytes through [VirtualFile.setBinaryContent] replaces the cached content, and the VFS
+     * then takes the length and timestamp from the file on disk. The disk may still be locked, in
+     * which case only the cached copy is rewritten; [load] tells whether that was enough.
      */
-    private fun refreshFromDisk() {
-        if (!file.isValid || !file.isInLocalFileSystem) return
-        runCatching { VfsUtil.markDirtyAndRefresh(false, false, false, file) }
-            .onFailure { LOG.info("XLS editor: cannot refresh ${file.path}: ${it.message}") }
+    private fun repairStaleCopy() {
+        if (busy || saving || disposed) return
+        busy = true
+        repairButton.isEnabled = false
+        updateEditActions()
+        object : Task.Backgroundable(project, XlsViewerBundle.message("task.repairing"), false) {
+            override fun run(indicator: ProgressIndicator) {
+                indicator.isIndeterminate = true
+                val bytes = readSourceFromDisk() ?: return
+                try {
+                    ApplicationManager.getApplication().runWriteAction {
+                        file.setBinaryContent(bytes)
+                    }
+                    LOG.info("XLS editor: rewrote ${file.path} to repair the cached copy")
+                } catch (throwable: Throwable) {
+                    // The disk write may fail again (read-only or locked), but the cached content
+                    // is replaced before the write, so the repair may still have succeeded.
+                    LOG.info("XLS editor: repair write of ${file.path} failed: ${throwable.message}")
+                }
+            }
+
+            override fun onSuccess() {
+                busy = false
+                if (disposed) return
+                load()
+            }
+
+            override fun onThrowable(error: Throwable) {
+                busy = false
+                if (disposed) return
+                LOG.warn("XLS editor: cannot repair the cached copy of ${file.path}", error)
+                load()
+            }
+        }.queue()
     }
 
     private fun onDocumentLoaded(loaded: XlsDocument, bytes: ByteArray) {
@@ -520,12 +589,9 @@ class XlsEditorPanel(
     }
 
     private fun showError(throwable: Throwable) {
-        editSession = null
-        grid.workbookId = null
-        grid.editingEnabled = false
-        readOnly = true
-        readOnlyBecauseOfSize = false
+        resetDocumentAfterFailure()
         copyCommandButton.isVisible = throwable is XlsLfsPointerException
+        repairButton.isVisible = false
         val (title, text) = describeError(throwable)
         LOG.warn("XLS editor error: ${throwable.message}", throwable)
         errorTitle.text = title
@@ -533,6 +599,30 @@ class XlsEditorPanel(
         errorText.caretPosition = 0
         showCard(CARD_ERROR)
         updateEditActions()
+    }
+
+    /**
+     * The workbook on disk is fine, but the VFS serves a stale copy of it, which a normal refresh
+     * cannot drop. Offer the explicit repair instead of silently reading from disk.
+     */
+    private fun showStaleCache() {
+        resetDocumentAfterFailure()
+        copyCommandButton.isVisible = false
+        repairButton.isVisible = true
+        repairButton.isEnabled = true
+        errorTitle.text = XlsViewerBundle.message("error.staleCache.title")
+        errorText.text = XlsViewerBundle.message("error.staleCache.text")
+        errorText.caretPosition = 0
+        showCard(CARD_ERROR)
+        updateEditActions()
+    }
+
+    private fun resetDocumentAfterFailure() {
+        editSession = null
+        grid.workbookId = null
+        grid.editingEnabled = false
+        readOnly = true
+        readOnlyBecauseOfSize = false
     }
 
     private fun copyLfsCommand() {
@@ -1151,11 +1241,7 @@ class XlsEditorPanel(
 
     private fun writeBytes(bytes: ByteArray): Boolean {
         if (isWriteDenied()) {
-            Messages.showErrorDialog(
-                project,
-                XlsViewerBundle.message("edit.save.locked.text"),
-                XlsViewerBundle.message("edit.save.locked.title"),
-            )
+            showLockedMessage()
             return false
         }
         return try {
@@ -1164,12 +1250,21 @@ class XlsEditorPanel(
             }
             true
         } catch (throwable: Throwable) {
-            // setBinaryContent stores the content before the disk write, so a failure can leave
-            // the VFS serving the new bytes with the old length. Drop that copy right away.
-            refreshFromDisk()
-            showEditError(throwable)
+            // The VFS stores the content before the disk write, so this failure can leave a stale
+            // cached copy behind. There is no public API to drop it: reopening the file offers the
+            // "Try to repair" action, and a successful save replaces the copy anyway.
+            LOG.warn("XLS editor save failed for ${file.path}", throwable)
+            if (throwable is IOException) showLockedMessage() else showEditError(throwable)
             false
         }
+    }
+
+    private fun showLockedMessage() {
+        Messages.showErrorDialog(
+            project,
+            XlsViewerBundle.message("edit.save.locked.text"),
+            XlsViewerBundle.message("edit.save.locked.title"),
+        )
     }
 
     /**

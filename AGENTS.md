@@ -242,14 +242,20 @@ Only when explicitly asked to release:
     prompt; the project-close path uses `VetoableProjectManagerListener`;
   - the viewer's cell editor is an overlay `JTextField` inside `XlsGridComponent`; commit it
     before sheet switches, zoom changes, saves, structural edits and undo/redo.
-  - a workbook opened in Excel/LibreOffice is locked by Windows: `setBinaryContent` fails with
-    a sharing violation *after* the VFS has already stored the new bytes, so the VFS can keep
-    serving the new content cut to the old length (POI then reports a truncated OLE2 block).
-    `XlsEditorPanel.writeBytes` first probes the file with a write-only `FileChannel` (no
-    `TRUNCATE_EXISTING`) and shows `edit.save.locked.*` instead of writing; after any failed
-    write it forces `VfsUtil.markDirtyAndRefresh`, and `load` retries once after the same
-    refresh when the cached copy does not parse. Do not remove these refreshes: without them
-    the editor cannot reopen the file until the IDE restarts.
+  - a workbook opened in Excel/LibreOffice is locked by Windows: `setBinaryContent` stores the
+    new content in the VFS *before* it writes the file, and on failure `PersistentFSImpl`
+    resets the recorded length/timestamp from the disk. The VFS record then serves the new
+    bytes cut to the old length (POI reports a truncated OLE2 block), and `contentsToByteArray`
+    ignores the `MUST_RELOAD_CONTENT` flag, so neither `VfsUtil.markDirtyAndRefresh` nor
+    "Reload All from Disk" drops that copy. Therefore:
+    - `XlsEditorPanel.writeBytes` probes the file with a write-only `FileChannel` (no
+      `TRUNCATE_EXISTING`) and shows `edit.save.locked.*` instead of writing;
+    - `XlsEditorPanel.load` distinguishes a stale cached copy from a damaged file by parsing
+      the disk copy and shows `error.staleCache.*` with the "Try to repair" button, which
+      writes the disk bytes back through `setBinaryContent` (the same trick as copying the file
+      over itself) and reloads. Never open the disk copy silently and never refresh instead.
+    - when the repair cannot help, the UI points at `File | Invalidate Caches…` with "Clear
+      file system cache", which is the only public way to drop the cached content.
   - copy/paste pitfalls:
     - formatting is transferred by reusing the source XF record (`WorkbookEdit.SetCellFormat`),
       which only works inside one workbook. `ClipboardBlock.workbookId` decides: a block from
