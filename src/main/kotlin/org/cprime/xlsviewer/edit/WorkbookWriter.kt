@@ -68,6 +68,9 @@ object WorkbookWriter {
         try {
             when (edit) {
                 is WorkbookEdit.SetCell -> applySetCell(sheet, edit, styleCache)
+                is WorkbookEdit.SetCellFormat -> applyCellFormat(sheet, edit)
+                is WorkbookEdit.ClearFormat -> clearFormat(sheet, edit)
+                is WorkbookEdit.ClearValues -> clearValues(sheet, edit)
                 is WorkbookEdit.InsertRows -> insertRows(sheet, edit.row, edit.count)
                 is WorkbookEdit.DeleteRows -> deleteRows(sheet, edit.row, edit.count)
                 is WorkbookEdit.InsertColumns -> insertColumns(sheet, edit.col, edit.count)
@@ -101,8 +104,57 @@ object WorkbookWriter {
                 applyDateFormat(sheet.workbook, cell, value.format, styleCache)
                 cell.setCellValue(DateUtil.getExcelDate(value.value, uses1904Dates(sheet.workbook)))
             }
+
+            is CellValue.ErrorValue -> cell.setCellErrorValue(value.code)
         }
     }
+
+    /**
+     * Applies an existing style record to one cell. The index comes from the same workbook
+     * (the viewer only copies formatting inside one workbook); an unknown index falls back to
+     * the default style instead of failing the whole save.
+     */
+    private fun applyCellFormat(sheet: Sheet, edit: WorkbookEdit.SetCellFormat) {
+        val maxRows = sheet.workbook.spreadsheetVersion.lastRowIndex
+        val maxCols = sheet.workbook.spreadsheetVersion.lastColumnIndex
+        if (edit.row !in 0..maxRows || edit.col !in 0..maxCols) {
+            throw EditException("Cell ${edit.row + 1}:${edit.col + 1} is outside the sheet")
+        }
+        val row = sheet.getRow(edit.row) ?: sheet.createRow(edit.row)
+        val cell = row.getCell(edit.col) ?: row.createCell(edit.col)
+        cell.cellStyle = cellStyleAt(sheet.workbook, edit.xfIndex)
+    }
+
+    private fun clearFormat(sheet: Sheet, edit: WorkbookEdit.ClearFormat) {
+        for (row in sheet) {
+            if (row.rowNum < edit.startRow || row.rowNum > edit.endRow) continue
+            val last = min(row.lastCellNum.toInt() - 1, edit.endCol)
+            for (col in max(edit.startCol, 0)..last) {
+                val cell = row.getCell(col) ?: continue
+                // null removes the cell-level style completely, so the cell falls back to the
+                // workbook (and row/column) default instead of an arbitrary XF index.
+                cell.cellStyle = null
+            }
+        }
+    }
+
+    private fun clearValues(sheet: Sheet, edit: WorkbookEdit.ClearValues) {
+        for (row in sheet) {
+            if (row.rowNum < edit.startRow || row.rowNum > edit.endRow) continue
+            val last = min(row.lastCellNum.toInt() - 1, edit.endCol)
+            for (col in max(edit.startCol, 0)..last) {
+                // setBlank keeps the style of the cell, which is what "clear contents" means.
+                row.getCell(col)?.setBlank()
+            }
+        }
+    }
+
+    private fun cellStyleAt(workbook: Workbook, index: Int): CellStyle =
+        if (index in 0 until workbook.numCellStyles) {
+            workbook.getCellStyleAt(index)
+        } else {
+            workbook.getCellStyleAt(0)
+        }
 
     private fun applyDateFormat(
         workbook: Workbook,

@@ -1,8 +1,10 @@
 package org.cprime.xlsviewer.ui
 
-import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import org.cprime.xlsviewer.edit.ClipboardBlock
+import org.cprime.xlsviewer.edit.ClipboardCell
+import org.cprime.xlsviewer.edit.TsvCodec
 import org.cprime.xlsviewer.model.BorderKind
 import org.cprime.xlsviewer.model.BorderSide
 import org.cprime.xlsviewer.model.Borders
@@ -24,7 +26,6 @@ import java.awt.Graphics
 import java.awt.Graphics2D
 import java.awt.Rectangle
 import java.awt.RenderingHints
-import java.awt.datatransfer.StringSelection
 import java.awt.event.ActionEvent
 import java.awt.event.FocusAdapter
 import java.awt.event.FocusEvent
@@ -88,6 +89,21 @@ class XlsGridComponent : JComponent(), Scrollable {
     /** Context-menu callback for the grid body. */
     var onPopup: ((row: Int, col: Int, event: MouseEvent) -> Unit)? = null
 
+    /** Paste requested by `Ctrl+V`; the editor panel decides whether the workbook is editable. */
+    var onPaste: (() -> Unit)? = null
+
+    /** Called when the selection is larger than the clipboard limit, so read-only grids stay silent. */
+    var onClipboardWarning: (() -> Unit)? = null
+
+    /**
+     * Identity of the workbook shown in this grid, supplied by the editor. Copied cells carry it
+     * so a paste can reuse the style records only inside the same workbook.
+     */
+    var workbookId: String? = null
+
+    /** Date system of the displayed workbook, needed when a copied date leaves this workbook. */
+    var date1904: Boolean = false
+
     /** Editing is enabled only for writable workbooks in the normal viewer (not in the diff). */
     var editingEnabled: Boolean = false
         set(value) {
@@ -143,6 +159,9 @@ class XlsGridComponent : JComponent(), Scrollable {
         bindKey(KeyEvent.VK_ENTER, 0) { move(1, 0, false) }
         bindKey(KeyEvent.VK_TAB, 0) { move(0, 1, false) }
         bindKey(KeyEvent.VK_C, KeyEvent.CTRL_DOWN_MASK) { copySelection() }
+        bindKey(KeyEvent.VK_V, KeyEvent.CTRL_DOWN_MASK) {
+            if (editingEnabled && !isEditing) onPaste?.invoke()
+        }
         bindKey(KeyEvent.VK_F2, 0) { beginEdit(activeRow, activeCol, selectAll = true) }
         bindKey(KeyEvent.VK_DELETE, 0) { if (!isEditing) onClearSelection?.invoke() }
         bindKey(KeyEvent.VK_BACK_SPACE, 0) { if (!isEditing) onClearSelection?.invoke() }
@@ -211,9 +230,13 @@ class XlsGridComponent : JComponent(), Scrollable {
         requestFocusInWindow()
         if (isEditing && !commitEdit()) return
         val region = sheet?.anchorOf(cell.first, cell.second) ?: return
-        anchorRow = region.startRow
-        anchorCol = region.startCol
-        selectRange(anchorRow, anchorCol, region.startRow, region.startCol, false)
+        // Right-clicking inside the current selection keeps it: "Clear formatting", "Clear
+        // contents" and paste then act on the whole selected block, as in Excel.
+        if (!selection.contains(cell.first, cell.second)) {
+            anchorRow = region.startRow
+            anchorCol = region.startCol
+            selectRange(anchorRow, anchorCol, region.startRow, region.startCol, false)
+        }
         onPopup?.invoke(region.startRow, region.startCol, event)
     }
 
@@ -458,20 +481,77 @@ class XlsGridComponent : JComponent(), Scrollable {
     }
 
     fun copySelection() {
-        val sheet = sheet ?: return
-        val text = buildString {
-            for (row in selection.startRow..selection.endRow) {
-                if (row > selection.startRow) append('\n')
-                for (col in selection.startCol..selection.endCol) {
-                    if (col > selection.startCol) append('\t')
-                    val value = sheet.cell(row, col)?.text ?: ""
-                    append(value.replace('\t', ' ').replace('\n', ' '))
-                }
+        val block = selectionBlock() ?: return
+        val text = TsvCodec.encode(block.rows.map { row -> row.map { it.text } })
+        XlsClipboard.copy(block, text)
+    }
+
+    /**
+     * The copied area. A selection made by clicking a row or column header covers the whole
+     * sheet dimension, so it is trimmed to the used range; otherwise an `.xlsx` column would
+     * copy more than a million cells.
+     */
+    internal fun copyRange(): CellRange? {
+        val sheet = sheet ?: return null
+        var range = selection.normalized()
+        val fullRows = range.startRow == 0 && range.endRow >= sheet.rowCount - 1
+        val fullCols = range.startCol == 0 && range.endCol >= sheet.colCount - 1
+        if (fullRows || fullCols) {
+            if (sheet.usedRows <= 0 || sheet.usedCols <= 0) {
+                return CellRange.single(range.startRow, range.startCol)
             }
+            range = CellRange(
+                range.startRow,
+                range.startCol,
+                min(range.endRow, sheet.usedRows - 1),
+                min(range.endCol, sheet.usedCols - 1),
+            )
         }
-        if (text.isNotEmpty()) {
-            CopyPasteManager.getInstance().setContents(StringSelection(text))
+        if (range.endRow < range.startRow || range.endCol < range.startCol) {
+            return CellRange.single(range.startRow, range.startCol)
         }
+        return range
+    }
+
+    internal fun selectionBlock(): ClipboardBlock? {
+        val sheet = sheet ?: return null
+        val range = copyRange() ?: return null
+        if (range.rowCount.toLong() * range.colCount > ClipboardBlock.MAX_CELLS) {
+            onClipboardWarning?.invoke()
+            return null
+        }
+        val rows = ArrayList<List<ClipboardCell>>(range.rowCount)
+        for (row in range.startRow..range.endRow) {
+            val cells = ArrayList<ClipboardCell>(range.colCount)
+            for (col in range.startCol..range.endCol) {
+                val cell = sheet.cell(row, col)
+                cells += ClipboardCell(
+                    text = cell?.text ?: "",
+                    kind = cell?.kind ?: CellKind.BLANK,
+                    numeric = cell?.numericValue,
+                    styleId = cell?.styleId ?: 0,
+                    formatOverride = cell?.formatOverride,
+                )
+            }
+            rows += cells
+        }
+        return ClipboardBlock(workbookId, rows, date1904)
+    }
+
+    /** Selects a whole area, used after a paste to show what was written. */
+    fun selectArea(range: CellRange) {
+        val sheet = sheet ?: return
+        val r0 = range.startRow.coerceIn(0, sheet.rowCount - 1)
+        val c0 = range.startCol.coerceIn(0, sheet.colCount - 1)
+        val r1 = range.endRow.coerceIn(r0, sheet.rowCount - 1)
+        val c1 = range.endCol.coerceIn(c0, sheet.colCount - 1)
+        anchorRow = r0
+        anchorCol = c0
+        activeRow = r0
+        activeCol = c0
+        selection = CellRange(r0, c0, r1, c1)
+        notifySelection(true)
+        requestFocusInWindow()
     }
 
     fun scrollToActive() {

@@ -26,10 +26,12 @@ import org.cprime.xlsviewer.XlsViewerSettings
 import org.cprime.xlsviewer.edit.CellParseResult
 import org.cprime.xlsviewer.edit.CellValue
 import org.cprime.xlsviewer.edit.CellValueParser
+import org.cprime.xlsviewer.edit.ClipboardBlock
 import org.cprime.xlsviewer.edit.EditException
 import org.cprime.xlsviewer.edit.EditSession
 import org.cprime.xlsviewer.edit.EditSession.RedoPlan
 import org.cprime.xlsviewer.edit.EditSession.UndoPlan
+import org.cprime.xlsviewer.edit.TsvCodec
 import org.cprime.xlsviewer.edit.WorkbookEdit
 import org.cprime.xlsviewer.edit.WorkbookWriter
 import org.cprime.xlsviewer.model.SheetTab
@@ -40,6 +42,7 @@ import org.cprime.xlsviewer.parse.WorkbookEncryptedException
 import org.cprime.xlsviewer.parse.WorkbookParseException
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.parse.XlsLfsPointerException
+import org.cprime.xlsviewer.ui.XlsClipboard
 import org.cprime.xlsviewer.ui.XlsColumnHeader
 import org.cprime.xlsviewer.ui.XlsCorner
 import org.cprime.xlsviewer.ui.XlsGridComponent
@@ -134,10 +137,24 @@ class XlsEditorPanel(
 
     internal fun editCellForTests(row: Int, col: Int, text: String): Boolean = commitCell(row, col, text)
 
+    internal fun gridForTests(): XlsGridComponent = grid
+
+    internal fun pasteForTests(): Boolean = pasteFromClipboard()
+
+    internal fun clearFormattingForTests(): Boolean = clearSelectionFormatting()
+
+    internal fun clearContentsForTests(): Boolean = clearSelectionContents()
+
+    internal fun undoForTests() = undo()
+
+    internal fun fileForTests(): VirtualFile = file
+
     init {
         grid.onSelectionChanged = { updateStatus() }
         grid.onCellEditCommitted = { row, col, text -> commitCell(row, col, text) }
-        grid.onClearSelection = { clearActiveCell() }
+        grid.onClearSelection = { clearSelectionContents() }
+        grid.onPaste = { pasteFromClipboard() }
+        grid.onClipboardWarning = { showClipboardLimit() }
         grid.onUndo = { undo() }
         grid.onRedo = { redo() }
         grid.onRowHeaderClick = { row ->
@@ -374,6 +391,7 @@ class XlsEditorPanel(
         val generation = ++loadGeneration
         editSession = null
         document = null
+        grid.workbookId = null
         grid.editingEnabled = false
         syncModifiedState()
         updateEditActions()
@@ -422,6 +440,8 @@ class XlsEditorPanel(
     private fun onDocumentLoaded(loaded: XlsDocument, bytes: ByteArray) {
         document = loaded
         editSession = EditSession(locale, bytes, loaded)
+        grid.workbookId = editSession?.id
+        grid.date1904 = loaded.date1904
         loadedStamp = file.modificationStamp
         val truncated = loaded.warnings.any { it.contains("too large", ignoreCase = true) }
         readOnlyBecauseOfSize = bytes.size > MAX_EDITABLE_BYTES || truncated
@@ -461,6 +481,7 @@ class XlsEditorPanel(
 
     private fun showError(throwable: Throwable) {
         editSession = null
+        grid.workbookId = null
         grid.editingEnabled = false
         readOnly = true
         readOnlyBecauseOfSize = false
@@ -734,14 +755,127 @@ class XlsEditorPanel(
         }
     }
 
-    private fun clearActiveCell() {
-        if (!editableNow()) return
-        val session = editSession ?: return
-        val sheet = grid.sheet ?: return
-        if (sheet.cell(grid.activeRow, grid.activeCol) == null) return
-        session.applyCell(sheet.index, grid.activeRow, grid.activeCol, CellValue.Blank)
+    private fun clearSelectionContents(): Boolean {
+        if (!editableNow()) return false
+        if (!grid.commitEdit()) return false
+        val session = editSession ?: return false
+        val sheet = grid.sheet ?: return false
+        val selection = grid.selection
+        val changed = session.applyClearValues(
+            sheet.index,
+            selection.startRow,
+            selection.endRow,
+            selection.startCol,
+            selection.endCol,
+        )
+        if (changed) {
+            refreshSheet(session, structural = false)
+            updateAfterEdit()
+        }
+        return changed
+    }
+
+    private fun clearSelectionFormatting(): Boolean {
+        if (!editableNow()) return false
+        if (!grid.commitEdit()) return false
+        val session = editSession ?: return false
+        val sheet = grid.sheet ?: return false
+        val selection = grid.selection
+        val changed = session.applyClearFormat(
+            sheet.index,
+            selection.startRow,
+            selection.endRow,
+            selection.startCol,
+            selection.endCol,
+        )
+        if (changed) {
+            refreshSheet(session, structural = false)
+            updateAfterEdit()
+        }
+        return changed
+    }
+
+    /**
+     * Pastes the clipboard at the top-left corner of the selection. A block copied from this very
+     * workbook keeps its formatting (the style records are reused); anything else is pasted as
+     * values into the existing formatting.
+     */
+    private fun pasteFromClipboard(): Boolean {
+        if (!editableNow()) return false
+        if (!grid.commitEdit()) return false
+        val session = editSession ?: return false
+        val sheet = grid.sheet ?: return false
+        val targetRow = grid.selection.startRow
+        val targetCol = grid.selection.startCol
+        val block = XlsClipboard.readBlock()
+        val result = if (block != null) {
+            val sameWorkbook = block.workbookId != null && block.workbookId == session.id
+            session.applyPaste(sheet.index, targetRow, targetCol, block, sameWorkbook)
+        } else {
+            val text = XlsClipboard.readText() ?: return false
+            pasteText(session, sheet.index, targetRow, targetCol, text)
+        } ?: return false
+
         refreshSheet(session, structural = false)
+        grid.selectArea(result.range)
         updateAfterEdit()
+        if (result.clipped) {
+            Messages.showWarningDialog(
+                project,
+                XlsViewerBundle.message("edit.paste.clipped"),
+                XlsViewerBundle.message("edit.title"),
+            )
+        }
+        return true
+    }
+
+    private fun pasteText(
+        session: EditSession,
+        sheetIndex: Int,
+        targetRow: Int,
+        targetCol: Int,
+        text: String,
+    ): EditSession.PasteResult? {
+        val rows = TsvCodec.decode(text)
+        if (rows.isEmpty()) return null
+        val width = rows.maxOf { it.size }
+        if (width <= 0) return null
+        if (rows.size.toLong() * width > ClipboardBlock.MAX_CELLS) {
+            showClipboardLimit()
+            return null
+        }
+        val sheet = session.document.sheets.firstOrNull { it.index == sheetIndex } ?: return null
+        val parser = CellValueParser(locale)
+        var rejectedFormula = false
+        val values = rows.mapIndexed { rowOffset, cells ->
+            cells.mapIndexed { colOffset, cellText ->
+                val existing = sheet.cell(targetRow + rowOffset, targetCol + colOffset)
+                val style = sheet.styles[existing?.styleId ?: 0]
+                when (val parsed = parser.parsePasted(cellText, style)) {
+                    is CellParseResult.Success -> parsed.value
+                    CellParseResult.FormulaNotSupported -> {
+                        rejectedFormula = true
+                        CellValue.Text(cellText)
+                    }
+                }
+            }
+        }
+        if (rejectedFormula) {
+            Messages.showWarningDialog(
+                project,
+                XlsViewerBundle.message("edit.paste.formula"),
+                XlsViewerBundle.message("edit.title"),
+            )
+        }
+        return session.applyValues(sheetIndex, targetRow, targetCol, values)
+    }
+
+    private fun showClipboardLimit() {
+        Messages.showWarningDialog(
+            project,
+            XlsViewerBundle.message("edit.paste.tooLarge", ClipboardBlock.MAX_CELLS),
+            XlsViewerBundle.message("edit.title"),
+        )
     }
 
     private fun undo() {
@@ -752,6 +886,13 @@ class XlsEditorPanel(
             null -> return
             is UndoPlan.Cell -> {
                 if (session.commitUndoCell(plan.entry)) {
+                    refreshSheet(session, structural = false)
+                    updateAfterEdit()
+                }
+            }
+
+            is UndoPlan.Block -> {
+                if (session.commitUndoBlock(plan.entry)) {
                     refreshSheet(session, structural = false)
                     updateAfterEdit()
                 }
@@ -776,6 +917,13 @@ class XlsEditorPanel(
             null -> return
             is RedoPlan.Cell -> {
                 if (session.commitRedoCell(plan.entry)) {
+                    refreshSheet(session, structural = false)
+                    updateAfterEdit()
+                }
+            }
+
+            is RedoPlan.Block -> {
+                if (session.commitRedoBlock(plan.entry)) {
                     refreshSheet(session, structural = false)
                     updateAfterEdit()
                 }
@@ -998,6 +1146,8 @@ class XlsEditorPanel(
         val sheet = grid.sheet ?: return
         val maxRows = editSession?.document?.maxRows ?: Int.MAX_VALUE
         val menu = JPopupMenu()
+        addClipboardItems(menu)
+        menu.addSeparator()
         val above = menuItem("edit.menu.insertRowAbove") {
             applyStructural(WorkbookEdit.InsertRows(sheet.index, row, 1))
         }
@@ -1019,6 +1169,8 @@ class XlsEditorPanel(
         val sheet = grid.sheet ?: return
         val maxCols = editSession?.document?.maxCols ?: Int.MAX_VALUE
         val menu = JPopupMenu()
+        addClipboardItems(menu)
+        menu.addSeparator()
         val left = menuItem("edit.menu.insertColumnLeft") {
             applyStructural(WorkbookEdit.InsertColumns(sheet.index, col, 1))
         }
@@ -1044,9 +1196,7 @@ class XlsEditorPanel(
         val editCell = menuItem("edit.menu.editCell") { grid.beginEdit(row, col) }
         editCell.isEnabled = editableNow()
         menu.add(editCell)
-        val clear = menuItem("edit.menu.clear") { clearActiveCell() }
-        clear.isEnabled = editableNow()
-        menu.add(clear)
+        addClipboardItems(menu)
         menu.addSeparator()
 
         val rowAbove = menuItem("edit.menu.insertRowAbove") {
@@ -1103,8 +1253,29 @@ class XlsEditorPanel(
         applyStructural(WorkbookEdit.DeleteColumns(sheet.index, selection.startCol, selection.colCount))
     }
 
-    private fun menuItem(key: String, action: () -> Unit): JMenuItem {
+    /** Copy / paste / clear entries shared by the cell, row and column context menus. */
+    private fun addClipboardItems(menu: JPopupMenu) {
+        val copy = menuItem("edit.menu.copy", KeyStroke.getKeyStroke(KeyEvent.VK_C, InputEvent.CTRL_DOWN_MASK)) {
+            grid.copySelection()
+        }
+        copy.isEnabled = grid.sheet != null
+        val paste = menuItem("edit.menu.paste", KeyStroke.getKeyStroke(KeyEvent.VK_V, InputEvent.CTRL_DOWN_MASK)) {
+            pasteFromClipboard()
+        }
+        paste.isEnabled = editableNow() && XlsClipboard.hasContent()
+        menu.add(copy)
+        menu.add(paste)
+        val clear = menuItem("edit.menu.clear") { clearSelectionContents() }
+        clear.isEnabled = editableNow()
+        menu.add(clear)
+        val clearFormat = menuItem("edit.menu.clearFormat") { clearSelectionFormatting() }
+        clearFormat.isEnabled = editableNow()
+        menu.add(clearFormat)
+    }
+
+    private fun menuItem(key: String, accelerator: KeyStroke? = null, action: () -> Unit): JMenuItem {
         val item = JMenuItem(XlsViewerBundle.message(key))
+        if (accelerator != null) item.accelerator = accelerator
         item.addActionListener { action() }
         return item
     }
@@ -1148,6 +1319,8 @@ class XlsEditorPanel(
         grid.onSelectionChanged = null
         grid.onCellEditCommitted = null
         grid.onClearSelection = null
+        grid.onPaste = null
+        grid.onClipboardWarning = null
         grid.onUndo = null
         grid.onRedo = null
         grid.onRowHeaderClick = null

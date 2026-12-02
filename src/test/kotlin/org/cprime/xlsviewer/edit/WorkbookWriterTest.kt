@@ -456,6 +456,130 @@ class WorkbookWriterTest {
         }
     }
 
+    @Test
+    fun `copies cell formatting by reusing the style record`() {
+        for (format in Format.values()) {
+            val source = write(format) { workbook, sheet ->
+                val bold = workbook.createFont().apply { bold = true }
+                val style = workbook.createCellStyle().apply {
+                    setFont(bold)
+                    fillForegroundColor = IndexedColors.YELLOW.index
+                    fillPattern = FillPatternType.SOLID_FOREGROUND
+                    dataFormat = workbook.createDataFormat().getFormat("0.00%")
+                }
+                val row = sheet.createRow(0)
+                row.createCell(0).apply {
+                    setCellValue(0.25)
+                    cellStyle = style
+                }
+                row.createCell(1).setCellValue("target")
+            }
+            val parsed = WorkbookParser.open(source, Locale.US).sheets.single()
+            val sourceStyle = parsed.styles[parsed.cell(0, 0)!!.styleId]
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.SetCellFormat(0, 0, 1, parsed.cell(0, 0)!!.styleId),
+                    WorkbookEdit.SetCell(0, 0, 1, CellValue.Number(0.5)),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            val target = sheet.cell(0, 1)!!
+            val targetStyle = sheet.styles[target.styleId]
+
+            assertEquals(sourceStyle.font.bold, targetStyle.font.bold)
+            assertEquals(sourceStyle.fillColor, targetStyle.fillColor)
+            assertEquals(sourceStyle.dataFormat, targetStyle.dataFormat)
+            assertEquals(CellKind.NUMBER, target.kind)
+            assertEquals("50.00%", target.text)
+        }
+    }
+
+    @Test
+    fun `clears formatting of a range but keeps the values`() {
+        for (format in Format.values()) {
+            val source = build(format)
+            val sourceSheet = WorkbookParser.open(source, Locale.US).sheets.single()
+            assertNotEquals(0, sourceSheet.cell(1, 1)!!.styleId)
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.ClearFormat(0, 1, 1, 1, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals("original", sheet.cell(1, 1)?.text)
+            // BIFF8 resets to its default cell XF (index 15), OOXML to index 0.
+            assertTrue(sheet.styles[sheet.cell(1, 1)!!.styleId].sameAppearance(sheet.styles.default))
+        }
+    }
+
+    @Test
+    fun `clearing formatting turns a date into a number`() {
+        for (format in Format.values()) {
+            val source = write(format) { workbook, sheet ->
+                val dateStyle = workbook.createCellStyle().apply {
+                    dataFormat = workbook.createDataFormat().getFormat("dd.MM.yyyy")
+                }
+                sheet.createRow(0).createCell(0).apply {
+                    setCellValue(org.apache.poi.ss.usermodel.DateUtil.getExcelDate(LocalDate.of(2026, 12, 1)))
+                    cellStyle = dateStyle
+                }
+            }
+            val before = WorkbookParser.open(source, Locale.US).sheets.single()
+            assertEquals(CellKind.DATE, before.cell(0, 0)!!.kind)
+
+            val rendered = WorkbookWriter.render(source, listOf(WorkbookEdit.ClearFormat(0, 0, 0, 0, 0)), Locale.US)
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            val cell = sheet.cell(0, 0)!!
+
+            assertEquals(CellKind.NUMBER, cell.kind)
+            assertTrue(sheet.styles[cell.styleId].sameAppearance(sheet.styles.default))
+            assertEquals(before.cell(0, 0)!!.numericValue, cell.numericValue)
+        }
+    }
+
+    @Test
+    fun `clears values of a range but keeps the formatting`() {
+        for (format in Format.values()) {
+            val source = build(format)
+            val styleId = WorkbookParser.open(source, Locale.US).sheets.single().cell(1, 1)!!.styleId
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.ClearValues(0, 1, 1, 1, 2)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            val cleared = sheet.cell(1, 1)
+            assertNotNull(cleared)
+            assertEquals(CellKind.BLANK, cleared!!.kind)
+            assertEquals(styleId, cleared.styleId)
+            // A plain cell may keep a blank record with the default XF of BIFF8 (index 15).
+            assertTrue(sheet.cell(1, 2) == null || sheet.cell(1, 2)!!.isEmpty)
+        }
+    }
+
+    @Test
+    fun `writes error values`() {
+        for (format in Format.values()) {
+            val source = build(format)
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetCell(0, 1, 3, CellValue.ErrorValue(org.apache.poi.ss.usermodel.FormulaError.DIV0.code))),
+                Locale.US,
+            )
+            val cell = WorkbookParser.open(rendered, Locale.US).sheets.single().cell(1, 3)!!
+
+            assertEquals(CellKind.ERROR, cell.kind)
+            assertEquals("#DIV/0!", cell.text)
+        }
+    }
+
     private fun build(format: Format): ByteArray = write(format) { workbook, sheet ->
         val header = sheet.createRow(0)
         header.heightInPoints = 30f

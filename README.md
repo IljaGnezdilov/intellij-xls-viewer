@@ -7,9 +7,9 @@
 
 Plugin for IntelliJ IDEA **2025.2+ (build 252)**: views Excel workbooks —
 legacy `.xls` (BIFF8) and modern `.xlsx` — renders the formatting the way Excel
-shows it, provides lightweight editing of cell values and rows/columns, and
-compares two workbooks in a diff view (including from Git) in the same grid,
-markers and "Only changes" mode.
+shows it, provides lightweight editing of cell values, copy/paste with cell
+formatting and row/column editing, and compares two workbooks in a diff view
+(including from Git) in the same grid, markers and "Only changes" mode.
 
 Saving an edited workbook rewrites it with Apache POI, so keep important files
 in version control or make a backup before saving.
@@ -62,7 +62,8 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
 
 **User interface**
 - range selection with the mouse and with `Shift`+arrows;
-- `Ctrl+C` copies the selection as TSV, which pastes into Excel/LibreOffice;
+- `Ctrl+C` copies the selection as TSV and `Ctrl+V` pastes it back with cell
+  formatting; the text also pastes into Excel/LibreOffice and vice versa;
 - zoom 50–300 %, grid toggle, "Excel colors" mode;
 - the background of unfilled cells comes from the IDE theme; near-black text on
   a dark theme is automatically replaced with a contrasting color;
@@ -80,10 +81,20 @@ Writable workbooks open with editing enabled:
 - double-click a cell, press `F2`, or just start typing to edit its value;
 - `Enter` commits and moves down, `Tab` commits and moves right, `Esc` cancels,
   clicking another cell commits;
-- `Delete` / `Backspace` clears the active cell;
+- `Delete` / `Backspace` clears the contents of the whole selection, keeping the
+  cell formatting;
 - numbers, dates and `TRUE`/`FALSE` are recognised. A leading apostrophe forces
   text (for example `'=1+1`), and a value starting with `=` is rejected because
   formula editing is not supported yet;
+- `Ctrl+C` / `Ctrl+V` copy and paste a block of cells. Inside one workbook the
+  paste keeps the full cell formatting (font, fill, borders, alignment, number
+  format); a block copied from another workbook or from Excel is pasted as values
+  into the existing formatting. Formulas are pasted as their computed values, and
+  the block is limited to 100 000 cells;
+- right-click a cell, a row or a column header for "Copy", "Paste", "Clear
+  contents" and "Clear formatting". "Clear formatting" resets the cell to the
+  default style and keeps the value (a date then shows its serial number, exactly
+  like Excel);
 - right-click a row or column header (or the grid) to insert a row above/below,
   insert a column left/right, or delete the selected rows/columns;
 - `Ctrl+S` / Save All saves the workbook, `Ctrl+Z` / `Ctrl+Y` undo and redo.
@@ -172,9 +183,11 @@ git lfs pull
 
 - formats: `.xls` (BIFF8) and `.xlsx`; `.xlsm`, `.xltx`, `.xlsb` and `.ods` are
   not claimed by the editor or the diff tool;
-- editing covers cell values and row/column insertion/deletion only: cell and
-  sheet formatting, formulas, copy/paste, sheet management and comments cannot
-  be edited;
+- editing covers cell values, copy/paste (values and formatting inside one
+  workbook) and row/column insertion/deletion. Cell and sheet formatting cannot
+  be changed (no font/fill/border editors), formulas cannot be entered and sheets
+  cannot be managed. Copy/paste does not copy merged ranges, row heights or
+  column widths;
 - saving rewrites the whole workbook with Apache POI. Unsupported Excel features
   may be lost; keep the file in version control or make a backup;
 - data validation ranges, table ranges, named ranges and some other advanced

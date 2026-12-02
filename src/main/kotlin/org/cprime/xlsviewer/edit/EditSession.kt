@@ -1,12 +1,16 @@
 package org.cprime.xlsviewer.edit
 
 import org.apache.poi.ss.usermodel.DateUtil
+import org.apache.poi.ss.usermodel.FormulaError
 import org.cprime.xlsviewer.model.CellKind
 import org.cprime.xlsviewer.model.CellModel
+import org.cprime.xlsviewer.model.CellRange
 import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.CellFormatting
 import java.util.Locale
+import java.util.UUID
+import kotlin.math.min
 
 /**
  * In-memory state of one opened workbook: the current document, the journal of applied changes
@@ -18,6 +22,12 @@ class EditSession(
     initialBytes: ByteArray,
     initialDocument: XlsDocument,
 ) {
+    /**
+     * Identity of the workbook this session edits. Copied cells remember it, so a paste can
+     * reuse the XF records of the same workbook and falls back to plain values elsewhere.
+     */
+    val id: String = UUID.randomUUID().toString()
+
     var document: XlsDocument = initialDocument
         private set
 
@@ -42,7 +52,7 @@ class EditSession(
      * now displayed, or `null` when the edit was a no-op or outside the sheet.
      */
     fun applyCell(sheetIndex: Int, row: Int, col: Int, value: CellValue): CellModel? {
-        val sheet = document.sheets.firstOrNull { it.index == sheetIndex } ?: return null
+        val sheet = sheetAt(sheetIndex) ?: return null
         if (row !in 0 until sheet.rowCount || col !in 0 until sheet.colCount) return null
         val existing = sheet.cell(row, col)
         val updated = buildCell(sheet, row, col, existing, value)
@@ -57,8 +67,154 @@ class EditSession(
         return updated
     }
 
+    /**
+     * Pastes a copied block. Formatting is only applied when [block] was copied from this very
+     * workbook; otherwise the cells are pasted as values into the existing formatting.
+     */
+    fun applyPaste(
+        sheetIndex: Int,
+        targetRow: Int,
+        targetCol: Int,
+        block: ClipboardBlock,
+        applyFormatting: Boolean,
+    ): PasteResult? {
+        val sheet = sheetAt(sheetIndex) ?: return null
+        val range = pastedRange(sheet, targetRow, targetCol, block.rowCount, block.colCount) ?: return null
+        val clipped = range.rowCount < block.rowCount || range.colCount < block.colCount
+        val changes = ArrayList<BlockChange>()
+        val edits = ArrayList<WorkbookEdit>()
+        for (row in range.startRow..range.endRow) {
+            val sourceRow = block.rows.getOrNull(row - targetRow) ?: continue
+            for (col in range.startCol..range.endCol) {
+                if (isMergeCovered(sheet, row, col)) continue
+                val source = sourceRow.getOrNull(col - targetCol) ?: continue
+                val value = clipboardValue(source, block, applyFormatting) ?: continue
+                val existing = sheet.cell(row, col)
+                val seed = if (applyFormatting) {
+                    CellModel(
+                        row = row,
+                        col = col,
+                        kind = source.kind,
+                        text = source.text,
+                        styleId = source.styleId,
+                        formatOverride = source.formatOverride,
+                        numericValue = source.numeric,
+                    )
+                } else {
+                    existing
+                }
+                val updated = buildCell(sheet, row, col, seed, value)
+                if (existing == null && updated == null) continue
+                if (existing != null && updated != null && sameCell(existing, updated)) continue
+                if (applyFormatting) {
+                    edits += WorkbookEdit.SetCellFormat(sheetIndex, row, col, source.styleId)
+                }
+                edits += WorkbookEdit.SetCell(sheetIndex, row, col, value)
+                changes += BlockChange(row, col, existing, updated)
+            }
+        }
+        commitBlock(sheetIndex, sheet, changes, edits)
+        return PasteResult(range, clipped, changes.size)
+    }
+
+    /** Pastes values as if they were typed into the cells: the target formatting is kept. */
+    fun applyValues(
+        sheetIndex: Int,
+        targetRow: Int,
+        targetCol: Int,
+        values: List<List<CellValue>>,
+    ): PasteResult? {
+        val sheet = sheetAt(sheetIndex) ?: return null
+        val colCount = values.maxOfOrNull { it.size } ?: 0
+        if (values.isEmpty() || colCount == 0) return null
+        val range = pastedRange(sheet, targetRow, targetCol, values.size, colCount) ?: return null
+        val clipped = range.rowCount < values.size || range.colCount < colCount
+        val changes = ArrayList<BlockChange>()
+        val edits = ArrayList<WorkbookEdit>()
+        for (row in range.startRow..range.endRow) {
+            val sourceRow = values[row - targetRow]
+            for (col in range.startCol..range.endCol) {
+                if (isMergeCovered(sheet, row, col)) continue
+                val value = sourceRow.getOrNull(col - targetCol) ?: continue
+                val existing = sheet.cell(row, col)
+                val updated = buildCell(sheet, row, col, existing, value)
+                if (existing == null && updated == null) continue
+                if (existing != null && updated != null && sameCell(existing, updated)) continue
+                edits += WorkbookEdit.SetCell(sheetIndex, row, col, value)
+                changes += BlockChange(row, col, existing, updated)
+            }
+        }
+        commitBlock(sheetIndex, sheet, changes, edits)
+        return PasteResult(range, clipped, changes.size)
+    }
+
+    /**
+     * Clears formatting of every cell in the range: the cells get the workbook default style,
+     * values and formulas stay. Returns false when there was nothing to clear.
+     */
+    fun applyClearFormat(sheetIndex: Int, startRow: Int, endRow: Int, startCol: Int, endCol: Int): Boolean {
+        val sheet = sheetAt(sheetIndex) ?: return false
+        val r0 = startRow.coerceIn(0, sheet.rowCount - 1)
+        val r1 = endRow.coerceIn(r0, sheet.rowCount - 1)
+        val c0 = startCol.coerceIn(0, sheet.colCount - 1)
+        val c1 = endCol.coerceIn(c0, sheet.colCount - 1)
+        val changes = ArrayList<BlockChange>()
+        for (row in r0..r1) {
+            val rowModel = sheet.rows.getOrNull(row) ?: continue
+            val last = min(c1, rowModel.cells.size - 1)
+            if (last < c0) continue
+            for (col in c0..last) {
+                val cell = rowModel.cellAt(col) ?: continue
+                val isDefault = sheet.styles[cell.styleId].sameAppearance(sheet.styles.default)
+                if (isDefault && cell.formatOverride == null) continue
+                changes += BlockChange(row, col, cell, clearCellFormat(sheet, row, col, cell))
+            }
+        }
+        if (changes.isEmpty()) return false
+        commitBlock(
+            sheetIndex,
+            sheet,
+            changes,
+            listOf(WorkbookEdit.ClearFormat(sheetIndex, r0, r1, c0, c1)),
+        )
+        return true
+    }
+
+    /** Clears values and formulas in the range, keeping the cell styles. */
+    fun applyClearValues(sheetIndex: Int, startRow: Int, endRow: Int, startCol: Int, endCol: Int): Boolean {
+        val sheet = sheetAt(sheetIndex) ?: return false
+        val r0 = startRow.coerceIn(0, sheet.rowCount - 1)
+        val r1 = endRow.coerceIn(r0, sheet.rowCount - 1)
+        val c0 = startCol.coerceIn(0, sheet.colCount - 1)
+        val c1 = endCol.coerceIn(c0, sheet.colCount - 1)
+        val changes = ArrayList<BlockChange>()
+        for (row in r0..r1) {
+            val rowModel = sheet.rows.getOrNull(row) ?: continue
+            val last = min(c1, rowModel.cells.size - 1)
+            if (last < c0) continue
+            for (col in c0..last) {
+                val cell = rowModel.cellAt(col) ?: continue
+                if (cell.kind == CellKind.BLANK && cell.formula == null) continue
+                val cleared = if (sheet.styles[cell.styleId].sameAppearance(sheet.styles.default)) {
+                    null
+                } else {
+                    CellModel(row, col, CellKind.BLANK, "", cell.styleId)
+                }
+                changes += BlockChange(row, col, cell, cleared)
+            }
+        }
+        if (changes.isEmpty()) return false
+        commitBlock(
+            sheetIndex,
+            sheet,
+            changes,
+            listOf(WorkbookEdit.ClearValues(sheetIndex, r0, r1, c0, c1)),
+        )
+        return true
+    }
+
     fun planStructural(edit: WorkbookEdit): Plan.Structural? {
-        val sheet = document.sheets.firstOrNull { it.index == edit.sheetIndex } ?: return null
+        val sheet = sheetAt(edit.sheetIndex) ?: return null
         if (!validStructuralEdit(edit, sheet)) return null
         return Plan.Structural(edit, journal + edit)
     }
@@ -68,6 +224,7 @@ class EditSession(
         return when (entry) {
             is AppliedEdit.Cell -> UndoPlan.Cell(entry)
             is AppliedEdit.Structural -> UndoPlan.Render(entry, journal.dropLast(1))
+            is AppliedEdit.Block -> UndoPlan.Block(entry)
         }
     }
 
@@ -76,6 +233,7 @@ class EditSession(
         return when (entry) {
             is AppliedEdit.Cell -> RedoPlan.Cell(entry)
             is AppliedEdit.Structural -> RedoPlan.Render(entry, journal + entry.edit)
+            is AppliedEdit.Block -> RedoPlan.Block(entry)
         }
     }
 
@@ -87,8 +245,11 @@ class EditSession(
     }
 
     fun commitUndoCell(entry: AppliedEdit.Cell): Boolean {
-        val sheet = document.sheets.firstOrNull { it.index == entry.edit.sheetIndex } ?: return false
-        document = document.replaceSheet(entry.edit.sheetIndex, sheet.withCell(entry.edit.row, entry.edit.col, entry.before))
+        val sheet = sheetAt(entry.edit.sheetIndex) ?: return false
+        document = document.replaceSheet(
+            entry.edit.sheetIndex,
+            sheet.withCell(entry.edit.row, entry.edit.col, entry.before),
+        )
         journal.removeLast()
         undoStack.removeLast()
         redoStack += entry
@@ -96,11 +257,33 @@ class EditSession(
     }
 
     fun commitRedoCell(entry: AppliedEdit.Cell): Boolean {
-        val sheet = document.sheets.firstOrNull { it.index == entry.edit.sheetIndex } ?: return false
-        document = document.replaceSheet(entry.edit.sheetIndex, sheet.withCell(entry.edit.row, entry.edit.col, entry.after))
+        val sheet = sheetAt(entry.edit.sheetIndex) ?: return false
+        document = document.replaceSheet(
+            entry.edit.sheetIndex,
+            sheet.withCell(entry.edit.row, entry.edit.col, entry.after),
+        )
         journal += entry.edit
         undoStack += entry
         redoStack.removeLast()
+        return true
+    }
+
+    fun commitUndoBlock(entry: AppliedEdit.Block): Boolean {
+        val sheet = sheetAt(entry.sheetIndex) ?: return false
+        if (journal.size < entry.edits.size) return false
+        repeat(entry.edits.size) { journal.removeAt(journal.size - 1) }
+        undoStack.removeLast()
+        redoStack += entry
+        document = document.replaceSheet(entry.sheetIndex, sheet.withCells(blockChanges(entry, before = true)))
+        return true
+    }
+
+    fun commitRedoBlock(entry: AppliedEdit.Block): Boolean {
+        val sheet = sheetAt(entry.sheetIndex) ?: return false
+        journal += entry.edits
+        undoStack += entry
+        redoStack.removeLast()
+        document = document.replaceSheet(entry.sheetIndex, sheet.withCells(blockChanges(entry, before = false)))
         return true
     }
 
@@ -138,6 +321,120 @@ class EditSession(
 
     // ------------------------------------------------------------------ helpers
 
+    private fun sheetAt(sheetIndex: Int): SheetModel? =
+        document.sheets.firstOrNull { it.index == sheetIndex }
+
+    private fun pastedRange(
+        sheet: SheetModel,
+        targetRow: Int,
+        targetCol: Int,
+        rowCount: Int,
+        colCount: Int,
+    ): CellRange? {
+        if (targetRow !in 0 until sheet.rowCount || targetCol !in 0 until sheet.colCount) return null
+        if (rowCount <= 0 || colCount <= 0) return null
+        val rows = min(rowCount, sheet.rowCount - targetRow)
+        val cols = min(colCount, sheet.colCount - targetCol)
+        if (rows <= 0 || cols <= 0) return null
+        return CellRange(targetRow, targetCol, targetRow + rows - 1, targetCol + cols - 1)
+    }
+
+    private fun isMergeCovered(sheet: SheetModel, row: Int, col: Int): Boolean {
+        val region = sheet.regionAt(row, col) ?: return false
+        return region.startRow != row || region.startCol != col
+    }
+
+    private fun commitBlock(
+        sheetIndex: Int,
+        sheet: SheetModel,
+        changes: List<BlockChange>,
+        edits: List<WorkbookEdit>,
+    ) {
+        if (changes.isEmpty()) return
+        val updated = sheet.withCells(changes.associate { CellRange.keyOf(it.row, it.col) to it.after })
+        document = document.replaceSheet(sheetIndex, updated)
+        journal += edits
+        undoStack += AppliedEdit.Block(sheetIndex, edits, changes)
+        redoStack.clear()
+    }
+
+    private fun blockChanges(entry: AppliedEdit.Block, before: Boolean): Map<Long, CellModel?> =
+        entry.cells.associate { CellRange.keyOf(it.row, it.col) to (if (before) it.before else it.after) }
+
+    private fun clipboardValue(cell: ClipboardCell, block: ClipboardBlock, sameWorkbook: Boolean): CellValue? {
+        return when (cell.kind) {
+            CellKind.BLANK -> CellValue.Blank
+            CellKind.TEXT -> CellValue.Text(cell.text)
+            CellKind.BOOLEAN -> CellValue.BooleanValue(cell.text.equals("TRUE", ignoreCase = true))
+            CellKind.ERROR -> runCatching { FormulaError.forString(cell.text) }.getOrNull()
+                ?.let { CellValue.ErrorValue(it.code) }
+                ?: CellValue.Text(cell.text)
+
+            CellKind.NUMBER -> CellValue.Number(cell.numeric ?: cell.text.toDoubleOrNull() ?: return null)
+            CellKind.DATE -> {
+                val serial = cell.numeric ?: cell.text.toDoubleOrNull() ?: return null
+                if (sameWorkbook) {
+                    val override = cell.formatOverride
+                    if (override != null) {
+                        val date = runCatching { DateUtil.getLocalDateTime(serial, block.date1904).toLocalDate() }
+                            .getOrNull()
+                        if (date != null) CellValue.DateValue(date, override) else CellValue.Number(serial)
+                    } else {
+                        CellValue.Number(serial)
+                    }
+                } else {
+                    // Different workbook: the serial may belong to the other date system.
+                    val date = runCatching { DateUtil.getLocalDateTime(serial, block.date1904).toLocalDate() }
+                        .getOrNull() ?: return CellValue.Number(serial)
+                    CellValue.Number(DateUtil.getExcelDate(date, document.date1904))
+                }
+            }
+        }
+    }
+
+    /**
+     * Rebuilds a cell after its style was reset to the workbook default. A date cell without a
+     * date format becomes a number, exactly like Excel's "Clear Formats".
+     */
+    private fun clearCellFormat(sheet: SheetModel, row: Int, col: Int, cell: CellModel): CellModel? {
+        val value = valueOf(cell)
+        val updated = if (value == null) {
+            CellModel(row, col, cell.kind, cell.text, 0)
+        } else {
+            val seed = CellModel(
+                row = row,
+                col = col,
+                kind = cell.kind,
+                text = cell.text,
+                styleId = 0,
+                numericValue = cell.numericValue,
+            )
+            buildCell(sheet, row, col, seed, value)
+        }
+        if (updated == null) return null
+        val formula = cell.formula ?: return updated
+        return CellModel(
+            row = updated.row,
+            col = updated.col,
+            kind = updated.kind,
+            text = updated.text,
+            styleId = updated.styleId,
+            formula = formula,
+            formatOverride = updated.formatOverride,
+            numericValue = updated.numericValue,
+        )
+    }
+
+    private fun valueOf(cell: CellModel): CellValue? = when (cell.kind) {
+        CellKind.BLANK -> CellValue.Blank
+        CellKind.TEXT -> CellValue.Text(cell.text)
+        CellKind.BOOLEAN -> CellValue.BooleanValue(cell.text.equals("TRUE", ignoreCase = true))
+        CellKind.NUMBER, CellKind.DATE ->
+            (cell.numericValue ?: cell.text.toDoubleOrNull())?.let { CellValue.Number(it) }
+
+        CellKind.ERROR -> null
+    }
+
     private fun buildCell(
         sheet: SheetModel,
         row: Int,
@@ -153,7 +450,7 @@ class EditSession(
             (existing?.formatOverride?.let { CellFormatting.isDateFormat(0, it) } == true)
 
         return when (value) {
-            CellValue.Blank -> if (styleId == 0) {
+            CellValue.Blank -> if (style.sameAppearance(sheet.styles.default)) {
                 null
             } else {
                 CellModel(row, col, CellKind.BLANK, "", styleId)
@@ -166,6 +463,14 @@ class EditSession(
                 col,
                 CellKind.BOOLEAN,
                 if (value.value) "TRUE" else "FALSE",
+                styleId,
+            )
+
+            is CellValue.ErrorValue -> CellModel(
+                row,
+                col,
+                CellKind.ERROR,
+                runCatching { FormulaError.forInt(value.code).string }.getOrDefault("#ERROR"),
                 styleId,
             )
 
@@ -223,19 +528,39 @@ class EditSession(
             is WorkbookEdit.InsertColumns -> edit.count > 0 && edit.col in 0..<maxCols &&
                 edit.col.toLong() + edit.count <= maxCols
             is WorkbookEdit.DeleteColumns -> edit.count > 0 && edit.col in 0..<maxCols
+            is WorkbookEdit.SetCellFormat, is WorkbookEdit.ClearFormat, is WorkbookEdit.ClearValues -> false
         }
     }
 
-    sealed interface AppliedEdit {
-        val edit: WorkbookEdit
+    /** Result of a paste: the area that was affected and whether the block did not fit. */
+    data class PasteResult(
+        val range: CellRange,
+        val clipped: Boolean,
+        val cellsChanged: Int,
+    )
 
+    /** One cell replaced by a block edit; [before] and [after] are needed to undo and redo it. */
+    data class BlockChange(
+        val row: Int,
+        val col: Int,
+        val before: CellModel?,
+        val after: CellModel?,
+    )
+
+    sealed interface AppliedEdit {
         data class Cell(
-            override val edit: WorkbookEdit.SetCell,
+            val edit: WorkbookEdit.SetCell,
             val before: CellModel?,
             val after: CellModel?,
         ) : AppliedEdit
 
-        data class Structural(override val edit: WorkbookEdit) : AppliedEdit
+        data class Structural(val edit: WorkbookEdit) : AppliedEdit
+
+        data class Block(
+            val sheetIndex: Int,
+            val edits: List<WorkbookEdit>,
+            val cells: List<BlockChange>,
+        ) : AppliedEdit
     }
 
     sealed interface Plan {
@@ -254,6 +579,8 @@ class EditSession(
             val entry: AppliedEdit.Structural,
             val edits: List<WorkbookEdit>,
         ) : UndoPlan
+
+        data class Block(val entry: AppliedEdit.Block) : UndoPlan
     }
 
     sealed interface RedoPlan {
@@ -263,5 +590,7 @@ class EditSession(
             val entry: AppliedEdit.Structural,
             val edits: List<WorkbookEdit>,
         ) : RedoPlan
+
+        data class Block(val entry: AppliedEdit.Block) : RedoPlan
     }
 }

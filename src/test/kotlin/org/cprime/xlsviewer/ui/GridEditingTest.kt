@@ -76,4 +76,72 @@ class GridEditingTest {
         assertEquals(2, grid.activeRow)
         assertEquals(2, grid.activeCol)
     }
+
+    @Test
+    fun `selectArea selects a pasted block`() {
+        val grid = XlsGridComponent()
+        grid.setSheet(sheet, 1f)
+
+        grid.selectArea(CellRange(1, 1, 2, 3))
+
+        assertEquals(CellRange(1, 1, 2, 3), grid.selection)
+        assertEquals(1, grid.activeRow)
+        assertEquals(1, grid.activeCol)
+    }
+
+    @Test
+    fun `copying a whole column trims the selection to the used rows`() {
+        val grid = XlsGridComponent()
+        grid.setSheet(sheet, 1f)
+        grid.selectColumn(1)
+
+        val range = grid.copyRange()!!
+        assertEquals(0, range.startRow)
+        assertEquals(1, range.startCol)
+        assertEquals(sheet.usedRows - 1, range.endRow)
+        assertEquals(1, range.endCol)
+
+        val block = grid.selectionBlock()!!
+        assertEquals(sheet.usedRows, block.rowCount)
+        assertEquals(1, block.colCount)
+    }
+
+    @Test
+    fun `copying a whole row trims the selection to the used columns`() {
+        val grid = XlsGridComponent()
+        grid.setSheet(sheet, 1f)
+        grid.selectRow(1)
+
+        val range = grid.copyRange()!!
+        assertEquals(1, range.startRow)
+        assertEquals(0, range.startCol)
+        assertEquals(1, range.endRow)
+        assertEquals(sheet.usedCols - 1, range.endCol)
+    }
+
+    @Test
+    fun `copying a block keeps values, formulas and styles`() {
+        val grid = XlsGridComponent()
+        grid.workbookId = "workbook"
+        grid.setSheet(sheet, 1f)
+        grid.selectArea(CellRange(0, 0, 0, 5))
+
+        val block = grid.selectionBlock()!!
+        assertEquals("workbook", block.workbookId)
+        assertEquals(1, block.rowCount)
+        assertEquals(6, block.colCount)
+        assertEquals(sheet.cell(0, 0)!!.styleId, block.rows[0][0].styleId)
+        assertEquals(sheet.cell(0, 0)!!.text, block.rows[0][0].text)
+    }
+
+    @Test
+    fun `copying the whole sheet stops at the used range`() {
+        val grid = XlsGridComponent()
+        grid.setSheet(sheet, 1f)
+        grid.selectArea(CellRange(0, 0, sheet.rowCount - 1, sheet.colCount - 1))
+
+        val range = grid.copyRange()!!
+        assertEquals(sheet.usedRows - 1, range.endRow)
+        assertEquals(sheet.usedCols - 1, range.endCol)
+    }
 }

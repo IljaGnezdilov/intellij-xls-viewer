@@ -151,6 +151,78 @@ class SheetModel(
         )
     }
 
+    /**
+     * Returns a copy of this sheet with several cells replaced at once. Keys are built with
+     * [CellRange.keyOf], values are the new cell or `null` to remove it.
+     *
+     * Bulk edits copy the row array exactly once. Calling [withCell] per cell would copy it
+     * once per cell, which is quadratic for a pasted block or a cleared column.
+     */
+    fun withCells(changes: Map<Long, CellModel?>): SheetModel {
+        if (changes.isEmpty()) return this
+        val byRow = HashMap<Int, MutableList<Pair<Int, CellModel?>>>()
+        for ((key, cell) in changes) {
+            val row = (key ushr 32).toInt()
+            val col = (key and 0xFFFF_FFFFL).toInt()
+            byRow.getOrPut(row) { ArrayList(2) } += col to cell
+        }
+
+        val newRows = rows.copyOf()
+        for ((row, rowChanges) in byRow) {
+            if (row !in 0 until rowCount) continue
+            val oldRow = rows[row]
+            val oldCells = oldRow?.cells ?: EMPTY_CELLS
+            var size = oldCells.size
+            for ((col, _) in rowChanges) {
+                if (col in 0 until colCount) size = maxOf(size, col + 1)
+            }
+            val cells = arrayOfNulls<CellModel>(size)
+            oldCells.copyInto(cells, 0, 0, minOf(oldCells.size, size))
+            for ((col, cell) in rowChanges) {
+                if (col in 0 until colCount) cells[col] = cell
+            }
+            val rebuilt = RowModel(
+                index = row,
+                heightPx = oldRow?.heightPx ?: rowHeights.getOrElse(row) { 17f },
+                hidden = oldRow?.hidden ?: isHidden(row),
+                cells = cells,
+            ).takeUnless { it.isEmpty }
+            newRows[row] = rebuilt
+        }
+
+        var newUsedRows = 0
+        var newUsedCols = 0
+        for (index in newRows.indices) {
+            val candidate = newRows[index] ?: continue
+            if (candidate.isEmpty) continue
+            newUsedRows = index + 1
+            newUsedCols = maxOf(newUsedCols, candidate.cells.size)
+        }
+
+        return SheetModel(
+            index = index,
+            name = name,
+            hidden = hidden,
+            tabColor = tabColor,
+            rowCount = rowCount,
+            colCount = colCount,
+            rows = newRows,
+            rowHeights = rowHeights,
+            colWidths = colWidths,
+            hiddenRows = hiddenRows,
+            hiddenCols = hiddenCols,
+            merged = merged,
+            freezeRows = freezeRows,
+            freezeCols = freezeCols,
+            showGridlines = showGridlines,
+            rtl = rtl,
+            styles = styles,
+            usedRows = newUsedRows,
+            usedCols = newUsedCols,
+            diff = diff,
+        )
+    }
+
     companion object {
         private val EMPTY_CELLS = emptyArray<CellModel?>()
 

@@ -578,6 +578,8 @@ class XlsDiffPanel(
         val theme = XlsTheme.current(originalColors = false)
         leftGrid.setSheet(DiffSides.build(diff, leftSide = true, collapsed = onlyDiffs, context = diffContext), zoom)
         rightGrid.setSheet(DiffSides.build(diff, leftSide = false, collapsed = onlyDiffs, context = diffContext), zoom)
+        leftGrid.date1904 = leftDocument?.date1904 == true
+        rightGrid.date1904 = rightDocument?.date1904 == true
         leftGrid.setTheme(theme)
         rightGrid.setTheme(theme)
         tabs.theme = theme

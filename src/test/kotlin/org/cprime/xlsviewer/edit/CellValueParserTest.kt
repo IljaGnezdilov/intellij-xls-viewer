@@ -57,5 +57,14 @@ class CellValueParserTest {
         assertEquals(CellValue.Number(2026.0), value(us.parse("2026", general)))
     }
 
+    @Test
+    fun `pasted error strings become error values`() {
+        val us = CellValueParser(Locale.US)
+        val error = value(us.parsePasted("#DIV/0!", general)) as CellValue.ErrorValue
+        assertEquals("#DIV/0!", org.apache.poi.ss.usermodel.FormulaError.forInt(error.code).string)
+        assertEquals(CellValue.Text("#DIV/0!"), value(us.parse("#DIV/0!", general)))
+        assertEquals(CellValue.Text("#NOPE"), value(us.parsePasted("#NOPE", general)))
+    }
+
     private fun value(result: CellParseResult): CellValue = (result as CellParseResult.Success).value
 }

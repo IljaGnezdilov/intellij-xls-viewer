@@ -14,9 +14,12 @@ i.e. 2025.2 through 2026.3 and newer.
 
 ## Non-negotiable constraints
 
-- **Editing is deliberately narrow**: cell values (text, number, date, boolean), and inserting
-  or deleting rows/columns. Do not add formatting, formula editing, sheet management or
-  copy/paste without revisiting the journal/save design.
+- **Editing is deliberately narrow**: cell values (text, number, date, boolean, error),
+  insert/delete rows and columns, copy/paste of cell values *and* cell formatting inside one
+  workbook, and "clear formatting" / "clear contents" over a selection. Formatting cannot be
+  *changed* (no font/fill/border editors), formulas cannot be entered, and sheets cannot be
+  managed. Any further extension must go through the journal/save design below, not by
+  editing `SheetModel` alone.
 - **All saves go through `edit.WorkbookWriter`**: it replays the `EditSession` journal on the
   original bytes with POI. Never write a workbook by serialising `SheetModel`, and never write
   a file directly to the `VirtualFile` outside `XlsEditorPanel.writeBytes` (write action,
@@ -99,9 +102,12 @@ model/   XlsDocument, SheetModel, CellModel, CellStyleModel, CellRange,
 edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands and input parsing
          EditSession           current model, journal, undo/redo, dirty state
          WorkbookWriter        POI replay of the journal, row/column shifts, formula recalc
+         ClipboardBlock        copied cells (values, formula, XF index) + Base64 codec
+         TsvCodec              quoted TSV: plain-text clipboard flavor for Excel/LibreOffice
 ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsGridComponent      owner-drawn virtualized grid (merges, freeze, borders,
                                diff tint/outlines, filler hatching, selection, cell editor)
+         XlsClipboard          custom clipboard flavor (rich block) + TSV text fallback
          XlsHeaders            row/column headers, marker dots, tab colors
          XlsSheetTabs          sheet tabs with dots
          XlsNavPad             hand-drawn 2x2 navigation pad
@@ -152,7 +158,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 83 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
+- 120 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
   (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
   `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
   containers and mixed `.xls` vs `.xlsx` comparisons.
@@ -236,6 +242,20 @@ Only when explicitly asked to release:
     prompt; the project-close path uses `VetoableProjectManagerListener`;
   - the viewer's cell editor is an overlay `JTextField` inside `XlsGridComponent`; commit it
     before sheet switches, zoom changes, saves, structural edits and undo/redo.
+  - copy/paste pitfalls:
+    - formatting is transferred by reusing the source XF record (`WorkbookEdit.SetCellFormat`),
+      which only works inside one workbook. `ClipboardBlock.workbookId` decides: a block from
+      another workbook, from the diff viewer or from Excel is pasted as values only;
+    - BIFF8 uses XF 15 as the default cell record while `getCellStyleAt(0)` is "Normal", so
+      never compare `styleId` with 0; use `CellStyleModel.sameAppearance`;
+    - formulas are not transferred, their cached value is pasted; a `DateValue` with a
+      per-cell format must be written *after* `SetCellFormat` so the cloned style starts from
+      the copied XF;
+    - the selection of a whole row/column is trimmed to the used range before copying, and a
+      block is limited to `ClipboardBlock.MAX_CELLS`, otherwise a full `.xlsx` column would
+      allocate a million cells;
+    - paste must stay behind `editableNow()`/`editingEnabled`, and the clipboard key bindings
+      must not fire while the cell editor has focus.
 - `Log4j API could not find a logging provider` on the first parse is harmless.
 - `install-plugin.ps1` needs the target IDE closed: it fails fast when plugin jars are locked.
 - Git normalizes line endings via `.gitattributes`; the working tree may show CRLF. Do not

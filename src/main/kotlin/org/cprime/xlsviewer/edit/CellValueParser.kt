@@ -1,5 +1,6 @@
 package org.cprime.xlsviewer.edit
 
+import org.apache.poi.ss.usermodel.FormulaError
 import org.cprime.xlsviewer.model.CellStyleModel
 import org.cprime.xlsviewer.parse.CellFormatting
 import java.text.NumberFormat
@@ -47,6 +48,19 @@ class CellValueParser(private val locale: Locale = Locale.getDefault()) {
         }
 
         return CellParseResult.Success(CellValue.Text(input))
+    }
+
+    /**
+     * Parses text pasted from the clipboard. Unlike typed input, `#DIV/0!` and the other Excel
+     * error strings are recognised as errors: that is what a spreadsheet writes into the
+     * plain-text clipboard representation of an error cell.
+     */
+    fun parsePasted(input: String, style: CellStyleModel): CellParseResult {
+        if (input.isNotEmpty()) {
+            val error = runCatching { FormulaError.forString(input) }.getOrNull()
+            if (error != null) return CellParseResult.Success(CellValue.ErrorValue(error.code))
+        }
+        return parse(input, style)
     }
 
     private fun parseNumber(text: String): Double? {

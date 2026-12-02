@@ -16,6 +16,9 @@ sealed interface CellValue {
     data class BooleanValue(val value: Boolean) : CellValue
 
     data class DateValue(val value: LocalDate, val format: String) : CellValue
+
+    /** Excel error value, for example `#DIV/0!`; the code is a [org.apache.poi.ss.usermodel.FormulaError] constant. */
+    data class ErrorValue(val code: Byte) : CellValue
 }
 
 /**
@@ -30,6 +33,38 @@ sealed interface WorkbookEdit {
         val row: Int,
         val col: Int,
         val value: CellValue,
+    ) : WorkbookEdit
+
+    /**
+     * Applies an existing cell style of the same workbook to one cell.
+     *
+     * [xfIndex] is the XF record index, the same value as [org.cprime.xlsviewer.model.CellModel.styleId].
+     * Reusing the record keeps every part of the formatting, including the parts the viewer does
+     * not model (patterns, protection, diagonal borders).
+     */
+    data class SetCellFormat(
+        override val sheetIndex: Int,
+        val row: Int,
+        val col: Int,
+        val xfIndex: Int,
+    ) : WorkbookEdit
+
+    /** Resets every cell in the range to the workbook default style, keeping values. */
+    data class ClearFormat(
+        override val sheetIndex: Int,
+        val startRow: Int,
+        val endRow: Int,
+        val startCol: Int,
+        val endCol: Int,
+    ) : WorkbookEdit
+
+    /** Removes values and formulas in the range, keeping the cell styles. */
+    data class ClearValues(
+        override val sheetIndex: Int,
+        val startRow: Int,
+        val endRow: Int,
+        val startCol: Int,
+        val endCol: Int,
     ) : WorkbookEdit
 
     data class InsertRows(

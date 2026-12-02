@@ -73,7 +73,14 @@ data class CellStyleModel(
     val dataFormatIndex: Int = 0,
     /** Excel number format string, for example `dd.MM.yyyy` or `0.00`. */
     val dataFormat: String = "General",
-)
+) {
+    /**
+     * True when both styles render the same. The XF index is ignored on purpose: BIFF8 uses
+     * index 15 for cells without an explicit style while `getCellStyleAt(0)` is the "Normal"
+     * record, and both must count as "default formatting" (for "Clear formatting").
+     */
+    fun sameAppearance(other: CellStyleModel): Boolean = copy(index = 0) == other.copy(index = 0)
+}
 
 /**
  * Immutable, de-duplicated table of cell styles. Cells only reference styles by index,
