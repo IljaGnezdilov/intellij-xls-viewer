@@ -18,21 +18,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class XlsFilePreCloseCheck : VirtualFilePreCloseCheck {
 
-    override fun canCloseFile(file: VirtualFile): Boolean {
-        val editors = editorsFor(file)
-        return confirmClose(editors)
-    }
-
-    private fun editorsFor(file: VirtualFile): List<XlsFileEditor> {
-        val result = ArrayList<XlsFileEditor>()
-        for (project in ProjectManager.getInstance().openProjects) {
-            if (project.isDisposed) continue
-            for (editor in FileEditorManager.getInstance(project).getAllEditors(file)) {
-                if (editor is XlsFileEditor && (editor.isModified() || editor.hasPendingEdit)) result += editor
-            }
-        }
-        return result
-    }
+    override fun canCloseFile(file: VirtualFile): Boolean =
+        confirmClose(WorkbookEditors.withUnsavedChanges(file))
 }
 
 /** Registers a project-close veto once per application. */

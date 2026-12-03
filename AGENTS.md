@@ -8,32 +8,42 @@ build, change and ship the plugin without breaking it.
 
 IntelliJ IDEA plugin **XLS Viewer** (`org.cprime.xlsviewer`, group `org.cprime`): a viewer for
 Excel workbooks - legacy `.xls` (BIFF8) and modern `.xlsx` (OOXML) - with lightweight editing of
-cell values and rows/columns, plus a two-workbook diff that is picked up by the platform diff
-view for Git and file comparisons. One artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`),
-i.e. 2025.2 through 2026.3 and newer.
+cell values, rows/columns and worksheets, plus a two-workbook diff that is picked up by the
+platform diff view for Git and file comparisons. One artifact serves IntelliJ IDEA 2025.2+
+(`since-build=252`), i.e. 2025.2 through 2026.3 and newer.
 
 ## Non-negotiable constraints
 
 - **Editing is deliberately narrow**: cell values (text, number, date, boolean, error),
   insert/delete rows and columns, copy/paste of cell values *and* cell formatting inside one
-  workbook, and "clear formatting" / "clear contents" over a selection. Formatting cannot be
-  *changed* (no font/fill/border editors), formulas cannot be entered, and sheets cannot be
-  managed. Any further extension must go through the journal/save design below, not by
-  editing `SheetModel` alone.
+  workbook, "clear formatting" / "clear contents" over a selection, and worksheet management
+  (create, rename, delete). Formatting cannot be *changed* (no font/fill/border editors) and
+  formulas cannot be entered. Any further extension must go through the journal/save design
+  below, not by editing `SheetModel` alone: sheet operations are journal commands replayed by
+  POI and re-parsed, exactly like row and column edits.
 - **All saves go through `edit.WorkbookWriter`**: it replays the `EditSession` journal on the
   original bytes with POI. Never write a workbook by serialising `SheetModel`, and never write
   a file directly to the `VirtualFile` outside `edit.WorkbookFileWriter.write` (write action,
   read-only check, locked-file probe, external-change check).
 - **The diff grid stays non-editable.** `XlsGridComponent.editingEnabled` is false in
-  `XlsDiffPanel`; keep it that way. Reverting from the diff is a separate context-menu command:
-  it builds a `WorkbookEdit` journal (`diff.DiffRevert`) for the pane that was clicked, writes
-  that pane's local file through `WorkbookFileWriter`, and reloads the diff. It transfers values
-  and the number format only - never fonts, fills, borders, widths, merges or sheets - and
-  formulas are written as their cached value. There is no undo: the file is rewritten at once,
-  so recovery is VCS or Local History.
+  `XlsDiffPanel`, and the diff sheet tabs are not editable (`XlsSheetTabs.editingEnabled`
+  false: no `+` tab, no inline rename). Reverting from the diff is a separate context-menu
+  command: it builds a `WorkbookEdit` journal (`diff.DiffRevert`) for the pane that was
+  clicked, writes that pane's local file through `WorkbookFileWriter`, and reloads the diff.
+  Cells and rows/columns transfer values and the number format only, a worksheet recreated by
+  a sheet revert gets values only (no formats, widths, merges or formulas) and is refused
+  above `DiffRevert.MAX_RESTORED_CELLS`; formulas are written as their cached value. There is
+  no undo: the file is rewritten at once, so recovery is VCS or Local History.
 - **Saving is lossy by nature**: POI rewrites the workbook. Keep the first-save warning, the
   50 MiB editable limit, formula recalculation and the "reparse after structural edit" pipeline
   intact. Any change that silently alters unrelated workbook parts is a bug.
+- **The viewer and the diff never fight over the file.** Every write goes through
+  `edit.WorkbookFileWriter` with the writing panel as `origin`; a successful write publishes
+  `WorkbookWriteNotifier`, the editor reloads when it has no unsaved changes (and shows
+  `status.modified.external` otherwise), and the diff re-reads both sides. Before a revert the
+  diff refuses when `WorkbookEditors.withUnsavedChanges` is not empty - that helper searches
+  **every open project**, because a diff request does not always carry one. Never write the file
+  from a second path: the editor and the diff share one guard, one rollback and one notification.
 - **No internal platform API.** `verifyPlugin` fails on `INTERNAL_API_USAGES`, and the
   Marketplace review rejects such builds. The diff tool is registered programmatically by
   `XlsDiffToolRegistrar`; do not reintroduce `com.intellij.diff.impl.DiffToolSubstitutor`
@@ -76,6 +86,13 @@ i.e. 2025.2 through 2026.3 and newer.
     a `BorderLayout` never shrinks a side, so the actions overlapped the sheet picker as soon as
     the editor got narrow. The layout keeps one row while everything fits (actions right-aligned)
     and moves the actions below the sheet group, wrapping them, otherwise.
+  - the sheet strip (`XlsSheetTabs`) puts the `+` tab *after the last sheet* (it scrolls with
+    the tabs) and draws it flat: `ActionButton.hoverBackground` on hover, the accent color for
+    the glyph. Double-click starts an inline `JTextField` over the tab (Enter commits, Esc
+    cancels, focus loss commits); the field stays open when the owner rejects the name. A
+    right-click selects the sheet and then opens the menu, as in Excel. The diff sets
+    `editingEnabled = false`, which hides the `+` tab and disables renaming but keeps the
+    callback-driven revert menu.
 
 ## Environment
 
@@ -124,8 +141,11 @@ model/   XlsDocument, SheetModel, CellModel, CellStyleModel, CellRange,
          SheetDiffMarks, SheetTab (tab color included)
 edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands and input parsing
          EditSession           current model, journal, undo/redo, dirty state
-         WorkbookWriter        POI replay of the journal, row/column shifts, formula recalc
-         WorkbookFileWriter    guarded write of rendered bytes (probe, write action, 50 MiB limit)
+         WorkbookWriter        POI replay of the journal, row/column shifts, sheet create/
+                               rename/delete, formula recalc
+         SheetNames            Excel worksheet-name rules shared by the UI and the writer
+         WorkbookFileWriter    guarded write of rendered bytes (probe, VFS rollback, 50 MiB
+                               limit) + WorkbookWriteNotifier for the other open views
          ClipboardBlock        copied cells (values, formula, XF index) + Base64 codec
          TsvCodec              quoted TSV: plain-text clipboard flavor for Excel/LibreOffice
 ui/      GridGeometry          prefix sums + binary search for hit testing
@@ -133,7 +153,7 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
                                diff tint/outlines, filler hatching, selection, cell editor)
          XlsClipboard          custom clipboard flavor (rich block) + TSV text fallback
          XlsHeaders            row/column headers, marker dots, tab colors
-         XlsSheetTabs          sheet tabs with dots
+         XlsSheetTabs          sheet tabs with dots, inline rename and the trailing "+" tab
          XlsNavPad             hand-drawn 2x2 navigation pad
          XlsToolbarButton      flat header button with hover/pressed feedback
          XlsHeaderLayout       one-row header that wraps actions on narrow editors
@@ -141,10 +161,13 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsTheme              IDE-theme colors, "Excel colors", diff colors
 editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorPanel, XlsEditorState
          XlsSaveListener       Save All hook; XlsEditorLifecycle: pre-close/project-close prompts
+         WorkbookEditors       workbook editors of one file across every open project
 diff/    XlsDiffTool, XlsDiffToolRegistrar, XlsDiffViewer, XlsDiffPanel
-         SheetDiffer           sheet/row/column alignment, patience diff
+         SheetDiffer           sheet pairing by name/position/similarity, row/column alignment,
+                               patience diff
          DiffSides             synthetic SheetModel for each pane
-         DiffRevert            revert journals for the diff context menus (values + number format)
+         DiffRevert            revert journals for the diff context menus (values + number format,
+                               sheet rename/delete/restore)
          XlsDiffContents       reading diff sides, OLE2/ZIP/LFS validation
          DiffNavigation        change blocks (4-connected cells) + next/previous navigation
          XlsDiffNavigationActions  wrappers for the platform NextDiff/PreviousDiff actions
@@ -178,7 +201,17 @@ edits → `DiffRevert` maps the aligned row/column/cells to physical indexes and
 the nearest remaining change. An added row/column is removed with `DeleteRows`/`DeleteColumns`, a
 deleted one is restored with `InsertRows`/`InsertColumns` plus values (formatting is not
 restored), and a changed row/column is all of its changed cells. Runs are reverted one row/column
-per click; worksheets added or deleted as a whole are out of scope.
+per click.
+
+Sheet-level revert (context menu on a sheet tab): the strip is shared by both panes, so the menu
+is built for every writable side (grouped in a submenu when both are writable). `DiffRevert`
+offers "revert changes in this sheet" (changed values plus added/deleted rows and columns),
+"revert sheet rename" as a separate item, "delete the added sheet" and "restore the deleted
+sheet" (`InsertSheet` plus values, refused above `MAX_RESTORED_CELLS`). `XlsDiffPanel` runs the
+whole-sheet revert in an in-memory loop — plan → `WorkbookWriter.render` → re-parse → re-compare,
+up to `MAX_SHEET_REVERT_STEPS` — so coordinates never have to be shifted by hand; the file is
+written once. Renamed sheets are paired by position plus content similarity in `WorkbookDiffer`,
+which keeps the existing "added + deleted sheet" case apart from a real rename.
 
 ## Version and metadata
 
@@ -198,15 +231,19 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 180 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
+- 222 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
   (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
   `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
   containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a fixture one
-  context-menu action at a time (render, re-parse, re-diff) and asserts the workbooks converge.
+  context-menu action at a time (render, re-parse, re-diff) and asserts the workbooks converge;
+  `SheetEditTest` covers sheet create/rename/delete in both containers and their undo/redo;
+  `XlsSheetTabsTest` drives the tab strip with synthetic mouse events;
+  `WorkbookFileWriterTest` checks the lock, the notification between two editors and the
+  conflict state of a modified editor.
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
-  `diff-empty-shown`, `toolbar-states`). These are generated offscreen and are
+  `diff-empty-shown`, `sheet-tabs`, `toolbar-states`). These are generated offscreen and are
   the fastest way to check visuals without launching the IDE.
 - Public screenshots for the README are `docs/viewer.png` and `docs/diff.png` and are tracked.
   `docs/marketplace/` (raw shots and normalized 1600×800 Marketplace images) is gitignored and
@@ -316,6 +353,46 @@ Only when explicitly asked to release:
     prompt; the project-close path uses `VetoableProjectManagerListener`;
   - the viewer's cell editor is an overlay `JTextField` inside `XlsGridComponent`; commit it
     before sheet switches, zoom changes, saves, structural edits and undo/redo.
+  - worksheet operations (`InsertSheet`/`RenameSheet`/`DeleteSheet`) are structural edits: they
+    are rendered by POI and re-parsed, never applied to `SheetModel` by hand. Sheet indexes shift
+    when a sheet is inserted or deleted, so the journal is replayed in order (old edits keep the
+    indexes they had at the time) and the UI must re-read the document before the next edit.
+    `XlsEditorPanel` rebuilds the tab strip and the sheet picker after such an edit and selects
+    the new or nearest remaining sheet;
+  - `Workbook.createSheet` always appends, so an insertion in the middle is followed by
+    `setSheetOrder(name, position)`. `WorkbookWriter` refuses to delete the last sheet and the
+    last visible sheet (`edit.error.lastSheet` / `edit.error.lastVisibleSheet`) - Excel refuses
+    to open such a workbook;
+  - a worksheet name must pass `edit.SheetNames.problem` (length, `[]:*?/\`, control characters,
+    leading/trailing apostrophe, reserved `History`, case-insensitive uniqueness). The editor
+    validates it before opening the progress dialog, and `WorkbookWriter` validates again against
+    the workbook it is writing;
+  - renaming keeps formulas working in both containers: BIFF8 references sheets through the
+    extern-sheet table, and `XSSFWorkbook.setSheetName` rewrites the references through
+    `XSSFFormulaUtils`. Do not add a manual formula rewrite;
+  - the sheet tab strip keeps an inline `JTextField` child; `XlsEditorPanel` must cancel an open
+    rename before replacing `tabs.sheets`, which the component does in its own setter;
+  - `WorkbookDiffer` pairs leftover sheets by tab position only when the aligned comparison says
+    the sheets are still the same worksheet (at least half of the area they cover is unchanged),
+    otherwise a deleted and an unrelated added sheet at the same position would look like one
+    renamed sheet. `SheetDiff.renamed` compares the two names and counts as a change
+    (`mark = CHANGED`) even without cell edits;
+  - the editor and the diff viewer can be open on the same file at the same time. Both write
+    through `WorkbookFileWriter` and pass themselves as `origin`; listeners of
+    `WorkbookWriteNotifier` must ignore their own events. The diff refuses a revert when
+    `WorkbookEditors.withUnsavedChanges(file)` is not empty (after committing a pending cell
+    edit) and reloads the open editors after it wrote. `XlsEditorPanel` reloads on a foreign
+    write when it is not modified and otherwise keeps the journal and shows
+    `status.modified.external`, so the next save asks before overwriting;
+  - a failed write is rolled back: `VirtualFile.setBinaryContent` stores the content before it
+    writes the disk, so without restoring the previous bytes an I/O error leaves the VFS serving
+    the new content cut to the old length (the damaged-document state "Try to repair" exists
+    for). `WorkbookFileWriter` reads the previous content first, restores it on failure and also
+    verifies the length after the write. Keep both steps - with them the stale-cache repair is a
+    fallback for old cases, not part of the normal flow;
+  - never look up workbook editors with `FileEditorManager.getInstance(project)` only: a diff
+    request may have no project and the same file can be open in another window, which silently
+    made the diff miss a modified editor and never reload it. Use `WorkbookEditors`;
   - a workbook opened in Excel/LibreOffice is locked by Windows: `setBinaryContent` stores the
     new content in the VFS *before* it writes the file, and on failure `PersistentFSImpl`
     resets the recorded length/timestamp from the disk. The VFS record then serves the new

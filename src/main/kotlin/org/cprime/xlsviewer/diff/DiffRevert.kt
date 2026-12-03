@@ -32,9 +32,24 @@ class RevertPlan(val kind: Kind, val edits: List<WorkbookEdit>) {
 
         /** Changed cells of the whole row/column. */
         CHANGED_LINE,
+
+        /** The same worksheet exists on both sides under different names. */
+        RENAMED_SHEET,
+
+        /** Every change inside one worksheet, reverted step by step. */
+        CHANGED_SHEET,
+
+        /** The target has a worksheet the other side does not have: the revert removes it. */
+        ADDED_SHEET,
+
+        /** The other side has a worksheet the target lacks: the revert recreates it. */
+        DELETED_SHEET,
+
+        /** The worksheet is too large to be recreated from values. */
+        TOO_LARGE_SHEET,
     }
 
-    val isNoop: Boolean get() = kind == Kind.NONE || edits.isEmpty()
+    val isNoop: Boolean get() = kind == Kind.NONE || (edits.isEmpty() && kind != Kind.TOO_LARGE_SHEET)
 
     companion object {
         val NONE = RevertPlan(Kind.NONE, emptyList())
@@ -57,6 +72,9 @@ object DiffRevert {
 
     /** Offset between the 1900 and 1904 date systems, in days. */
     private const val DATE_SYSTEM_OFFSET = 1462.0
+
+    /** Upper bound of the cells one revert recreates when it restores a deleted worksheet. */
+    const val MAX_RESTORED_CELLS = 100_000
 
     /** Reverting only makes sense when the sheet exists on both sides. */
     fun isRevertible(diff: SheetDiff): Boolean = diff.left != null && diff.right != null
@@ -109,7 +127,16 @@ object DiffRevert {
                     val source = context.sourceSheet.cell(sourceRow, sourceCol)
                     // The inserted row/column is blank; only values need to be written.
                     if (source != null && source.kind != CellKind.BLANK) {
-                        appendValue(edits, context, insertAt, targetCol, source)
+                        appendValue(
+                            edits,
+                            context.sheetIndex,
+                            context.sourceSheet,
+                            context.source1904,
+                            context.target1904,
+                            insertAt,
+                            targetCol,
+                            source,
+                        )
                     }
                 }
                 return RevertPlan(RevertPlan.Kind.DELETED_LINE, edits)
@@ -149,7 +176,16 @@ object DiffRevert {
                     val sourceRow = context.sourceRows[alignedRow] ?: continue
                     val source = context.sourceSheet.cell(sourceRow, sourceCol)
                     if (source != null && source.kind != CellKind.BLANK) {
-                        appendValue(edits, context, targetRow, insertAt, source)
+                        appendValue(
+                            edits,
+                            context.sheetIndex,
+                            context.sourceSheet,
+                            context.source1904,
+                            context.target1904,
+                            targetRow,
+                            insertAt,
+                            source,
+                        )
                     }
                 }
                 return RevertPlan(RevertPlan.Kind.DELETED_LINE, edits)
@@ -160,6 +196,94 @@ object DiffRevert {
                 return if (edits.isEmpty()) RevertPlan.NONE else RevertPlan(RevertPlan.Kind.CHANGED_LINE, edits)
             }
         }
+    }
+
+    // ------------------------------------------------------------------ sheets
+
+    /** Reverting a rename needs the same worksheet on both sides under two names. */
+    fun renamePlan(diff: SheetDiff, side: DiffSide): RevertPlan {
+        val left = diff.left ?: return RevertPlan.NONE
+        val right = diff.right ?: return RevertPlan.NONE
+        val target = if (side == DiffSide.RIGHT) right else left
+        val source = if (side == DiffSide.RIGHT) left else right
+        if (target.name == source.name) return RevertPlan.NONE
+        return RevertPlan(
+            RevertPlan.Kind.RENAMED_SHEET,
+            listOf(WorkbookEdit.RenameSheet(target.index, source.name)),
+        )
+    }
+
+    /**
+     * One step of reverting every change of one worksheet. The caller runs it in a loop: render
+     * the edits, re-read the workbook, compare the sheets again and plan the next step. Values
+     * and the values of added/deleted rows and columns are transferred, formatting is not.
+     *
+     * [targetSheetCount] is the number of sheets in the workbook that gets written; it places a
+     * worksheet that is recreated on this side.
+     */
+    fun sheetPlan(
+        diff: SheetDiff,
+        side: DiffSide,
+        left1904: Boolean,
+        right1904: Boolean,
+        targetSheetCount: Int,
+    ): RevertPlan {
+        val left = diff.left
+        val right = diff.right
+        val target = if (side == DiffSide.RIGHT) right else left
+        val source = if (side == DiffSide.RIGHT) left else right
+        if (target == null && source == null) return RevertPlan.NONE
+        if (target == null) {
+            return restoreSheet(source!!, side, left1904, right1904, targetSheetCount)
+        }
+        if (source == null) {
+            return RevertPlan(RevertPlan.Kind.ADDED_SHEET, listOf(WorkbookEdit.DeleteSheet(target.index)))
+        }
+        val context = context(diff, side, left1904, right1904) ?: return RevertPlan.NONE
+        val cells = changedCellsIn(context, 0 until diff.rows.size, 0 until diff.cols.size)
+        if (cells.isNotEmpty()) return RevertPlan(RevertPlan.Kind.CHANGED_SHEET, cells)
+        for (row in diff.rows.indices) {
+            val plan = rowPlan(diff, side, row, left1904, right1904)
+            if (plan.kind == RevertPlan.Kind.ADDED_LINE || plan.kind == RevertPlan.Kind.DELETED_LINE) return plan
+        }
+        for (column in diff.cols.indices) {
+            val plan = columnPlan(diff, side, column, left1904, right1904)
+            if (plan.kind == RevertPlan.Kind.ADDED_LINE || plan.kind == RevertPlan.Kind.DELETED_LINE) return plan
+        }
+        return RevertPlan.NONE
+    }
+
+    /**
+     * Recreates a worksheet that exists only on the other side: an empty sheet at the position it
+     * has there plus the values of its cells. Formats, widths, merged regions and formulas are
+     * not restored - the same rule that restores a deleted row or column.
+     */
+    private fun restoreSheet(
+        source: SheetModel,
+        side: DiffSide,
+        left1904: Boolean,
+        right1904: Boolean,
+        targetSheetCount: Int,
+    ): RevertPlan {
+        val position = source.index.coerceIn(0, maxOf(targetSheetCount, 0))
+        val edits = ArrayList<WorkbookEdit>()
+        edits += WorkbookEdit.InsertSheet(position, source.name)
+        val source1904 = if (side == DiffSide.RIGHT) left1904 else right1904
+        val target1904 = if (side == DiffSide.RIGHT) right1904 else left1904
+        var restored = 0
+        for (row in 0 until source.usedRows) {
+            val rowModel = source.rows.getOrNull(row) ?: continue
+            for (col in 0 until rowModel.cells.size) {
+                val cell = rowModel.cellAt(col) ?: continue
+                if (cell.kind == CellKind.BLANK) continue
+                if (restored >= MAX_RESTORED_CELLS) {
+                    return RevertPlan(RevertPlan.Kind.TOO_LARGE_SHEET, emptyList())
+                }
+                appendValue(edits, position, source, source1904, target1904, row, col, cell)
+                restored++
+            }
+        }
+        return RevertPlan(RevertPlan.Kind.DELETED_SHEET, edits)
     }
 
     // ------------------------------------------------------------------ journal
@@ -178,19 +302,30 @@ object DiffRevert {
             val target = context.targetSheet.cell(targetRow, targetCol)
             // A formatting-only difference has no value to write: it cannot be reverted.
             if (isFormattingOnly(source, target)) continue
-            appendValue(edits, context, targetRow, targetCol, source)
+            appendValue(
+                edits,
+                context.sheetIndex,
+                context.sourceSheet,
+                context.source1904,
+                context.target1904,
+                targetRow,
+                targetCol,
+                source,
+            )
         }
         return edits
     }
 
     private fun appendValue(
         out: MutableList<WorkbookEdit>,
-        context: Context,
+        sheetIndex: Int,
+        sourceSheet: SheetModel,
+        source1904: Boolean,
+        target1904: Boolean,
         row: Int,
         col: Int,
         source: CellModel?,
     ) {
-        val sheetIndex = context.sheetIndex
         if (source == null) {
             out += WorkbookEdit.SetCell(sheetIndex, row, col, CellValue.Blank)
             return
@@ -219,7 +354,7 @@ object DiffRevert {
                 out += if (value == null) {
                     WorkbookEdit.SetCell(sheetIndex, row, col, CellValue.Text(source.text))
                 } else {
-                    WorkbookEdit.SetNumber(sheetIndex, row, col, value, numberFormat(context.sourceSheet, source))
+                    WorkbookEdit.SetNumber(sheetIndex, row, col, value, numberFormat(sourceSheet, source))
                 }
             }
 
@@ -232,8 +367,8 @@ object DiffRevert {
                         sheetIndex,
                         row,
                         col,
-                        convertDateSerial(serial, context.source1904, context.target1904),
-                        numberFormat(context.sourceSheet, source),
+                        convertDateSerial(serial, source1904, target1904),
+                        numberFormat(sourceSheet, source),
                     )
                 }
             }

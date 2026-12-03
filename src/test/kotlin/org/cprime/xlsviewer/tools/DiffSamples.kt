@@ -117,6 +117,24 @@ fun createClearedValuePair(): Pair<ByteArray, ByteArray> =
 fun createEmptyChangesPair(): Pair<ByteArray, ByteArray> =
     buildEmptyChanges(blank = false) to buildEmptyChanges(blank = true)
 
+/**
+ * The new revision renames the second sheet (content unchanged) and edits one value on the
+ * first one: the diff must report one changed sheet plus one renamed sheet, not add + delete.
+ */
+fun createRenamedSheetPair(): Pair<ByteArray, ByteArray> =
+    buildRenamedSheet(renamed = false) to buildRenamedSheet(renamed = true)
+
+/**
+ * The new revision removes a sheet and adds an unrelated one at the same tab position: the
+ * content differs, so this must not be mistaken for a rename.
+ */
+fun createReplacedSheetPair(): Pair<ByteArray, ByteArray> =
+    buildReplacedSheet(replaced = false) to buildReplacedSheet(replaced = true)
+
+/** The new revision deletes a sheet; its values can be restored by a sheet revert. */
+fun createDeletedSheetPair(): Pair<ByteArray, ByteArray> =
+    buildDeletedSheet(deleted = false) to buildDeletedSheet(deleted = true)
+
 private fun buildRowAdded(added: Boolean): ByteArray {
     val workbook = HSSFWorkbook()
     try {
@@ -253,6 +271,56 @@ private fun buildEmptyChanges(blank: Boolean): ByteArray {
                     row.createCell(3).cellStyle = style
                 }
             }
+        }
+        return write(workbook)
+    } finally {
+        workbook.close()
+    }
+}
+
+private fun buildRenamedSheet(renamed: Boolean): ByteArray {
+    val workbook = HSSFWorkbook()
+    try {
+        val data = workbook.createSheet("Data")
+        writeRow(data.createRow(0), "A", "B")
+        writeRow(data.createRow(1), "a1", if (renamed) 2.0 else 1.0)
+        writeRow(data.createRow(2), "a2", "b2")
+        val notes = workbook.createSheet(if (renamed) "Заметки" else "Notes")
+        writeRow(notes.createRow(0), "note")
+        writeRow(notes.createRow(1), "2026")
+        return write(workbook)
+    } finally {
+        workbook.close()
+    }
+}
+
+private fun buildReplacedSheet(replaced: Boolean): ByteArray {
+    val workbook = HSSFWorkbook()
+    try {
+        val data = workbook.createSheet("Data")
+        writeRow(data.createRow(0), "A", "B")
+        writeRow(data.createRow(1), "a1", "b1")
+        if (replaced) {
+            writeRow(workbook.createSheet("New sheet").createRow(0), "brand new content")
+        } else {
+            writeRow(workbook.createSheet("Old sheet").createRow(0), "content that is gone")
+        }
+        return write(workbook)
+    } finally {
+        workbook.close()
+    }
+}
+
+private fun buildDeletedSheet(deleted: Boolean): ByteArray {
+    val workbook = HSSFWorkbook()
+    try {
+        val data = workbook.createSheet("Data")
+        writeRow(data.createRow(0), "A", "B")
+        writeRow(data.createRow(1), "a1", "b1")
+        if (!deleted) {
+            val archive = workbook.createSheet("Archive")
+            writeRow(archive.createRow(0), "kept", 42.0)
+            writeRow(archive.createRow(1), "more", "values")
         }
         return write(workbook)
     } finally {

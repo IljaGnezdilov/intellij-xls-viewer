@@ -16,6 +16,11 @@ data class ColPair(val left: Int?, val right: Int?)
  * or only on one side (additions/deletions).
  */
 class SheetDiff(
+    /**
+     * Name of the right-hand sheet, or of the left-hand one when the sheet exists only there.
+     * The diff tab shows `old → new` for a rename ([renamed]); this field stays the name of one
+     * side so that caret positions can be restored after the diff is reloaded.
+     */
     val name: String,
     val left: SheetModel?,
     val right: SheetModel?,
@@ -40,6 +45,15 @@ class SheetDiff(
     val deletedColCount: Int,
 ) {
     val hasChanges: Boolean get() = mark != null
+
+    /** Name of the worksheet on the left, null when it exists only on the right. */
+    val leftName: String? get() = left?.name
+
+    /** Name of the worksheet on the right, null when it exists only on the left. */
+    val rightName: String? get() = right?.name
+
+    /** True when the same worksheet exists on both sides under different names. */
+    val renamed: Boolean get() = left != null && right != null && left.name != right.name
 }
 
 class WorkbookDiff(val sheets: List<SheetDiff>) {
@@ -60,18 +74,75 @@ class WorkbookDiff(val sheets: List<SheetDiff>) {
  */
 object WorkbookDiffer {
 
+    /**
+     * Compares two workbooks. Worksheets are matched by name first; the leftovers are matched by
+     * position when they still look like the same worksheet, so a renamed sheet is reported as a
+     * changed sheet with a rename instead of an unrelated delete plus add.
+     */
     fun compare(
         left: XlsDocument,
         right: XlsDocument,
         ignoreEmptyChanges: Boolean = true,
     ): WorkbookDiff {
-        val byName = LinkedHashMap<String, Pair<SheetModel?, SheetModel?>>()
-        for (sheet in right.sheets) byName[sheet.name] = null to sheet
-        for (sheet in left.sheets) byName[sheet.name] = sheet to byName[sheet.name]?.second
-        val sheets = byName.map { (name, pair) ->
-            SheetDiffer.compare(name, pair.first, pair.second, ignoreEmptyChanges)
+        val leftUsed = BooleanArray(left.sheets.size)
+        val rightUsed = BooleanArray(right.sheets.size)
+        val leftByPosition = arrayOfNulls<SheetModel>(right.sheets.size)
+        val comparedByPosition = HashMap<Int, SheetDiff>()
+
+        // Same name: the only pairing that is unambiguous.
+        for ((rightIndex, rightSheet) in right.sheets.withIndex()) {
+            val leftIndex = left.sheets.indexOfFirst { it.name == rightSheet.name }
+            if (leftIndex < 0 || leftUsed[leftIndex]) continue
+            leftUsed[leftIndex] = true
+            rightUsed[rightIndex] = true
+            leftByPosition[rightIndex] = left.sheets[leftIndex]
+        }
+
+        // Same tab position and similar content: a rename, possibly with edits inside the sheet.
+        // The comparison aligns rows and columns, so an inserted column does not hide a rename.
+        // Without this check a deleted sheet and an unrelated added sheet that happen to occupy
+        // the same position would look like one renamed sheet.
+        for ((rightIndex, rightSheet) in right.sheets.withIndex()) {
+            if (rightUsed[rightIndex]) continue
+            val leftSheet = left.sheets.getOrNull(rightIndex) ?: continue
+            if (leftUsed[rightIndex]) continue
+            val candidate = SheetDiffer.compare(rightSheet.name, leftSheet, rightSheet, ignoreEmptyChanges)
+            if (!looksRenamed(candidate)) continue
+            leftUsed[rightIndex] = true
+            rightUsed[rightIndex] = true
+            leftByPosition[rightIndex] = leftSheet
+            comparedByPosition[rightIndex] = candidate
+        }
+
+        val sheets = ArrayList<SheetDiff>(maxOf(left.sheets.size, right.sheets.size))
+        for ((rightIndex, rightSheet) in right.sheets.withIndex()) {
+            val leftSheet = leftByPosition[rightIndex]
+            val compared = comparedByPosition[rightIndex]
+                ?: SheetDiffer.compare(rightSheet.name, leftSheet, rightSheet, ignoreEmptyChanges)
+            sheets += compared
+        }
+        for ((leftIndex, leftSheet) in left.sheets.withIndex()) {
+            if (leftUsed[leftIndex]) continue
+            sheets += SheetDiffer.compare(leftSheet.name, leftSheet, null, ignoreEmptyChanges)
         }
         return WorkbookDiff(sheets)
+    }
+
+    /**
+     * Two sheets at the same position are the same worksheet when at least half of the area they
+     * cover survived the comparison: changed cells and added/deleted rows and columns count as
+     * changes, untouched cells do not. Two empty sheets count as similar, so a renamed empty
+     * worksheet is still a rename.
+     */
+    private fun looksRenamed(diff: SheetDiff): Boolean {
+        val rows = maxOf(diff.left?.usedRows ?: 0, diff.right?.usedRows ?: 0)
+        val cols = maxOf(diff.left?.usedCols ?: 0, diff.right?.usedCols ?: 0)
+        val area = rows.toLong() * cols.toLong()
+        if (area <= 0L) return true
+        val changes = diff.changedCellCount.toLong() +
+            diff.addedRowCount + diff.deletedRowCount +
+            diff.addedColCount + diff.deletedColCount
+        return changes * 2 <= area
     }
 }
 
@@ -226,7 +297,8 @@ object SheetDiffer {
             }
         }
 
-        val changed = changedCells.isNotEmpty() ||
+        val changed = left.name != right.name ||
+            changedCells.isNotEmpty() ||
             rowMarks.any { it != null } || colMarks.any { it != null }
 
         return SheetDiff(

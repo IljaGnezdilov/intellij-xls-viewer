@@ -256,6 +256,135 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
         panel.dispose()
     }
 
+    fun testSheetTabsAreWiredForAddingRenamingAndDeleting() {
+        val panel = loadFormattingPanel("sheet-tabs.xls")
+        val tabs = panel.tabsForTests()
+        assertNotNull("the + tab must be wired", tabs.onAddSheet)
+        assertNotNull("tabs must open a context menu", tabs.onPopup)
+        assertNotNull("tabs must accept a typed name", tabs.onRenameCommitted)
+        assertTrue("a writable workbook allows sheet editing", tabs.editingEnabled)
+
+        tabs.size = Dimension(JBUI.scale(420), tabs.preferredSize.height)
+        assertNotNull("the + tab follows the sheets", tabs.addTabBoundsForTests())
+        assertNotNull(tabs.tabBoundsForTests(0))
+
+        tabs.beginRename(0)
+        assertTrue(tabs.isRenaming)
+        tabs.cancelRename()
+        panel.dispose()
+    }
+
+    fun testReadOnlyWorkbookDoesNotOfferSheetEditing() {
+        val file = myFixture.tempDirFixture.createFile("readonly-tabs.xls")
+        ApplicationManager.getApplication().runWriteAction {
+            file.setBinaryContent(createFormattingSample())
+            file.isWritable = false
+        }
+        val panel = XlsEditorPanel(project, file)
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the workbook was not loaded" },
+            { panel.currentSessionForTests() != null },
+            10,
+            null,
+        )
+        assertFalse("a read-only workbook must not offer sheet editing", panel.tabsForTests().editingEnabled)
+        panel.dispose()
+    }
+
+    fun testRenameSheetPersistsThroughThePanel() {
+        val panel = loadFormattingPanel("panel-rename.xls")
+        XlsViewerSettings.getInstance().state.warnedAboutRewrite = true
+        val originalName = panel.currentSessionForTests()!!.document.sheets.first().name
+
+        assertTrue(panel.renameSheetForTests(0, "Отчёты"))
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the sheet was not renamed" },
+            { panel.currentSessionForTests()?.document?.sheets?.first()?.name == "Отчёты" },
+            30,
+            null,
+        )
+        assertTrue("the rename must mark the workbook as modified", panel.isModified)
+        assertTrue(panel.saveBlocking())
+
+        val saved = WorkbookParser.open(panel.fileForTests().contentsToByteArray(), Locale.US)
+        assertEquals("Отчёты", saved.sheets.first().name)
+        assertTrue("the content must survive", saved.sheets.first().cell(0, 0)?.text?.isNotEmpty() == true)
+        assertTrue(originalName != "Отчёты")
+        panel.dispose()
+    }
+
+    fun testAddSheetThroughThePanel() {
+        val panel = loadFormattingPanel("panel-add.xls")
+        XlsViewerSettings.getInstance().state.warnedAboutRewrite = true
+        val before = panel.currentSessionForTests()!!.document.sheets.size
+
+        panel.addSheetForTests()
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the sheet was not added" },
+            { panel.currentSessionForTests()?.document?.sheets?.size == before + 1 },
+            30,
+            null,
+        )
+        val added = panel.currentSessionForTests()!!.document.sheets.last()
+        assertEquals("the new sheet must be empty", 0, added.usedRows)
+        assertEquals("the new sheet must be selected", added.index, panel.gridForTests().sheet?.index)
+        assertTrue("the new sheet must start renaming", panel.tabsForTests().isRenaming)
+        panel.tabsForTests().cancelRename()
+        panel.dispose()
+    }
+
+    fun testDeleteSheetThroughThePanel() {
+        val panel = loadFormattingPanel("panel-delete.xls")
+        XlsViewerSettings.getInstance().state.warnedAboutRewrite = true
+        val count = panel.currentSessionForTests()!!.document.sheets.size
+        val remaining = panel.currentSessionForTests()!!.document.sheets[1].name
+
+        panel.deleteSheetForTests(0)
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the sheet was not deleted" },
+            { panel.currentSessionForTests()?.document?.sheets?.size == count - 1 },
+            30,
+            null,
+        )
+        assertEquals("the next sheet must be selected", 0, panel.gridForTests().sheet?.index)
+        assertEquals("the next sheet must be shown", remaining, panel.gridForTests().sheet?.name)
+        assertTrue(panel.saveBlocking())
+
+        val saved = WorkbookParser.open(panel.fileForTests().contentsToByteArray(), Locale.US)
+        assertEquals(count - 1, saved.sheets.size)
+        assertTrue(saved.sheets.none { it.name == "Форматирование" })
+        panel.dispose()
+    }
+
+    fun testUndoRestoresADeletedSheetAndItsTab() {
+        val panel = loadFormattingPanel("panel-undo-sheet.xls")
+        XlsViewerSettings.getInstance().state.warnedAboutRewrite = true
+        val document = panel.currentSessionForTests()!!.document
+        val count = document.sheets.size
+        val name = document.sheets.first().name
+
+        panel.deleteSheetForTests(0)
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the sheet was not deleted" },
+            { panel.currentSessionForTests()?.document?.sheets?.size == count - 1 },
+            30,
+            null,
+        )
+        assertEquals(count - 1, panel.tabsForTests().sheets.size)
+
+        panel.undoForTests()
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the sheet was not restored" },
+            { panel.currentSessionForTests()?.document?.sheets?.size == count },
+            30,
+            null,
+        )
+        assertEquals(name, panel.currentSessionForTests()!!.document.sheets.first().name)
+        assertEquals("the tab strip must be rebuilt by the undo", count, panel.tabsForTests().sheets.size)
+        assertFalse(panel.isModified)
+        panel.dispose()
+    }
+
     fun testGridBindsTheIdeKeymapShortcuts() {
         val panel = loadFormattingPanel("keymap.xls")
         val undoStrokes = KeymapManager.getInstance().activeKeymap

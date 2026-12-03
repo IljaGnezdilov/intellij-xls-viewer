@@ -110,6 +110,8 @@ intellijPlatform {
               <li>double-click, <code>F2</code> or start typing to edit a cell value; numbers, dates and
               <code>TRUE</code>/<code>FALSE</code> are recognised; <code>Delete</code> clears a cell</li>
               <li>insert and delete rows and columns from the header or grid context menu</li>
+              <li>rename a worksheet by double-clicking its tab, add one with the <code>+</code> tab,
+              delete one from the tab menu; undo restores all of them</li>
               <li><code>Ctrl+S</code> / Save All, Undo and Redo; changes are written to the same file</li>
               <li>saving rewrites the workbook with Apache POI, so unsupported Excel features may be lost;
               keep the file in version control or make a backup</li>
@@ -141,6 +143,13 @@ intellijPlatform {
               paste cells with formatting, undo/redo and save to the same file. Formulas are not
               edited; saving rewrites the workbook through Apache POI, so unsupported Excel
               features may be lost.</li>
+              <li><b>Sheets</b>: double-click a tab to rename a worksheet, the <code>+</code> tab
+              adds one, the tab menu renames and deletes. The diff pairs a renamed sheet instead
+              of showing a delete plus an add, and the tab menu reverts a whole worksheet,
+              including its rename and a worksheet deleted in the working copy.</li>
+              <li>The viewer and the diff reload each other after a write; a revert is refused
+              while the workbook has unsaved changes in the viewer, and a failed save no longer
+              leaves a damaged copy of the workbook in the IDE cache.</li>
               <li>Header buttons now give hover and pressed feedback, icon-only and zoom buttons are
               square, and the header wraps on narrow editors instead of hiding actions under the
               sheet picker.</li>

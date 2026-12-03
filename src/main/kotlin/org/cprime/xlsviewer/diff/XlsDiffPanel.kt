@@ -5,7 +5,6 @@ import com.intellij.diff.contents.FileContent
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.Logger
-import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.progress.ProcessCanceledException
@@ -24,7 +23,9 @@ import com.intellij.util.ui.JBUI
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.XlsViewerSettings
 import org.cprime.xlsviewer.edit.WorkbookFileWriter
+import org.cprime.xlsviewer.edit.WorkbookWriteNotifier
 import org.cprime.xlsviewer.edit.WorkbookWriter
+import org.cprime.xlsviewer.editor.WorkbookEditors
 import org.cprime.xlsviewer.editor.XlsFileEditor
 import org.cprime.xlsviewer.model.CellRange
 import org.cprime.xlsviewer.model.DiffMark
@@ -68,6 +69,7 @@ import javax.swing.JButton
 import javax.swing.JCheckBox
 import javax.swing.JComboBox
 import javax.swing.JComponent
+import javax.swing.JMenu
 import javax.swing.JMenuItem
 import javax.swing.JPanel
 import javax.swing.JPopupMenu
@@ -142,6 +144,11 @@ class XlsDiffPanel(
     private var syncingScroll = false
     private var syncingSelection = false
     private var disposed = false
+    private var reloadScheduled = false
+    private var reloadCount = 0
+    private val writeListener = WorkbookWriteNotifier.Listener { file, origin ->
+        onWorkbookWrittenElsewhere(file, origin)
+    }
     private val LOG = Logger.getInstance(XlsDiffPanel::class.java)
 
     init {
@@ -149,6 +156,7 @@ class XlsDiffPanel(
         add(createCenter(), BorderLayout.CENTER)
         add(createBottom(), BorderLayout.SOUTH)
         installNavigationShortcuts()
+        WorkbookWriteNotifier.addListener(writeListener)
         load()
     }
 
@@ -159,6 +167,12 @@ class XlsDiffPanel(
     internal fun activeCellForTests(): Pair<Int, Int> = leftGrid.activeRow to leftGrid.activeCol
 
     internal fun isLoadedForTests(): Boolean = workbookDiff != null
+
+    /** Labels of the sheet tabs, including the `old → new` form of a renamed worksheet. */
+    internal fun sheetLabelsForTests(): List<String> = tabs.sheets.map { it.name }
+
+    /** How many times the diff re-read its sides; lets tests observe an external reload. */
+    internal fun reloadCounterForTests(): Int = reloadCount
 
     // ------------------------------------------------------------------ UI
 
@@ -336,6 +350,9 @@ class XlsDiffPanel(
 
     private fun createBottom(): JComponent {
         tabs.onSelect = { index -> applySheet(index) }
+        tabs.onPopup = { index, event -> showSheetMenu(index, event) }
+        // The diff grid is not editable: no "+" tab and no inline renaming here.
+        tabs.editingEnabled = false
         tabs.theme = XlsTheme.current(false)
         return tabs
     }
@@ -459,9 +476,37 @@ class XlsDiffPanel(
         }
     }
 
+    private fun sideFile(content: DiffContent): VirtualFile? = (content as? FileContent)?.file
+
+    /**
+     * The editor (or another view) wrote one of the two files. Reload both sides, otherwise the
+     * panes keep showing the content from before that write. The panel ignores its own writes:
+     * a revert reloads the diff itself, with the caret moved to the nearest remaining change.
+     */
+    private fun onWorkbookWrittenElsewhere(written: VirtualFile, origin: Any?) {
+        if (disposed || origin === this || reverting) return
+        val sides = listOfNotNull(sideFile(leftContent), sideFile(rightContent))
+        if (sides.none { it == written }) return
+        scheduleReload()
+    }
+
+    /** Coalesces several writes into one reload and keeps the current sheet and caret. */
+    private fun scheduleReload() {
+        if (reloadScheduled || disposed) return
+        reloadScheduled = true
+        ApplicationManager.getApplication().invokeLater {
+            reloadScheduled = false
+            if (disposed || reverting || workbookDiff == null) return@invokeLater
+            val position = currentDiff()?.let {
+                RevertPosition(it.name, leftGrid.activeRow, leftGrid.activeCol)
+            }
+            load(position, moveToChange = false)
+        }
+    }
+
     // ------------------------------------------------------------------ loading
 
-    private fun load(afterRevert: RevertPosition? = null) {
+    private fun load(afterRevert: RevertPosition? = null, moveToChange: Boolean = true) {
         if (afterRevert == null) {
             showCard(CARD_LOADING)
             failureSide = SIDE_NONE
@@ -519,7 +564,8 @@ class XlsDiffPanel(
                 val error = failure
                 when {
                     error != null -> showError(error)
-                    leftDocument != null && rightDocument != null -> onLoaded(leftDocument, rightDocument, afterRevert)
+                    leftDocument != null && rightDocument != null ->
+                        onLoaded(leftDocument, rightDocument, afterRevert, moveToChange)
                 }
             }
         }.queue()
@@ -527,7 +573,13 @@ class XlsDiffPanel(
 
     private fun millis(nanos: Long): Long = nanos / 1_000_000
 
-    private fun onLoaded(left: XlsDocument, right: XlsDocument, position: RevertPosition? = null) {
+    private fun onLoaded(
+        left: XlsDocument,
+        right: XlsDocument,
+        position: RevertPosition? = null,
+        moveToChange: Boolean = true,
+    ) {
+        reloadCount++
         stopSlowHint()
         leftDocument = left
         rightDocument = right
@@ -544,7 +596,7 @@ class XlsDiffPanel(
         updateStats()
         val sheet = sheetAfterRevert(diff, position)
         applySheet(sheet)
-        if (position != null && diff.sheets.getOrNull(sheet)?.name == position.sheet) {
+        if (moveToChange && position != null && diff.sheets.getOrNull(sheet)?.name == position.sheet) {
             selectChangeNear(position.row, position.col)
         }
         showCard(CARD_DIFF)
@@ -556,7 +608,10 @@ class XlsDiffPanel(
      */
     private fun sheetAfterRevert(diff: WorkbookDiff, position: RevertPosition?): Int {
         if (position != null) {
-            val same = diff.sheets.indexOfFirst { it.name == position.sheet }
+            // A reverted rename changes the sheet's name, so both sides and the plain name match.
+            val same = diff.sheets.indexOfFirst {
+                it.name == position.sheet || it.leftName == position.sheet || it.rightName == position.sheet
+            }
             if (same >= 0 && (!onlyDiffs || diff.sheets[same].hasChanges)) return same
         }
         return diff.sheets.indexOfFirst { it.hasChanges }.let { if (it >= 0) it else 0 }
@@ -627,11 +682,23 @@ class XlsDiffPanel(
         val tabList = ArrayList<SheetTab>(visible.size)
         for (index in visible) {
             val sheet = diff.sheets[index]
-            tabList += SheetTab(index, sheet.name, hidden = false, mark = sheet.mark)
-            sheetCombo.addItem(SheetItem(index, sheet.name, sheet.mark))
+            val label = sheetLabel(sheet)
+            tabList += SheetTab(index, label, hidden = false, mark = sheet.mark)
+            sheetCombo.addItem(SheetItem(index, label, sheet.mark))
         }
         tabs.sheets = tabList
         updatingUi = false
+    }
+
+    /** `old → new` for a renamed worksheet, the sheet name otherwise. */
+    private fun sheetLabel(sheet: SheetDiff): String {
+        val leftName = sheet.leftName
+        val rightName = sheet.rightName
+        return if (sheet.renamed && leftName != null && rightName != null) {
+            XlsViewerBundle.message("diff.sheet.rename", leftName, rightName)
+        } else {
+            sheet.name
+        }
     }
 
     private fun applySheet(index: Int) {
@@ -886,11 +953,174 @@ class XlsDiffPanel(
     }
 
     private fun labelKey(plan: RevertPlan, row: Boolean): String = when (plan.kind) {
-        RevertPlan.Kind.NONE -> "diff.revert.none"
+        RevertPlan.Kind.NONE, RevertPlan.Kind.TOO_LARGE_SHEET -> "diff.revert.none"
         RevertPlan.Kind.CELLS -> "diff.revert.cells"
         RevertPlan.Kind.ADDED_LINE -> if (row) "diff.revert.addedRow" else "diff.revert.addedColumn"
         RevertPlan.Kind.DELETED_LINE -> if (row) "diff.revert.deletedRow" else "diff.revert.deletedColumn"
         RevertPlan.Kind.CHANGED_LINE -> if (row) "diff.revert.changedRow" else "diff.revert.changedColumn"
+        RevertPlan.Kind.CHANGED_SHEET -> "diff.revert.changedSheet"
+        RevertPlan.Kind.RENAMED_SHEET -> "diff.revert.renameSheet"
+        RevertPlan.Kind.ADDED_SHEET -> "diff.revert.addedSheet"
+        RevertPlan.Kind.DELETED_SHEET -> "diff.revert.deletedSheet"
+    }
+
+    // ------------------------------------------------------------------ sheet revert
+
+    /**
+     * Right-click on a sheet tab: revert every change of the worksheet on a writable side. A
+     * rename is a separate item, so a sheet whose cells were edited and that was renamed can be
+     * reverted in two steps. When both sides are writable the items are grouped per side,
+     * because the tab strip is shared by both panes.
+     */
+    private fun showSheetMenu(index: Int, event: MouseEvent) {
+        val diff = workbookDiff?.sheets?.getOrNull(index) ?: return
+        val menu = JPopupMenu()
+        val sides = DiffSide.values().filter { targetFor(it) != null }
+        when {
+            sides.isEmpty() -> menu.add(disabledItem("diff.revert.none"))
+            sides.size == 1 -> addSheetRevertItems(menu, diff, sides.single())
+            else -> for (side in sides) {
+                val submenu = JMenu(XlsViewerBundle.message("diff.revert.sideMenu", titleOf(side)))
+                addSheetRevertItems(submenu, diff, side)
+                menu.add(submenu)
+            }
+        }
+        menu.show(event.component, event.x, event.y)
+    }
+
+    private fun titleOf(side: DiffSide): String = if (side == DiffSide.LEFT) leftTitle else rightTitle
+
+    private fun addSheetRevertItems(menu: JComponent, diff: SheetDiff, side: DiffSide) {
+        val target = targetFor(side) ?: return
+        val sheetCount = (if (side == DiffSide.RIGHT) rightDocument else leftDocument)?.sheets?.size ?: 0
+        val plan = DiffRevert.sheetPlan(
+            diff,
+            side,
+            date1904Of(leftDocument),
+            date1904Of(rightDocument),
+            sheetCount,
+        )
+        val rename = DiffRevert.renamePlan(diff, side)
+        if (plan.isNoop && rename.isNoop) {
+            menu.add(disabledItem("diff.revert.none"))
+            return
+        }
+        if (!plan.isNoop) {
+            val item = JMenuItem(sheetPlanLabel(plan))
+            item.isEnabled = plan.kind != RevertPlan.Kind.TOO_LARGE_SHEET && !reverting
+            item.addActionListener { performSheetRevert(target, diff, side) }
+            menu.add(item)
+        }
+        if (!rename.isNoop) {
+            val item = JMenuItem(XlsViewerBundle.message("diff.revert.renameSheet"))
+            item.isEnabled = !reverting
+            item.addActionListener { performRevert(target, rename) }
+            menu.add(item)
+        }
+    }
+
+    private fun disabledItem(key: String): JMenuItem = JMenuItem(XlsViewerBundle.message(key)).apply { isEnabled = false }
+
+    private fun sheetPlanLabel(plan: RevertPlan): String = when (plan.kind) {
+        RevertPlan.Kind.ADDED_SHEET -> XlsViewerBundle.message("diff.revert.addedSheet")
+        RevertPlan.Kind.DELETED_SHEET -> XlsViewerBundle.message("diff.revert.deletedSheet")
+        RevertPlan.Kind.TOO_LARGE_SHEET ->
+            XlsViewerBundle.message("diff.revert.sheetTooLarge", DiffRevert.MAX_RESTORED_CELLS)
+
+        else -> XlsViewerBundle.message("diff.revert.changedSheet")
+    }
+
+    /**
+     * Reverts the whole worksheet on [side]: values, added/deleted rows and columns, and a sheet
+     * that is missing there is recreated from the other side. The steps are rendered and compared
+     * in memory, so coordinates never have to be shifted by hand, and the file is written once.
+     */
+    private fun performSheetRevert(target: RevertTarget, diff: SheetDiff, side: DiffSide) {
+        if (reverting || disposed) return
+        if (!confirmRewrite()) return
+        if (!ensureWritable(target.file)) return
+        if (!commitOpenEditorEdits(target.file)) return
+        val position = RevertPosition(diff.name, leftGrid.activeRow, leftGrid.activeCol)
+        reverting = true
+        object : Task.Backgroundable(project, XlsViewerBundle.message("diff.revert.saving"), false) {
+            private var bytes: ByteArray? = null
+            private var failure: Throwable? = null
+            private var changedOnDisk = false
+            private var incomplete = false
+
+            override fun run(indicator: ProgressIndicator) {
+                indicator.isIndeterminate = true
+                try {
+                    if (stampOf(target.content) != target.stamp) {
+                        changedOnDisk = true
+                        return
+                    }
+                    val result = renderSheetRevert(target, diff, side, indicator)
+                    bytes = result.bytes
+                    incomplete = result.incomplete
+                } catch (canceled: ProcessCanceledException) {
+                    throw canceled
+                } catch (throwable: Throwable) {
+                    failure = throwable
+                }
+            }
+
+            override fun onSuccess() {
+                reverting = false
+                if (disposed) return
+                commitRevert(target, position, bytes, changedOnDisk, failure, incomplete)
+            }
+
+            override fun onThrowable(error: Throwable) {
+                reverting = false
+                if (!disposed) showRevertError(error)
+            }
+        }.queue()
+    }
+
+    private class SheetRevertResult(val bytes: ByteArray?, val incomplete: Boolean)
+
+    /** Renders every step of a worksheet revert without touching the file. */
+    private fun renderSheetRevert(
+        target: RevertTarget,
+        diff: SheetDiff,
+        side: DiffSide,
+        indicator: ProgressIndicator?,
+    ): SheetRevertResult {
+        val other = (if (side == DiffSide.RIGHT) leftDocument else rightDocument)
+            ?: return SheetRevertResult(null, false)
+        // The name on the side that is written never changes during this loop; a sheet that is
+        // recreated there appears under the name of the other side.
+        val trackName = (if (side == DiffSide.RIGHT) diff.rightName else diff.leftName)
+            ?: (if (side == DiffSide.RIGHT) diff.leftName else diff.rightName)
+            ?: diff.name
+        var source = XlsDiffContents.readBytes(target.content)
+        indicator?.text = XlsViewerBundle.message("edit.rendering")
+        var document = WorkbookParser.open(source, locale)
+        var steps = 0
+        while (steps < MAX_SHEET_REVERT_STEPS) {
+            val compared = if (side == DiffSide.RIGHT) {
+                WorkbookDiffer.compare(other, document, ignoreEmptyChanges = !showEmptyChanges)
+            } else {
+                WorkbookDiffer.compare(document, other, ignoreEmptyChanges = !showEmptyChanges)
+            }
+            val current = compared.sheets.firstOrNull {
+                it.leftName == trackName || it.rightName == trackName
+            } ?: break
+            val plan = DiffRevert.sheetPlan(
+                current,
+                side,
+                date1904Of(leftDocument),
+                date1904Of(rightDocument),
+                document.sheets.size,
+            )
+            if (plan.isNoop) break
+            source = WorkbookWriter.render(source, plan.edits, locale)
+            indicator?.text = XlsViewerBundle.message("edit.parsing")
+            document = WorkbookParser.open(source, locale)
+            steps++
+        }
+        return SheetRevertResult(source, steps >= MAX_SHEET_REVERT_STEPS)
     }
 
     /**
@@ -933,39 +1163,7 @@ class XlsDiffPanel(
             override fun onSuccess() {
                 reverting = false
                 if (disposed) return
-                val rendered = bytes
-                if (changedOnDisk || (rendered != null && stampOf(target.content) != target.stamp)) {
-                    Messages.showErrorDialog(
-                        project,
-                        XlsViewerBundle.message("diff.revert.fileChanged"),
-                        XlsViewerBundle.message("diff.revert.failed"),
-                    )
-                    load(position)
-                    return
-                }
-                if (rendered == null) {
-                    showRevertError(failure)
-                    return
-                }
-                when (val result = WorkbookFileWriter.write(target.file, rendered)) {
-                    WorkbookFileWriter.Result.Ok -> {
-                        if (target.side == DiffSide.LEFT) {
-                            leftStamp = stampOf(target.content)
-                        } else {
-                            rightStamp = stampOf(target.content)
-                        }
-                        reloadOpenEditors(target.file)
-                        load(position)
-                    }
-
-                    WorkbookFileWriter.Result.Locked -> Messages.showErrorDialog(
-                        project,
-                        XlsViewerBundle.message("edit.save.locked.text"),
-                        XlsViewerBundle.message("edit.save.locked.title"),
-                    )
-
-                    is WorkbookFileWriter.Result.Failed -> showRevertError(result.error)
-                }
+                commitRevert(target, position, bytes, changedOnDisk, failure, incomplete = false)
             }
 
             override fun onThrowable(error: Throwable) {
@@ -973,6 +1171,55 @@ class XlsDiffPanel(
                 if (!disposed) showRevertError(error)
             }
         }.queue()
+    }
+
+    /** Writes the rendered bytes and reloads the diff; shared by the cell and sheet reverts. */
+    private fun commitRevert(
+        target: RevertTarget,
+        position: RevertPosition,
+        bytes: ByteArray?,
+        changedOnDisk: Boolean,
+        failure: Throwable?,
+        incomplete: Boolean,
+    ) {
+        if (changedOnDisk || (bytes != null && stampOf(target.content) != target.stamp)) {
+            Messages.showErrorDialog(
+                project,
+                XlsViewerBundle.message("diff.revert.fileChanged"),
+                XlsViewerBundle.message("diff.revert.failed"),
+            )
+            load(position)
+            return
+        }
+        if (bytes == null) {
+            showRevertError(failure)
+            return
+        }
+        when (val result = WorkbookFileWriter.write(target.file, bytes, this)) {
+            WorkbookFileWriter.Result.Ok -> {
+                if (target.side == DiffSide.LEFT) {
+                    leftStamp = stampOf(target.content)
+                } else {
+                    rightStamp = stampOf(target.content)
+                }
+                if (incomplete) {
+                    Messages.showWarningDialog(
+                        project,
+                        XlsViewerBundle.message("diff.revert.incomplete", MAX_SHEET_REVERT_STEPS),
+                        XlsViewerBundle.message("diff.revert.saving"),
+                    )
+                }
+                load(position)
+            }
+
+            WorkbookFileWriter.Result.Locked -> Messages.showErrorDialog(
+                project,
+                XlsViewerBundle.message("edit.save.locked.text"),
+                XlsViewerBundle.message("edit.save.locked.title"),
+            )
+
+            is WorkbookFileWriter.Result.Failed -> showRevertError(result.error)
+        }
     }
 
     /** Synchronous revert used by tests: renders and writes the file without dialogs. */
@@ -984,9 +1231,37 @@ class XlsDiffPanel(
         val source = XlsDiffContents.readBytes(target.content)
         val rendered = WorkbookWriter.render(source, plan.edits, locale)
         WorkbookParser.open(rendered, locale)
-        val written = WorkbookFileWriter.write(target.file, rendered) == WorkbookFileWriter.Result.Ok
-        if (written) reloadOpenEditors(target.file)
+        val written = WorkbookFileWriter.write(target.file, rendered, this) == WorkbookFileWriter.Result.Ok
         return written
+    }
+
+    /** Synchronous whole-sheet revert used by tests: renders every step and writes once. */
+    internal fun sheetRevertForTests(side: DiffSide, index: Int): Boolean {
+        val diff = workbookDiff?.sheets?.getOrNull(index) ?: return false
+        val target = targetFor(side) ?: return false
+        if (stampOf(target.content) != target.stamp) return false
+        val rendered = renderSheetRevert(target, diff, side, null).bytes ?: return false
+        WorkbookParser.open(rendered, locale)
+        val written = WorkbookFileWriter.write(target.file, rendered, this) == WorkbookFileWriter.Result.Ok
+        return written
+    }
+
+    /** Plan the tab context menu would offer for the sheet at [index]. */
+    internal fun sheetPlanForTests(side: DiffSide, index: Int): RevertPlan? {
+        val diff = workbookDiff?.sheets?.getOrNull(index) ?: return null
+        val sheetCount = (if (side == DiffSide.RIGHT) rightDocument else leftDocument)?.sheets?.size ?: 0
+        return DiffRevert.sheetPlan(
+            diff,
+            side,
+            date1904Of(leftDocument),
+            date1904Of(rightDocument),
+            sheetCount,
+        )
+    }
+
+    internal fun sheetRenamePlanForTests(side: DiffSide, index: Int): RevertPlan? {
+        val diff = workbookDiff?.sheets?.getOrNull(index) ?: return null
+        return DiffRevert.renamePlan(diff, side)
     }
 
     internal fun cellRevertForTests(side: DiffSide, row: Int, col: Int): RevertPlan? {
@@ -1036,25 +1311,22 @@ class XlsDiffPanel(
         return ReadonlyStatusHandler.ensureFilesWritable(currentProject, file)
     }
 
-    private fun openEditors(file: VirtualFile): List<XlsFileEditor> {
-        val currentProject = project ?: return emptyList()
-        return FileEditorManager.getInstance(currentProject).getAllEditors(file).filterIsInstance<XlsFileEditor>()
-    }
+    private fun openEditors(file: VirtualFile): List<XlsFileEditor> = WorkbookEditors.all(file)
 
     private fun commitOpenEditorEdits(file: VirtualFile): Boolean {
         val editors = openEditors(file)
         editors.forEach { it.commitPendingEdit() }
-        if (editors.none { it.isModified }) return true
+        if (editors.none { it.isModified() || it.hasPendingEdit }) return true
+        LOG.info(
+            "XLS diff revert refused: ${file.path} is open in ${editors.size} editor(s) " +
+                "with unsaved changes",
+        )
         Messages.showErrorDialog(
             project,
             XlsViewerBundle.message("diff.revert.modifiedEditor"),
             XlsViewerBundle.message("diff.revert.failed"),
         )
         return false
-    }
-
-    private fun reloadOpenEditors(file: VirtualFile) {
-        openEditors(file).forEach { it.reload() }
     }
 
     private fun showRevertError(throwable: Throwable?) {
@@ -1099,8 +1371,10 @@ class XlsDiffPanel(
     override fun dispose() {
         disposed = true
         stopSlowHint()
+        WorkbookWriteNotifier.removeListener(writeListener)
         leftGrid.onSelectionChanged = null
         rightGrid.onSelectionChanged = null
+        tabs.onPopup = null
     }
 
     private data class RevertPosition(val sheet: String, val row: Int, val col: Int)
@@ -1126,6 +1400,9 @@ class XlsDiffPanel(
         const val SIDE_NONE = 0
         const val SIDE_LEFT = 1
         const val SIDE_RIGHT = 2
+
+        /** Upper bound of in-memory render/compare steps of a whole-sheet revert. */
+        const val MAX_SHEET_REVERT_STEPS = 50
 
         val ZOOM_LEVELS = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
     }

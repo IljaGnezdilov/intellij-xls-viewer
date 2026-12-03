@@ -5,12 +5,14 @@ import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createFormattingSample
 import org.cprime.xlsviewer.tools.createFormattingSampleXlsx
 import org.cprime.xlsviewer.tools.createLargeSample
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.awt.BorderLayout
 import java.awt.Color
 import java.awt.Component
 import java.awt.Container
+import java.awt.Dimension
 import java.awt.image.BufferedImage
 import java.io.File
 import java.util.Locale
@@ -59,6 +61,39 @@ class GridRenderTest {
         assertTrue(elapsedMs < 4_000, "rendering a single viewport took ${elapsedMs}ms")
     }
 
+    @Test
+    fun `renders the sheet tab strip with an add tab and a rename`() {
+        val tabs = XlsSheetTabs()
+        tabs.sheets = listOf(
+            org.cprime.xlsviewer.model.SheetTab(0, "Data", hidden = false),
+            org.cprime.xlsviewer.model.SheetTab(
+                1,
+                org.cprime.xlsviewer.XlsViewerBundle.message("diff.sheet.rename", "Notes", "Заметки"),
+                hidden = false,
+                mark = org.cprime.xlsviewer.model.DiffMark.CHANGED,
+            ),
+            org.cprime.xlsviewer.model.SheetTab(2, "Archive", hidden = false, tabColor = 0xFF7F7F7F.toInt()),
+        )
+        tabs.selectedIndex = 0
+        tabs.theme = XlsTheme.current(false)
+        tabs.onAddSheet = {}
+        val height = tabs.preferredSize.height
+        tabs.size = Dimension(WIDTH, height)
+
+        val image = BufferedImage(WIDTH, height, BufferedImage.TYPE_INT_RGB)
+        val graphics = image.createGraphics()
+        try {
+            graphics.color = Color.WHITE
+            graphics.fillRect(0, 0, WIDTH, height)
+            tabs.paint(graphics)
+        } finally {
+            graphics.dispose()
+        }
+        writeImage("sheet-tabs", image)
+        assertTrue(distinctColors(image) > 5, "unexpectedly flat tab strip")
+        assertNotNull(tabs.addTabBoundsForTests(), "the + tab must be laid out")
+    }
+
     private fun render(sheet: org.cprime.xlsviewer.model.SheetModel, scrollY: Int): BufferedImage {
         val grid = XlsGridComponent()
         grid.setTheme(XlsTheme.current(false))
@@ -76,6 +111,7 @@ class GridRenderTest {
         tabs.sheets = listOf(org.cprime.xlsviewer.model.SheetTab(sheet.index, sheet.name, sheet.hidden))
         tabs.selectedIndex = 0
         tabs.theme = grid.theme
+        tabs.onAddSheet = {}
 
         val root = JPanel(BorderLayout())
         root.add(scroll, BorderLayout.CENTER)

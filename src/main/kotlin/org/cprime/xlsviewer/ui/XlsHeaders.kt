@@ -1,5 +1,6 @@
 package org.cprime.xlsviewer.ui
 
+import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import org.cprime.xlsviewer.model.SheetTab
 import java.awt.Color
@@ -8,10 +9,20 @@ import java.awt.Dimension
 import java.awt.FontMetrics
 import java.awt.Graphics
 import java.awt.Graphics2D
+import java.awt.Point
 import java.awt.Rectangle
+import java.awt.event.ActionEvent
+import java.awt.event.FocusAdapter
+import java.awt.event.FocusEvent
+import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
+import java.awt.event.MouseMotionAdapter
+import javax.swing.AbstractAction
+import javax.swing.BorderFactory
 import javax.swing.JComponent
+import javax.swing.JTextField
+import javax.swing.KeyStroke
 import javax.swing.SwingUtilities
 import kotlin.math.min
 
@@ -270,12 +281,20 @@ class XlsCorner(private val grid: XlsGridComponent) : JComponent() {
     }
 }
 
-/** Excel-like sheet tabs at the bottom of the editor. */
+/**
+ * Excel-like sheet tabs at the bottom, with an inline rename editor and a trailing "+" tab.
+ *
+ * The strip is owner-drawn: the selected tab is highlighted with an accent strip, tab colors of
+ * `.xlsx` workbooks are drawn along the bottom edge, and diff marks are shown as dots. The "+"
+ * tab is part of the scrollable layout (it follows the last sheet), so it moves out of view when
+ * a workbook has more tabs than fit, exactly like the sheets themselves.
+ */
 class XlsSheetTabs : JComponent() {
 
     var sheets: List<SheetTab> = emptyList()
         set(value) {
             field = value
+            cancelRename()
             offset = 0
             ensureVisible()
             revalidate()
@@ -296,17 +315,75 @@ class XlsSheetTabs : JComponent() {
             repaint()
         }
 
+    /** False in the read-only viewer and in the diff: no "+" tab and no inline renaming. */
+    var editingEnabled: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value) cancelRename()
+            hoverAdd = false
+            ensureVisible()
+            revalidate()
+            repaint()
+        }
+
     var onSelect: ((Int) -> Unit)? = null
+
+    /** Right-click on a sheet tab; the sheet is selected before the callback runs. */
+    var onPopup: ((Int, MouseEvent) -> Unit)? = null
+
+    /** The "+" tab after the last sheet was clicked; null hides the tab. */
+    var onAddSheet: (() -> Unit)? = null
+
+    /**
+     * A new name was typed into the inline editor. Returning false rejects it: the editor stays
+     * open so the user can correct the name (the owner shows the reason).
+     */
+    var onRenameCommitted: ((Int, String) -> Boolean)? = null
 
     private var offset = 0
     private var tabsLayout: List<TabEntry> = emptyList()
+    private var hoverAdd = false
+    private var renamingIndex = -1
+    private var committing = false
+    private val renameEditor = JTextField()
 
     init {
         isOpaque = false
-        addMouseListener(object : java.awt.event.MouseAdapter() {
-            override fun mousePressed(event: java.awt.event.MouseEvent) {
-                val entry = tabsLayout.firstOrNull { it.bounds.contains(event.point) } ?: return
+        installRenameEditor()
+        addMouseListener(object : MouseAdapter() {
+            override fun mousePressed(event: MouseEvent) {
+                if (isRenaming && !renameEditor.bounds.contains(event.point)) commitRename()
+                if (event.isPopupTrigger) {
+                    showPopup(event)
+                    return
+                }
+                if (!SwingUtilities.isLeftMouseButton(event)) return
+                val entry = entryAt(event.point) ?: return
+                if (entry.isAdd) {
+                    if (editingEnabled) onAddSheet?.invoke()
+                    return
+                }
                 onSelect?.invoke(entry.sheetIndex)
+                if (event.clickCount == 2 && editingEnabled) beginRename(entry.sheetIndex)
+            }
+
+            override fun mouseReleased(event: MouseEvent) {
+                if (event.isPopupTrigger) showPopup(event)
+            }
+
+            override fun mouseExited(event: MouseEvent) {
+                if (!hoverAdd) return
+                hoverAdd = false
+                repaint()
+            }
+        })
+        addMouseMotionListener(object : MouseMotionAdapter() {
+            override fun mouseMoved(event: MouseEvent) {
+                val hover = entryAt(event.point)?.isAdd == true && editingEnabled
+                if (hover == hoverAdd) return
+                hoverAdd = hover
+                repaint()
             }
         })
         addMouseWheelListener { event ->
@@ -320,6 +397,7 @@ class XlsSheetTabs : JComponent() {
         val metrics = getFontMetrics(UIUtil.getLabelFont())
         return Dimension(JBUI_WIDTH_ESTIMATE, metrics.height + 12)
     }
+
     override fun paintComponent(g: Graphics) {
         val g2 = g.create() as Graphics2D
         try {
@@ -333,6 +411,10 @@ class XlsSheetTabs : JComponent() {
             val dotDiameter = maxOf(3, metrics.ascent / 2)
             for (entry in tabsLayout) {
                 val bounds = entry.bounds
+                if (entry.isAdd) {
+                    paintAddTab(g2, metrics, bounds)
+                    continue
+                }
                 val selected = entry.sheetIndex == selectedIndex
                 g2.color = if (selected) theme.tabSelected else theme.tabBackground
                 g2.fillRect(bounds.x, bounds.y, bounds.width, bounds.height)
@@ -345,6 +427,8 @@ class XlsSheetTabs : JComponent() {
                     g2.color = Color(argb, true)
                     g2.fillRect(bounds.x, bounds.y + bounds.height - 3, bounds.width, 3)
                 }
+                // The inline editor covers the label while the name is being typed.
+                if (entry.sheetIndex == renamingIndex) continue
                 g2.color = if (selected) theme.accent else theme.tabForeground
                 val label = entry.name
                 val textWidth = metrics.stringWidth(label)
@@ -367,8 +451,21 @@ class XlsSheetTabs : JComponent() {
         }
     }
 
+    private fun paintAddTab(g2: Graphics2D, metrics: FontMetrics, bounds: Rectangle) {
+        g2.color = if (hoverAdd) JBUI.CurrentTheme.ActionButton.hoverBackground() else theme.tabBackground
+        g2.fillRect(bounds.x, bounds.y, bounds.width, bounds.height)
+        g2.color = theme.separator
+        g2.drawLine(bounds.x, bounds.y + 4, bounds.x, bounds.y + bounds.height - 4)
+        val glyph = "+"
+        val textX = bounds.x + (bounds.width - metrics.stringWidth(glyph)) / 2
+        val baseline = bounds.y + (bounds.height + metrics.ascent - metrics.descent) / 2
+        g2.color = if (hoverAdd) theme.accent else theme.tabForeground
+        g2.drawString(glyph, textX, baseline)
+    }
+
+    // ------------------------------------------------------------------ layout and hit testing
+
     private fun layoutTabs(metrics: FontMetrics): List<TabEntry> {
-        if (sheets.isEmpty()) return emptyList()
         val result = ArrayList<TabEntry>()
         var x = 2 - offset
         val markerWidth = maxOf(3, metrics.ascent / 2) + 3
@@ -378,15 +475,36 @@ class XlsSheetTabs : JComponent() {
             result.add(TabEntry(sheet.index, sheet.name, sheet.mark, sheet.tabColor, Rectangle(x, 1, tabWidth, height - 2)))
             x += tabWidth + 2
         }
+        if (showsAddTab()) {
+            val width = addTabWidth(metrics)
+            result.add(TabEntry(ADD_SHEET, "", null, null, Rectangle(x, 1, width, height - 2), isAdd = true))
+        }
         return result
+    }
+
+    private fun showsAddTab(): Boolean = onAddSheet != null && editingEnabled
+
+    private fun addTabWidth(metrics: FontMetrics): Int = maxOf(metrics.charWidth('+') + 18, 24)
+
+    private fun entryAt(point: Point): TabEntry? {
+        if (tabsLayout.isEmpty()) tabsLayout = layoutTabs(getFontMetrics(UIUtil.getLabelFont()))
+        return tabsLayout.firstOrNull { it.bounds.contains(point) }
+    }
+
+    private fun showPopup(event: MouseEvent) {
+        val entry = entryAt(event.point) ?: return
+        if (entry.isAdd) return
+        onSelect?.invoke(entry.sheetIndex)
+        onPopup?.invoke(entry.sheetIndex, event)
     }
 
     private fun maxOffset(): Int {
         val metrics = getFontMetrics(UIUtil.getLabelFont())
         val markerWidth = maxOf(3, metrics.ascent / 2) + 3
-        val total = sheets.filter { !it.hidden }.sumOf {
+        var total = sheets.filter { !it.hidden }.sumOf {
             metrics.stringWidth(it.name) + 26 + if (it.mark != null) markerWidth else 0
         }
+        if (showsAddTab()) total += addTabWidth(metrics) + 2
         return maxOf(0, total - width)
     }
 
@@ -394,7 +512,7 @@ class XlsSheetTabs : JComponent() {
         if (width <= 0) return
         val metrics = getFontMetrics(UIUtil.getLabelFont())
         tabsLayout = layoutTabs(metrics)
-        val entry = tabsLayout.firstOrNull { it.sheetIndex == selectedIndex } ?: return
+        val entry = tabsLayout.firstOrNull { !it.isAdd && it.sheetIndex == selectedIndex } ?: return
         val left = entry.bounds.x
         val right = entry.bounds.x + entry.bounds.width
         offset = when {
@@ -406,15 +524,126 @@ class XlsSheetTabs : JComponent() {
         tabsLayout = layoutTabs(metrics)
     }
 
+    // ------------------------------------------------------------------ inline rename
+
+    private fun installRenameEditor() {
+        renameEditor.isVisible = false
+        renameEditor.focusTraversalKeysEnabled = false
+        renameEditor.addActionListener { commitRename() }
+        renameEditor.addFocusListener(object : FocusAdapter() {
+            override fun focusLost(event: FocusEvent) {
+                if (!committing && renameEditor.isVisible) commitRename()
+            }
+        })
+        renameEditor.inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "xls-sheet-rename-cancel")
+        renameEditor.actionMap.put("xls-sheet-rename-cancel", object : AbstractAction() {
+            override fun actionPerformed(event: ActionEvent) = cancelRename()
+        })
+        add(renameEditor)
+    }
+
+    val isRenaming: Boolean get() = renameEditor.isVisible
+
+    /** Starts the inline rename of the sheet at [index]. A hidden sheet has no tab to edit. */
+    fun beginRename(index: Int) {
+        if (!editingEnabled) return
+        val sheet = sheets.firstOrNull { it.index == index && !it.hidden } ?: return
+        val metrics = getFontMetrics(UIUtil.getLabelFont())
+        var entry = layoutTabs(metrics).firstOrNull { !it.isAdd && it.sheetIndex == index } ?: return
+        cancelRename()
+        if (width > 0) {
+            val left = entry.bounds.x
+            val right = entry.bounds.x + entry.bounds.width
+            offset = when {
+                left < 0 -> (offset + left - 2).coerceAtLeast(0)
+                right > width -> (offset + right - width + 2).coerceAtLeast(0)
+                else -> offset
+            }.coerceAtMost(maxOffset())
+            tabsLayout = layoutTabs(metrics)
+            entry = tabsLayout.firstOrNull { !it.isAdd && it.sheetIndex == index } ?: return
+        }
+        val bounds = entry.bounds
+        renamingIndex = index
+        renameEditor.text = sheet.name
+        renameEditor.font = UIUtil.getLabelFont()
+        renameEditor.background = theme.tabSelected
+        renameEditor.foreground = theme.tabForeground
+        renameEditor.caretColor = theme.tabForeground
+        renameEditor.border = BorderFactory.createLineBorder(theme.accent, 1)
+        renameEditor.setBounds(
+            bounds.x + 1,
+            bounds.y + 1,
+            maxOf(bounds.width - 2, 1),
+            maxOf(bounds.height - 2, 1),
+        )
+        renameEditor.isVisible = true
+        renameEditor.selectAll()
+        renameEditor.requestFocusInWindow()
+        revalidate()
+        repaint()
+    }
+
+    /** Applies the typed name. The owner may reject it and keep the editor open. */
+    fun commitRename() {
+        if (!renameEditor.isVisible) return
+        val index = renamingIndex
+        val text = renameEditor.text
+        committing = true
+        val accepted = onRenameCommitted?.invoke(index, text) ?: true
+        if (!accepted) {
+            committing = false
+            renameEditor.requestFocusInWindow()
+            return
+        }
+        hideRenameEditor()
+        committing = false
+    }
+
+    fun cancelRename() {
+        if (!renameEditor.isVisible) {
+            renamingIndex = -1
+            return
+        }
+        committing = true
+        hideRenameEditor()
+        committing = false
+    }
+
+    private fun hideRenameEditor() {
+        renameEditor.isVisible = false
+        renamingIndex = -1
+        revalidate()
+        repaint()
+    }
+
+    /** Test hook: the open inline editor, or null when no rename is in progress. */
+    internal fun renameEditorForTests(): JTextField? = renameEditor.takeIf { it.isVisible }
+
+    /** Test hook: bounds of a sheet tab, as the last paint laid them out. */
+    internal fun tabBoundsForTests(index: Int): Rectangle? {
+        if (tabsLayout.isEmpty()) tabsLayout = layoutTabs(getFontMetrics(UIUtil.getLabelFont()))
+        return tabsLayout.firstOrNull { !it.isAdd && it.sheetIndex == index }?.bounds
+    }
+
+    /** Test hook: bounds of the trailing "+" tab, or null when it is not shown. */
+    internal fun addTabBoundsForTests(): Rectangle? {
+        if (tabsLayout.isEmpty()) tabsLayout = layoutTabs(getFontMetrics(UIUtil.getLabelFont()))
+        return tabsLayout.firstOrNull { it.isAdd }?.bounds
+    }
+
     private data class TabEntry(
         val sheetIndex: Int,
         val name: String,
         val mark: org.cprime.xlsviewer.model.DiffMark?,
         val tabColor: Int?,
         val bounds: Rectangle,
+        val isAdd: Boolean = false,
     )
 
     private companion object {
         const val JBUI_WIDTH_ESTIMATE = 200
+
+        /** Sentinel index of the trailing "+" tab; no sheet has a negative index. */
+        const val ADD_SHEET = -1
     }
 }

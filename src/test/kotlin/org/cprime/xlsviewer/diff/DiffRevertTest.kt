@@ -10,9 +10,11 @@ import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createCellChangePair
 import org.cprime.xlsviewer.tools.createColumnAddedPair
+import org.cprime.xlsviewer.tools.createDeletedSheetPair
 import org.cprime.xlsviewer.tools.createDiffPair
 import org.cprime.xlsviewer.tools.createEmptyCellsPair
 import org.cprime.xlsviewer.tools.createMixedPair
+import org.cprime.xlsviewer.tools.createRenamedSheetPair
 import org.cprime.xlsviewer.tools.createRowAddedPair
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -221,7 +223,7 @@ class DiffRevertTest {
     }
 
     @Test
-    fun `a one-sided sheet cannot be reverted`() {
+    fun `a one-sided sheet cannot be reverted cell by cell`() {
         val (oldBytes, newBytes) = createDiffPair()
         val old = WorkbookParser.open(oldBytes, Locale.US)
         val new = WorkbookParser.open(newBytes, Locale.US)
@@ -234,7 +236,112 @@ class DiffRevertTest {
         assertTrue(diff.sheets.filter { it.left != null && it.right != null }.all { DiffRevert.isRevertible(it) })
     }
 
+    @Test
+    fun `reverts a sheet rename on either side`() {
+        val (oldBytes, newBytes) = createRenamedSheetPair()
+        val diff = WorkbookDiffer.compare(document(oldBytes), document(newBytes)).sheets[1]
+        assertTrue(diff.renamed)
+
+        val right = DiffRevert.renamePlan(diff, DiffSide.RIGHT)
+        assertEquals(RevertPlan.Kind.RENAMED_SHEET, right.kind)
+        assertEquals("Notes", document(WorkbookWriter.render(newBytes, right.edits, Locale.US)).sheets[1].name)
+
+        val left = DiffRevert.renamePlan(diff, DiffSide.LEFT)
+        assertEquals("Заметки", document(WorkbookWriter.render(oldBytes, left.edits, Locale.US)).sheets[1].name)
+
+        val unchanged = WorkbookDiffer.compare(document(oldBytes), document(oldBytes)).sheets[1]
+        assertEquals(RevertPlan.Kind.NONE, DiffRevert.renamePlan(unchanged, DiffSide.RIGHT).kind)
+    }
+
+    @Test
+    fun `a whole sheet revert converges and keeps the rename separate`() {
+        val (oldBytes, newBytes) = createRenamedSheetPair()
+        val old = document(oldBytes)
+
+        var bytes = revertSheet(old, newBytes, 0)
+        assertFalse(WorkbookDiffer.compare(old, document(bytes)).sheets[0].hasChanges, "the cell changes must be gone")
+        assertTrue(WorkbookDiffer.compare(old, document(bytes)).sheets[1].renamed, "the rename is a separate step")
+
+        val rename = DiffRevert.renamePlan(WorkbookDiffer.compare(old, document(bytes)).sheets[1], DiffSide.RIGHT)
+        bytes = WorkbookWriter.render(bytes, rename.edits, Locale.US)
+        assertFalse(WorkbookDiffer.compare(old, document(bytes)).sheets.any { it.hasChanges })
+    }
+
+    @Test
+    fun `deletes an added sheet and restores a deleted one`() {
+        val (oldBytes, newBytes) = createDeletedSheetPair()
+        val old = document(oldBytes)
+        val new = document(newBytes)
+
+        val deleted = WorkbookDiffer.compare(old, new).sheets.single { it.right == null }
+        val restore = DiffRevert.sheetPlan(deleted, DiffSide.RIGHT, false, false, new.sheets.size)
+        assertEquals(RevertPlan.Kind.DELETED_SHEET, restore.kind)
+        assertTrue(restore.edits.first() is WorkbookEdit.InsertSheet)
+        val restored = document(WorkbookWriter.render(newBytes, restore.edits, Locale.US))
+        assertEquals(listOf("Data", "Archive"), restored.sheets.map { it.name })
+        assertEquals("kept", restored.sheets[1].cell(0, 0)?.text)
+        assertEquals("42", restored.sheets[1].cell(0, 1)?.text)
+        assertEquals("more", restored.sheets[1].cell(1, 0)?.text)
+
+        val added = WorkbookDiffer.compare(old, new).sheets.single { it.right == null }
+        val delete = DiffRevert.sheetPlan(added, DiffSide.LEFT, false, false, old.sheets.size)
+        assertEquals(RevertPlan.Kind.ADDED_SHEET, delete.kind)
+        assertEquals(
+            listOf("Data"),
+            document(WorkbookWriter.render(oldBytes, delete.edits, Locale.US)).sheets.map { it.name },
+        )
+    }
+
+    @Test
+    fun `a sheet revert deletes an added sheet from the working copy`() {
+        val (oldBytes, newBytes) = createDiffPair()
+        val old = document(oldBytes)
+        val new = document(newBytes)
+        val added = WorkbookDiffer.compare(old, new).sheets.single { it.left == null }
+
+        val plan = DiffRevert.sheetPlan(added, DiffSide.RIGHT, false, false, new.sheets.size)
+        assertEquals(RevertPlan.Kind.ADDED_SHEET, plan.kind)
+        val reverted = document(WorkbookWriter.render(newBytes, plan.edits, Locale.US))
+        assertTrue(reverted.sheets.none { it.name == added.name })
+    }
+
+    @Test
+    fun `a whole sheet revert converges for added and deleted rows and columns`() {
+        val (oldBytes, newBytes) = createDiffPair()
+        val old = document(oldBytes)
+
+        val bytes = revertSheet(old, newBytes, 0)
+        val data = WorkbookDiffer.compare(old, document(bytes)).sheets[0]
+        assertFalse(data.hasChanges, "the cells and the row/column structure must match the other side")
+        assertEquals(0, data.changedCellCount)
+    }
+
+    @Test
+    fun `a rename-only sheet leaves the sheet changes plan empty`() {
+        val (oldBytes, newBytes) = createRenamedSheetPair()
+        val diff = WorkbookDiffer.compare(document(oldBytes), document(newBytes)).sheets[1]
+
+        assertEquals(RevertPlan.Kind.NONE, DiffRevert.sheetPlan(diff, DiffSide.RIGHT, false, false, 2).kind)
+        assertEquals(RevertPlan.Kind.RENAMED_SHEET, DiffRevert.renamePlan(diff, DiffSide.RIGHT).kind)
+    }
+
     // ------------------------------------------------------------------ helpers
+
+    /** Runs the in-memory revert loop the diff panel uses for one worksheet. */
+    private fun revertSheet(old: XlsDocument, newBytes: ByteArray, index: Int): ByteArray {
+        var bytes = newBytes
+        repeat(50) {
+            val current = document(bytes)
+            val diff = WorkbookDiffer.compare(old, current).sheets.getOrNull(index) ?: return bytes
+            val plan = DiffRevert.sheetPlan(diff, DiffSide.RIGHT, false, false, current.sheets.size)
+            if (plan.isNoop) return bytes
+            bytes = WorkbookWriter.render(bytes, plan.edits, Locale.US)
+        }
+        error("the sheet revert did not converge")
+    }
+
+    private fun document(bytes: ByteArray): XlsDocument = WorkbookParser.open(bytes, Locale.US)
+
 
     private fun compareSheets(oldBytes: ByteArray, newBytes: ByteArray): SheetDiff =
         WorkbookDiffer.compare(WorkbookParser.open(oldBytes, Locale.US), WorkbookParser.open(newBytes, Locale.US))

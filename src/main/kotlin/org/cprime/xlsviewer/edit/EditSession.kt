@@ -214,8 +214,7 @@ class EditSession(
     }
 
     fun planStructural(edit: WorkbookEdit): Plan.Structural? {
-        val sheet = sheetAt(edit.sheetIndex) ?: return null
-        if (!validStructuralEdit(edit, sheet)) return null
+        if (!validStructuralEdit(edit)) return null
         return Plan.Structural(edit, journal + edit)
     }
 
@@ -517,20 +516,36 @@ class EditSession(
             first.formatOverride == second.formatOverride &&
             first.numericValue == second.numericValue
 
-    private fun validStructuralEdit(edit: WorkbookEdit, sheet: SheetModel): Boolean {
+    private fun validStructuralEdit(edit: WorkbookEdit): Boolean {
         val maxRows = document.maxRows
         val maxCols = document.maxCols
+        val sheet = sheetAt(edit.sheetIndex)
         return when (edit) {
-            is WorkbookEdit.SetCell -> edit.row in 0..<maxRows && edit.col in 0..<maxCols
-            is WorkbookEdit.InsertRows -> edit.count > 0 && edit.row in 0..<maxRows &&
+            is WorkbookEdit.SetCell -> sheet != null && edit.row in 0..<maxRows && edit.col in 0..<maxCols
+            is WorkbookEdit.InsertRows -> sheet != null && edit.count > 0 && edit.row in 0..<maxRows &&
                 edit.row.toLong() + edit.count <= maxRows
-            is WorkbookEdit.DeleteRows -> edit.count > 0 && edit.row in 0..<maxRows
-            is WorkbookEdit.InsertColumns -> edit.count > 0 && edit.col in 0..<maxCols &&
+            is WorkbookEdit.DeleteRows -> sheet != null && edit.count > 0 && edit.row in 0..<maxRows
+            is WorkbookEdit.InsertColumns -> sheet != null && edit.count > 0 && edit.col in 0..<maxCols &&
                 edit.col.toLong() + edit.count <= maxCols
-            is WorkbookEdit.DeleteColumns -> edit.count > 0 && edit.col in 0..<maxCols
+            is WorkbookEdit.DeleteColumns -> sheet != null && edit.count > 0 && edit.col in 0..<maxCols
             is WorkbookEdit.SetCellFormat, is WorkbookEdit.ClearFormat, is WorkbookEdit.ClearValues -> false
             is WorkbookEdit.SetNumber -> false
+            is WorkbookEdit.InsertSheet -> edit.sheetIndex in 0..document.sheets.size &&
+                SheetNames.problem(edit.name, document.sheets.map { it.name }) == null
+            is WorkbookEdit.DeleteSheet -> sheet != null && canDeleteSheet(sheet)
+            is WorkbookEdit.RenameSheet -> sheet != null && edit.name != sheet.name &&
+                SheetNames.problem(
+                    edit.name,
+                    document.sheets.filter { it.index != edit.sheetIndex }.map { it.name },
+                ) == null
         }
+    }
+
+    /** A workbook must keep one sheet, and at least one of them visible for Excel. */
+    private fun canDeleteSheet(sheet: SheetModel): Boolean {
+        if (document.sheets.size <= 1) return false
+        if (sheet.hidden) return true
+        return document.sheets.count { !it.hidden } > 1
     }
 
     /** Result of a paste: the area that was affected and whether the block did not fit. */

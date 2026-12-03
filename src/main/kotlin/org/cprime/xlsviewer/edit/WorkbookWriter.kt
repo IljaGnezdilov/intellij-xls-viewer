@@ -15,6 +15,7 @@ import org.apache.poi.ss.usermodel.Date1904Support
 import org.apache.poi.ss.usermodel.DateUtil
 import org.apache.poi.ss.usermodel.FormulaError
 import org.apache.poi.ss.usermodel.Sheet
+import org.apache.poi.ss.usermodel.SheetVisibility
 import org.apache.poi.ss.usermodel.Workbook
 import org.apache.poi.ss.util.CellRangeAddress
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
@@ -64,25 +65,105 @@ object WorkbookWriter {
     }
 
     private fun applyEdit(workbook: Workbook, edit: WorkbookEdit, styleCache: MutableMap<StyleKey, CellStyle>) {
-        val sheet = runCatching { workbook.getSheetAt(edit.sheetIndex) }.getOrNull()
-            ?: throw EditException("Sheet #${edit.sheetIndex + 1} does not exist")
         try {
             when (edit) {
-                is WorkbookEdit.SetCell -> applySetCell(sheet, edit, styleCache)
-                is WorkbookEdit.SetNumber -> applySetNumber(sheet, edit, styleCache)
-                is WorkbookEdit.SetCellFormat -> applyCellFormat(sheet, edit)
-                is WorkbookEdit.ClearFormat -> clearFormat(sheet, edit)
-                is WorkbookEdit.ClearValues -> clearValues(sheet, edit)
-                is WorkbookEdit.InsertRows -> insertRows(sheet, edit.row, edit.count)
-                is WorkbookEdit.DeleteRows -> deleteRows(sheet, edit.row, edit.count)
-                is WorkbookEdit.InsertColumns -> insertColumns(sheet, edit.col, edit.count)
-                is WorkbookEdit.DeleteColumns -> deleteColumns(sheet, edit.col, edit.count)
+                is WorkbookEdit.InsertSheet -> insertSheet(workbook, edit)
+                is WorkbookEdit.DeleteSheet -> deleteSheet(workbook, edit)
+                is WorkbookEdit.RenameSheet -> renameSheet(workbook, edit)
+                is WorkbookEdit.SetCell,
+                is WorkbookEdit.SetNumber,
+                is WorkbookEdit.SetCellFormat,
+                is WorkbookEdit.ClearFormat,
+                is WorkbookEdit.ClearValues,
+                is WorkbookEdit.InsertRows,
+                is WorkbookEdit.DeleteRows,
+                is WorkbookEdit.InsertColumns,
+                is WorkbookEdit.DeleteColumns,
+                -> {
+                    val sheet = runCatching { workbook.getSheetAt(edit.sheetIndex) }.getOrNull()
+                        ?: throw EditException("Sheet #${edit.sheetIndex + 1} does not exist")
+                    applySheetEdit(sheet, edit, styleCache)
+                }
             }
         } catch (editFailure: EditException) {
             throw editFailure
         } catch (throwable: Throwable) {
             throw EditException("Cannot apply the change: ${throwable.message ?: throwable.javaClass.simpleName}", throwable)
         }
+    }
+
+    private fun applySheetEdit(sheet: Sheet, edit: WorkbookEdit, styleCache: MutableMap<StyleKey, CellStyle>) {
+        when (edit) {
+            is WorkbookEdit.SetCell -> applySetCell(sheet, edit, styleCache)
+            is WorkbookEdit.SetNumber -> applySetNumber(sheet, edit, styleCache)
+            is WorkbookEdit.SetCellFormat -> applyCellFormat(sheet, edit)
+            is WorkbookEdit.ClearFormat -> clearFormat(sheet, edit)
+            is WorkbookEdit.ClearValues -> clearValues(sheet, edit)
+            is WorkbookEdit.InsertRows -> insertRows(sheet, edit.row, edit.count)
+            is WorkbookEdit.DeleteRows -> deleteRows(sheet, edit.row, edit.count)
+            is WorkbookEdit.InsertColumns -> insertColumns(sheet, edit.col, edit.count)
+            is WorkbookEdit.DeleteColumns -> deleteColumns(sheet, edit.col, edit.count)
+            is WorkbookEdit.InsertSheet, is WorkbookEdit.DeleteSheet, is WorkbookEdit.RenameSheet -> Unit
+        }
+    }
+
+    // ------------------------------------------------------------------ sheets
+
+    /**
+     * Adds an empty worksheet at the requested position. POI always appends a new sheet, so it
+     * is moved afterwards; the name is validated against the workbook being written, which may
+     * differ from the model the journal was planned on if the file changed unexpectedly.
+     */
+    private fun insertSheet(workbook: Workbook, edit: WorkbookEdit.InsertSheet) {
+        val count = workbook.numberOfSheets
+        if (edit.sheetIndex !in 0..count) {
+            throw EditException("Sheet position ${edit.sheetIndex + 1} is outside the workbook")
+        }
+        val name = checkedSheetName(workbook, edit.name, exceptIndex = -1)
+        val sheet = workbook.createSheet(name)
+        if (edit.sheetIndex < workbook.numberOfSheets - 1) {
+            workbook.setSheetOrder(sheet.sheetName, edit.sheetIndex)
+        }
+    }
+
+    /**
+     * Removes a worksheet. A workbook needs at least one sheet, and Excel refuses to open one
+     * without a single visible sheet, so deleting the last visible sheet is refused as well.
+     */
+    private fun deleteSheet(workbook: Workbook, edit: WorkbookEdit.DeleteSheet) {
+        if (edit.sheetIndex !in 0 until workbook.numberOfSheets) {
+            throw EditException("Sheet #${edit.sheetIndex + 1} does not exist")
+        }
+        if (workbook.numberOfSheets <= 1) {
+            throw EditException(XlsViewerBundle.message("edit.error.lastSheet"))
+        }
+        val deletingVisible = runCatching {
+            workbook.getSheetVisibility(edit.sheetIndex) == SheetVisibility.VISIBLE
+        }.getOrDefault(true)
+        if (deletingVisible) {
+            val visible = (0 until workbook.numberOfSheets).count { index ->
+                runCatching { workbook.getSheetVisibility(index) == SheetVisibility.VISIBLE }.getOrDefault(true)
+            }
+            if (visible <= 1) throw EditException(XlsViewerBundle.message("edit.error.lastVisibleSheet"))
+        }
+        workbook.removeSheetAt(edit.sheetIndex)
+    }
+
+    private fun renameSheet(workbook: Workbook, edit: WorkbookEdit.RenameSheet) {
+        if (edit.sheetIndex !in 0 until workbook.numberOfSheets) {
+            throw EditException("Sheet #${edit.sheetIndex + 1} does not exist")
+        }
+        if (workbook.getSheetName(edit.sheetIndex) == edit.name) return
+        val name = checkedSheetName(workbook, edit.name, exceptIndex = edit.sheetIndex)
+        workbook.setSheetName(edit.sheetIndex, name)
+    }
+
+    private fun checkedSheetName(workbook: Workbook, name: String, exceptIndex: Int): String {
+        val others = (0 until workbook.numberOfSheets)
+            .filter { it != exceptIndex }
+            .mapNotNull { index -> runCatching { workbook.getSheetName(index) }.getOrNull() }
+        SheetNames.problem(name, others)?.let { throw EditException(it) }
+        return name
     }
 
     // ------------------------------------------------------------------ cell values

@@ -6,10 +6,15 @@ import com.intellij.openapi.util.Computable
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.XlsViewerSettings
+import org.cprime.xlsviewer.editor.XlsEditorPanel
 import org.cprime.xlsviewer.model.SheetModel
+import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createCellChangePair
+import org.cprime.xlsviewer.tools.createDeletedSheetPair
+import org.cprime.xlsviewer.tools.createRenamedSheetPair
 import org.cprime.xlsviewer.tools.createRowAddedPair
 import java.util.Locale
 
@@ -70,6 +75,33 @@ class XlsDiffRevertTest : BasePlatformTestCase() {
         }
     }
 
+    fun testEditorSaveReloadsTheOpenDiff() {
+        val (oldBytes, newBytes) = createCellChangePair()
+        val left = writeWorkbook("sync-before.xls", oldBytes)
+        val right = writeWorkbook("sync-after.xls", newBytes)
+        val diff = openPanel(left, right)
+        val editor = XlsEditorPanel(project, right)
+        try {
+            awaitLoaded(diff)
+            awaitEditor(editor)
+            XlsViewerSettings.getInstance().state.warnedAboutRewrite = true
+            val before = diff.reloadCounterForTests()
+
+            assertTrue(editor.editCellForTests(0, 0, "saved by the editor"))
+            assertTrue(editor.saveBlocking())
+
+            PlatformTestUtil.waitWithEventsDispatching(
+                { "the diff did not reload after the editor save" },
+                { diff.reloadCounterForTests() > before },
+                30,
+                null,
+            )
+        } finally {
+            editor.dispose()
+            diff.dispose()
+        }
+    }
+
     fun testReadOnlyWorkingCopyIsNotRevertible() {
         val (oldBytes, newBytes) = createCellChangePair()
         val left = writeWorkbook("readonly-before.xls", oldBytes)
@@ -81,6 +113,51 @@ class XlsDiffRevertTest : BasePlatformTestCase() {
             assertFalse(panel.canRevertForTests(DiffSide.RIGHT))
         } finally {
             ApplicationManager.getApplication().runWriteAction { right.isWritable = true }
+            panel.dispose()
+        }
+    }
+
+    fun testRevertSheetRenameWritesTheWorkingCopy() {
+        val (oldBytes, newBytes) = createRenamedSheetPair()
+        val left = writeWorkbook("rename-before.xls", oldBytes)
+        val right = writeWorkbook("rename-after.xls", newBytes)
+        val panel = openPanel(left, right)
+        try {
+            awaitLoaded(panel)
+            assertEquals(
+                listOf("Data", XlsViewerBundle.message("diff.sheet.rename", "Notes", "Заметки")),
+                panel.sheetLabelsForTests(),
+            )
+            val plan = panel.sheetRenamePlanForTests(DiffSide.RIGHT, 1)
+            assertNotNull(plan)
+            assertEquals(RevertPlan.Kind.RENAMED_SHEET, plan!!.kind)
+
+            assertTrue(panel.revertForTests(DiffSide.RIGHT, plan))
+            assertEquals(listOf("Data", "Notes"), sheetNames(right))
+            // Only the name was reverted; the edited cell of the first sheet is still there.
+            assertEquals("2", parseSheet(right, "Data").cell(1, 1)?.text)
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testRevertWholeDeletedSheetRestoresItsValues() {
+        val (oldBytes, newBytes) = createDeletedSheetPair()
+        val left = writeWorkbook("sheet-before.xls", oldBytes)
+        val right = writeWorkbook("sheet-after.xls", newBytes)
+        val panel = openPanel(left, right)
+        try {
+            awaitLoaded(panel)
+            val plan = panel.sheetPlanForTests(DiffSide.RIGHT, 1)
+            assertNotNull(plan)
+            assertEquals(RevertPlan.Kind.DELETED_SHEET, plan!!.kind)
+
+            assertTrue(panel.sheetRevertForTests(DiffSide.RIGHT, 1))
+            assertEquals(listOf("Data", "Archive"), sheetNames(right))
+            val restored = parseSheet(right, "Archive")
+            assertEquals("kept", restored.cell(0, 0)?.text)
+            assertEquals("42", restored.cell(0, 1)?.text)
+        } finally {
             panel.dispose()
         }
     }
@@ -105,6 +182,15 @@ class XlsDiffRevertTest : BasePlatformTestCase() {
         )
     }
 
+    private fun awaitEditor(panel: XlsEditorPanel) {
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the workbook editor was not loaded" },
+            { panel.currentSessionForTests() != null },
+            20,
+            null,
+        )
+    }
+
     private fun writeWorkbook(name: String, bytes: ByteArray): VirtualFile {
         val file = myFixture.tempDirFixture.createFile(name)
         ApplicationManager.getApplication().runWriteAction {
@@ -113,9 +199,16 @@ class XlsDiffRevertTest : BasePlatformTestCase() {
         return file
     }
 
-    private fun parse(file: VirtualFile): SheetModel {
+    private fun parse(file: VirtualFile): SheetModel = document(file).sheets.single()
+
+    private fun parseSheet(file: VirtualFile, name: String): SheetModel =
+        document(file).sheets.first { it.name == name }
+
+    private fun sheetNames(file: VirtualFile): List<String> = document(file).sheets.map { it.name }
+
+    private fun document(file: VirtualFile): XlsDocument {
         val bytes = ApplicationManager.getApplication()
             .runReadAction(Computable { file.contentsToByteArray() })
-        return WorkbookParser.open(bytes, Locale.US).sheets.single()
+        return WorkbookParser.open(bytes, Locale.US)
     }
 }

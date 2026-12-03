@@ -31,10 +31,13 @@ import org.cprime.xlsviewer.edit.EditException
 import org.cprime.xlsviewer.edit.EditSession
 import org.cprime.xlsviewer.edit.EditSession.RedoPlan
 import org.cprime.xlsviewer.edit.EditSession.UndoPlan
+import org.cprime.xlsviewer.edit.SheetNames
 import org.cprime.xlsviewer.edit.TsvCodec
 import org.cprime.xlsviewer.edit.WorkbookEdit
 import org.cprime.xlsviewer.edit.WorkbookFileWriter
+import org.cprime.xlsviewer.edit.WorkbookWriteNotifier
 import org.cprime.xlsviewer.edit.WorkbookWriter
+import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.model.SheetTab
 import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.LfsPointer
@@ -128,6 +131,11 @@ class XlsEditorPanel(
     private var saving = false
     private var busy = false
     private var lastModified = false
+    private var externalWritePending = false
+    private var externalChangeOnDisk = false
+    private val writeListener = WorkbookWriteNotifier.Listener { written, origin ->
+        onWorkbookWrittenElsewhere(written, origin)
+    }
     private var loadGeneration = 0
     private var zoom = 1f
     private var updatingUi = false
@@ -154,6 +162,20 @@ class XlsEditorPanel(
     internal fun clearContentsForTests(): Boolean = clearSelectionContents()
 
     internal fun undoForTests() = undo()
+
+    internal fun tabsForTests(): XlsSheetTabs = tabs
+
+    /** Status bar text, used to check the "changed on disk" conflict marker. */
+    internal fun statusTextForTests(): String = statusLabel.text
+
+    /** Renames without the inline editor; the structural render runs in the background. */
+    internal fun renameSheetForTests(index: Int, name: String): Boolean = renameSheet(index, name)
+
+    /** Adds a sheet like the "+" tab does, including the rename that follows it. */
+    internal fun addSheetForTests() = addSheet()
+
+    /** Deletes a sheet without the confirmation dialog. */
+    internal fun deleteSheetForTests(index: Int) = deleteSheet(index, confirm = false)
 
     internal fun fileForTests(): VirtualFile = file
 
@@ -190,6 +212,7 @@ class XlsEditorPanel(
         installSheetShortcuts()
         applySettings()
         updateEditActions()
+        WorkbookWriteNotifier.addListener(writeListener)
         load()
     }
 
@@ -355,6 +378,9 @@ class XlsEditorPanel(
 
     private fun createTabs(): JComponent {
         tabs.onSelect = { index -> selectSheet(index) }
+        tabs.onAddSheet = { addSheet() }
+        tabs.onPopup = { index, event -> showSheetMenu(index, event) }
+        tabs.onRenameCommitted = { index, name -> renameSheet(index, name) }
         tabs.theme = currentTheme()
         return tabs
     }
@@ -419,6 +445,7 @@ class XlsEditorPanel(
         document = null
         grid.workbookId = null
         grid.editingEnabled = false
+        tabs.editingEnabled = false
         syncModifiedState()
         updateEditActions()
         showCard(CARD_LOADING)
@@ -562,6 +589,8 @@ class XlsEditorPanel(
     }
 
     private fun onDocumentLoaded(loaded: XlsDocument, bytes: ByteArray) {
+        externalChangeOnDisk = false
+        externalWritePending = false
         document = loaded
         editSession = EditSession(locale, bytes, loaded)
         grid.workbookId = editSession?.id
@@ -571,14 +600,7 @@ class XlsEditorPanel(
         readOnlyBecauseOfSize = bytes.size > WorkbookFileWriter.MAX_EDITABLE_BYTES || truncated
         readOnly = !canEdit(file) || readOnlyBecauseOfSize
         grid.editingEnabled = !readOnly
-        updatingUi = true
-        sheetCombo.removeAllItems()
-        for (sheet in loaded.sheets) {
-            sheetCombo.addItem(SheetItem(sheet.index, sheet.name, sheet.hidden))
-        }
-        updatingUi = false
-        tabs.sheets = loaded.sheets.map { SheetTab(it.index, it.name, it.hidden, tabColor = it.tabColor) }
-        tabs.theme = currentTheme()
+        refreshSheetList()
 
         if (loaded.sheets.isEmpty()) {
             showError(WorkbookParseException(XlsViewerBundle.message("error.empty")))
@@ -636,6 +658,7 @@ class XlsEditorPanel(
         editSession = null
         grid.workbookId = null
         grid.editingEnabled = false
+        tabs.editingEnabled = false
         readOnly = true
         readOnlyBecauseOfSize = false
     }
@@ -703,6 +726,26 @@ class XlsEditorPanel(
         updatingUi = false
     }
 
+    /**
+     * Rebuilds the sheet tabs and the sheet picker after the set of worksheets changed. The
+     * caller selects the sheet to show afterwards; [XlsSheetTabs] keeps its own scroll offset
+     * and cancels an open rename, because both refer to the old sheet indexes.
+     */
+    private fun refreshSheetList() {
+        val loaded = document ?: return
+        updatingUi = true
+        sheetCombo.removeAllItems()
+        for (sheet in loaded.sheets) {
+            sheetCombo.addItem(SheetItem(sheet.index, sheet.name, sheet.hidden))
+        }
+        updatingUi = false
+        tabs.sheets = loaded.sheets.map { SheetTab(it.index, it.name, it.hidden, tabColor = it.tabColor) }
+        tabs.editingEnabled = !readOnly
+        tabs.theme = currentTheme()
+        // Rebuilding the combo resets its selection; keep it on the sheet the grid shows.
+        grid.sheet?.let { syncTabs(it.index) }
+    }
+
     private fun syncGridlines() {
         updatingUi = true
         gridlinesToggle.isSelected = grid.gridlinesVisible()
@@ -754,6 +797,7 @@ class XlsEditorPanel(
         val state = when {
             readOnlyBecauseOfSize -> XlsViewerBundle.message("status.readOnlyLarge")
             readOnly -> XlsViewerBundle.message("status.readOnly")
+            isModified && externalChangeOnDisk -> XlsViewerBundle.message("status.modified.external")
             isModified -> XlsViewerBundle.message("status.modified")
             else -> null
         }
@@ -762,6 +806,40 @@ class XlsEditorPanel(
         }
         rowHeader.repaint()
         columnHeader.repaint()
+    }
+
+    /**
+     * Another view of the file (the diff viewer, a second editor, the cache repair) replaced it.
+     * Without unsaved changes the editor reloads at once; with unsaved changes the conflict is
+     * shown in the status bar and the save dialog asks before the journal is written over it.
+     */
+    private fun onWorkbookWrittenElsewhere(written: VirtualFile, origin: Any?) {
+        if (disposed || written != file || origin === this) return
+        if (busy || saving) {
+            externalWritePending = true
+            return
+        }
+        if (isModified) {
+            LOG.info("XLS editor: ${file.path} changed on disk, unsaved changes are kept")
+            externalChangeOnDisk = true
+            updateStatus()
+        } else {
+            LOG.info("XLS editor: reloading ${file.path} after an external write")
+            reloadFromDisk()
+        }
+    }
+
+    /** Applies a write that arrived while a save or a structural render was running. */
+    private fun applyPendingExternalWrite() {
+        if (!externalWritePending || disposed) return
+        if (busy || saving) return
+        externalWritePending = false
+        if (isModified) {
+            externalChangeOnDisk = true
+            updateStatus()
+        } else {
+            reloadFromDisk()
+        }
     }
 
     // ------------------------------------------------------------------ editing
@@ -774,7 +852,10 @@ class XlsEditorPanel(
         grid.cancelEdit()
         val session = editSession ?: return
         document = session.discardChanges()
+        externalChangeOnDisk = false
+        externalWritePending = false
         refreshSheet(session)
+        refreshSheetList()
         syncModifiedState()
         updateEditActions()
         updateStatus()
@@ -813,28 +894,35 @@ class XlsEditorPanel(
             override fun onSuccess() {
                 saving = false
                 if (disposed) return
-                val result = rendered
-                if (result == null) {
-                    showEditError(failure)
+                try {
+                    val result = rendered
+                    if (result == null) {
+                        showEditError(failure)
+                        updateEditActions()
+                        return
+                    }
+                    if (!checkExternalChangeBeforeSave() || !writeBytes(result.bytes)) {
+                        updateEditActions()
+                        return
+                    }
+                    session.commitSave(result.bytes, result.document)
+                    loadedStamp = file.modificationStamp
+                    externalChangeOnDisk = false
+                    externalWritePending = false
+                    if (result.document != null) refreshSheet(session)
+                    syncModifiedState()
                     updateEditActions()
-                    return
+                    updateStatus()
+                } finally {
+                    applyPendingExternalWrite()
                 }
-                if (!checkExternalChangeBeforeSave() || !writeBytes(result.bytes)) {
-                    updateEditActions()
-                    return
-                }
-                session.commitSave(result.bytes, result.document)
-                loadedStamp = file.modificationStamp
-                if (result.document != null) refreshSheet(session)
-                syncModifiedState()
-                updateEditActions()
-                updateStatus()
             }
 
             override fun onThrowable(error: Throwable) {
                 saving = false
                 if (!disposed) showEditError(error)
                 updateEditActions()
+                applyPendingExternalWrite()
             }
         }.queue()
     }
@@ -869,10 +957,13 @@ class XlsEditorPanel(
         if (!checkExternalChangeBeforeSave() || !writeBytes(result.bytes)) return false
         session.commitSave(result.bytes, result.document)
         loadedStamp = file.modificationStamp
+        externalChangeOnDisk = false
+        externalWritePending = false
         if (result.document != null) refreshSheet(session)
         syncModifiedState()
         updateEditActions()
         updateStatus()
+        applyPendingExternalWrite()
         return true
     }
 
@@ -1052,6 +1143,7 @@ class XlsEditorPanel(
             ) { newDocument ->
                 session.commitUndoRender(plan.entry, newDocument)
                 refreshSheet(session)
+                if (plan.entry.edit.isSheetEdit()) refreshSheetList()
                 updateAfterEdit()
             }
         }
@@ -1083,12 +1175,13 @@ class XlsEditorPanel(
             ) { newDocument ->
                 session.commitRedoRender(plan.entry, newDocument)
                 refreshSheet(session)
+                if (plan.entry.edit.isSheetEdit()) refreshSheetList()
                 updateAfterEdit()
             }
         }
     }
 
-    private fun applyStructural(edit: WorkbookEdit) {
+    private fun applyStructural(edit: WorkbookEdit, onApplied: (() -> Unit)? = null) {
         if (!editableNow()) return
         if (!grid.commitEdit()) return
         val session = editSession ?: return
@@ -1104,9 +1197,19 @@ class XlsEditorPanel(
         renderInBackground(plan.edits, XlsViewerBundle.message("edit.update.title")) { newDocument ->
             session.commitStructural(plan, newDocument)
             refreshSheet(session)
+            // Row and column edits keep the set of worksheets, so the tab strip is rebuilt only
+            // when the edit itself changed it (and may have changed a name or the count).
+            if (edit.isSheetEdit()) {
+                refreshSheetList()
+            }
             updateAfterEdit()
+            onApplied?.invoke()
         }
     }
+
+    /** Sheet operations change the tab strip itself, not just the cells of one sheet. */
+    private fun WorkbookEdit.isSheetEdit(): Boolean =
+        this is WorkbookEdit.RenameSheet || this is WorkbookEdit.InsertSheet || this is WorkbookEdit.DeleteSheet
 
     private fun renderInBackground(
         edits: List<WorkbookEdit>,
@@ -1142,12 +1245,14 @@ class XlsEditorPanel(
                 val document = rendered
                 if (document != null) onRendered(document) else showEditError(failure)
                 updateEditActions()
+                applyPendingExternalWrite()
             }
 
             override fun onThrowable(error: Throwable) {
                 busy = false
                 if (!disposed) showEditError(error)
                 updateEditActions()
+                applyPendingExternalWrite()
             }
         }.queue()
     }
@@ -1255,7 +1360,7 @@ class XlsEditorPanel(
     }
 
     private fun writeBytes(bytes: ByteArray): Boolean {
-        val result = WorkbookFileWriter.write(file, bytes)
+        val result = WorkbookFileWriter.write(file, bytes, this)
         return when (result) {
             WorkbookFileWriter.Result.Ok -> true
             WorkbookFileWriter.Result.Locked -> {
@@ -1264,9 +1369,8 @@ class XlsEditorPanel(
             }
 
             is WorkbookFileWriter.Result.Failed -> {
-                // The VFS stores the content before the disk write, so this failure can leave a
-                // stale cached copy behind. There is no public API to drop it: reopening the file
-                // offers the "Try to repair" action, and a successful save replaces the copy.
+                // The writer rolls the VFS content back on failure, so the cached copy still
+                // matches the disk; a genuine failure is shown with its own message.
                 LOG.warn("XLS editor save failed for ${file.path}", result.error)
                 showEditError(result.error)
                 false
@@ -1288,6 +1392,8 @@ class XlsEditorPanel(
      */
     fun reloadFromDisk() {
         if (disposed || busy || saving) return
+        externalChangeOnDisk = false
+        externalWritePending = false
         grid.cancelEdit()
         load()
     }
@@ -1429,6 +1535,107 @@ class XlsEditorPanel(
         applyStructural(WorkbookEdit.DeleteColumns(sheet.index, selection.startCol, selection.colCount))
     }
 
+    // ------------------------------------------------------------------ sheets
+
+    private fun addSheet() {
+        if (!editableNow()) return
+        if (!grid.commitEdit()) return
+        val session = editSession ?: return
+        val name = SheetNames.uniqueName(
+            XlsViewerBundle.message("sheet.newName"),
+            session.document.sheets.map { it.name },
+        )
+        val index = session.document.sheets.size
+        applyStructural(WorkbookEdit.InsertSheet(index, name)) {
+            selectSheet(index)
+            tabs.beginRename(index)
+        }
+    }
+
+    /**
+     * Renames the sheet behind the tab. Returns false when the inline editor has to stay open
+     * because the name is invalid; the reason is shown in a dialog.
+     */
+    private fun renameSheet(index: Int, name: String): Boolean {
+        val session = editSession ?: return false
+        if (!editableNow()) return false
+        val sheet = session.document.sheets.firstOrNull { it.index == index } ?: return false
+        if (name == sheet.name) return true
+        val others = session.document.sheets.filter { it.index != index }.map { it.name }
+        val problem = SheetNames.problem(name, others)
+        if (problem != null) {
+            Messages.showWarningDialog(
+                project,
+                problem,
+                XlsViewerBundle.message("edit.sheet.rename.title"),
+            )
+            return false
+        }
+        applyStructural(WorkbookEdit.RenameSheet(index, name))
+        return true
+    }
+
+    private fun deleteSheet(index: Int, confirm: Boolean = true) {
+        if (!editableNow()) return
+        if (!grid.commitEdit()) return
+        val session = editSession ?: return
+        val document = session.document
+        val sheet = document.sheets.firstOrNull { it.index == index } ?: return
+        if (!canDelete(document, sheet)) {
+            val key = if (document.sheets.size <= 1) "edit.error.lastSheet" else "edit.error.lastVisibleSheet"
+            Messages.showWarningDialog(project, XlsViewerBundle.message(key), XlsViewerBundle.message("edit.title"))
+            return
+        }
+        if (confirm && hasContent(sheet) && !confirmDeleteSheet(sheet.name)) return
+        val next = sheetToSelectAfterDelete(document, index)
+        applyStructural(WorkbookEdit.DeleteSheet(index)) { selectSheet(next) }
+    }
+
+    private fun canDelete(document: XlsDocument, sheet: SheetModel): Boolean =
+        document.sheets.size > 1 && (sheet.hidden || document.sheets.count { !it.hidden } > 1)
+
+    /** A sheet with formatted but never used cells does not need a confirmation. */
+    private fun hasContent(sheet: SheetModel): Boolean = sheet.usedRows > 0 && sheet.usedCols > 0
+
+    /**
+     * Sheet to show after [index] was removed. Sheets after it move one index up, so the index
+     * of the following visible sheet is one less than before the deletion.
+     */
+    private fun sheetToSelectAfterDelete(document: XlsDocument, index: Int): Int {
+        val visible = document.sheets.filter { !it.hidden }
+        if (visible.isEmpty()) return document.firstVisibleSheet
+        val position = visible.indexOfFirst { it.index == index }
+        val candidate = if (position >= 0) {
+            visible.getOrNull(position + 1) ?: visible.getOrNull(position - 1)
+        } else {
+            visible.firstOrNull { it.index > index } ?: visible.lastOrNull { it.index < index }
+        } ?: visible.first()
+        return if (candidate.index > index) candidate.index - 1 else candidate.index
+    }
+
+    private fun confirmDeleteSheet(name: String): Boolean =
+        Messages.showYesNoDialog(
+            project,
+            XlsViewerBundle.message("edit.sheet.delete.text", name),
+            XlsViewerBundle.message("edit.sheet.delete.title"),
+            XlsViewerBundle.message("edit.delete"),
+            XlsViewerBundle.message("edit.cancel"),
+            Messages.getWarningIcon(),
+        ) == Messages.YES
+
+    private fun showSheetMenu(index: Int, event: MouseEvent) {
+        val session = editSession ?: return
+        val sheet = session.document.sheets.firstOrNull { it.index == index } ?: return
+        val menu = JPopupMenu()
+        val rename = menuItem("edit.menu.renameSheet") { tabs.beginRename(index) }
+        rename.isEnabled = editableNow() && !sheet.hidden
+        menu.add(rename)
+        val delete = menuItem("edit.menu.deleteSheet") { deleteSheet(index) }
+        delete.isEnabled = editableNow() && canDelete(session.document, sheet)
+        menu.add(delete)
+        menu.show(event.component, event.x, event.y)
+    }
+
     /** Copy / paste / clear entries shared by the cell, row and column context menus. */
     private fun addClipboardItems(menu: JPopupMenu) {
         val shortcuts = XlsKeyBindings.fromPlatform()
@@ -1491,6 +1698,7 @@ class XlsEditorPanel(
 
     override fun dispose() {
         disposed = true
+        WorkbookWriteNotifier.removeListener(writeListener)
         persist()
         scrollPane.viewport.removeChangeListener(headerSync)
         grid.onSelectionChanged = null
@@ -1505,6 +1713,9 @@ class XlsEditorPanel(
         grid.onPopup = null
         rowHeader.onPopup = null
         columnHeader.onPopup = null
+        tabs.onAddSheet = null
+        tabs.onPopup = null
+        tabs.onRenameCommitted = null
         onModifiedStateChanged = null
     }
 

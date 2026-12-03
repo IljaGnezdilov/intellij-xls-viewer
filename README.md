@@ -58,7 +58,10 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
   `Ctrl+PgUp` / `Ctrl+PgDn`;
 - hidden sheets are marked in the list;
 - sheet tab colors of `.xlsx` workbooks are shown as a strip under the tab;
-- the selected sheet, cell and zoom level are remembered across IDE restarts.
+- the selected sheet, cell and zoom level are remembered across IDE restarts;
+- in an editable workbook: double-click a tab to rename the sheet, right-click a
+  tab for "Rename sheet" / "Delete sheet", and the `+` tab after the last sheet
+  adds a new worksheet and starts renaming it.
 
 **User interface**
 - range selection with the mouse and with `Shift`+arrows;
@@ -98,6 +101,13 @@ Writable workbooks open with editing enabled:
   like Excel);
 - right-click a row or column header (or the grid) to insert a row above/below,
   insert a column left/right, or delete the selected rows/columns;
+- double-click a sheet tab to rename the sheet; `Enter` applies the name, `Esc`
+  cancels. The `+` tab after the last sheet adds a worksheet, and the tab context
+  menu offers "Rename sheet" and "Delete sheet" (with a confirmation; the last
+  visible worksheet cannot be deleted). Names follow Excel's rules: up to 31
+  characters, no `[]:*?/\`, unique without regard to case. Formulas that refer to
+  a renamed sheet keep working: Apache POI updates the references for both `.xls`
+  and `.xlsx`;
 - `Ctrl+S` / Save All saves the workbook; undo and redo use the IDE keymap
   (`Ctrl+Z` / `Ctrl+Shift+Z`, plus `Ctrl+Y` on Windows/Linux; `⌘Z` / `⇧⌘Z` on
   macOS). Closing a tab or the project with unsaved changes asks Save / Discard /
@@ -106,8 +116,8 @@ Writable workbooks open with editing enabled:
 Edits are applied to an in-memory journal. Saving replays the journal on the
 original bytes with Apache POI, so formulas, merged cells, hyperlinks, conditional
 formatting and untouched workbook parts are handled by the same library that
-reads them. Rows and columns are re-parsed after each structural change, so the
-grid matches the bytes that will be written.
+reads them. Rows, columns and worksheets are re-parsed after each structural
+change, so the grid matches the bytes that will be written.
 
 ## Workbook diff (v2)
 
@@ -117,8 +127,12 @@ regular two-file comparison in the IDE. Mixed comparisons (an `.xls` revision
 against an `.xlsx` one) are supported too.
 
 - Two "before / after" panes with synchronized scrolling.
-- Sheets are matched by name; the tabs at the bottom show the union of the
-  sheets from both workbooks.
+- Sheets are matched by name first. A sheet that was renamed is paired by its tab
+  position when the content still matches, so it is shown as one changed sheet
+  labelled `old → new` instead of an unrelated delete plus add. When both
+  workbooks have a different sheet at the same position with different content,
+  they stay separate added/deleted sheets. The tabs at the bottom show the union
+  of the sheets from both workbooks.
 - Rows and columns are aligned, so an insertion does not shift the whole table:
   missing rows/columns are shown as a filler band with diagonal hatching.
 - **Markers** — a round dot the height of a capital letter right after the label:
@@ -162,14 +176,34 @@ workbook of the pane you clicked (usually the working copy on the right):
   it back with its values.
 - **changed row/column** — all changed cells of that line.
 
+Right-click a **sheet tab** to revert a change that affects the whole worksheet:
+
+- **changed sheet** — every value inside the sheet plus added/deleted rows and columns;
+  the worksheet ends up equal to the other side;
+- **renamed sheet** — a separate "Revert sheet rename" item, so a sheet that was both
+  renamed and edited can be reverted in two independent steps;
+- **added sheet** — the revert deletes it; **deleted sheet** — the revert recreates an
+  empty worksheet at the same position and fills in its values (formats, widths and
+  merged regions are not restored, and a sheet with more than 100 000 cells is refused).
+
+The sheet-level revert renders every step in memory, compares the sheets again after
+each step and writes the file once, so the row/column coordinates are always the ones
+the grid currently shows. When both panes are writable files, the tab menu groups the
+items per side.
+
+The viewer and the diff stay in sync: a write from either side reloads the other one. A
+revert is refused while the workbook is open in the viewer with unsaved changes, and a
+failed write leaves both the file and the IDE's cached copy untouched instead of
+producing a damaged document.
+
 The file is saved immediately (one write per action) and the diff reloads, keeping the
 sheet and moving the caret to the nearest remaining change. Values and the number format
-are transferred; fonts, fills, borders, widths, merged regions and whole worksheets are
-not, and formulas are written as their cached value. A formatting-only difference has
-nothing to revert. There is no undo: restore the file from version control or
-`Local History` if the revert was not wanted. The command is offered only when the pane's
-side is a writable local file (not a VCS revision) under 50 MiB and is not open with
-unsaved edits.
+are transferred; fonts, fills, borders, widths and merged regions are not, and a worksheet
+recreated by a sheet revert gets its values only. Formulas are written as their cached
+value. A formatting-only difference has nothing to revert. There is no undo: restore the
+file from version control or `Local History` if the revert was not wanted. The command is
+offered only when the pane's side is a writable local file (not a VCS revision) under
+50 MiB and is not open with unsaved edits.
 
 Algorithm: columns are matched by the header row (the most populated row among
 the first ten is used — this survives a merged title above the header), rows —
@@ -210,10 +244,13 @@ git lfs pull
 - formats: `.xls` (BIFF8) and `.xlsx`; `.xlsm`, `.xltx`, `.xlsb` and `.ods` are
   not claimed by the editor or the diff tool;
 - editing covers cell values, copy/paste (values and formatting inside one
-  workbook) and row/column insertion/deletion. Cell and sheet formatting cannot
-  be changed (no font/fill/border editors), formulas cannot be entered and sheets
-  cannot be managed. Copy/paste does not copy merged ranges, row heights or
-  column widths;
+  workbook), row/column insertion/deletion and worksheet creation, renaming and
+  deletion. Cell and sheet formatting cannot be changed (no font/fill/border
+  editors) and formulas cannot be entered. Copy/paste does not copy merged ranges,
+  row heights or column widths;
+- a worksheet restored by a diff revert keeps its values only: formats, widths,
+  merged regions and formulas are lost, and worksheets with more than 100 000
+  cells are not recreated at all;
 - saving rewrites the whole workbook with Apache POI. Unsupported Excel features
   may be lost; keep the file in version control or make a backup;
 - data validation ranges, table ranges, named ranges and some other advanced

@@ -104,4 +104,25 @@ sealed interface WorkbookEdit {
         val col: Int,
         val count: Int,
     ) : WorkbookEdit
+
+    /**
+     * Renames a worksheet. The name is validated by [SheetNames] before the edit is planned;
+     * the writer validates it again against the workbook the journal is replayed on.
+     */
+    data class RenameSheet(
+        override val sheetIndex: Int,
+        val name: String,
+    ) : WorkbookEdit
+
+    /**
+     * Creates an empty worksheet. [sheetIndex] is the position (and therefore the index) the
+     * new sheet gets: the sheets after it move one index down.
+     */
+    data class InsertSheet(
+        override val sheetIndex: Int,
+        val name: String,
+    ) : WorkbookEdit
+
+    /** Removes a worksheet; the sheets after it move one index up. */
+    data class DeleteSheet(override val sheetIndex: Int) : WorkbookEdit
 }
