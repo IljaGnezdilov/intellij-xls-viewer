@@ -121,6 +121,48 @@ class WorkbookParserTest {
         assertTrue(document.sheets.isEmpty())
     }
 
+    @Test
+    fun `ignores empty row records at the bottom of the sheet`() {
+        val buffer = ByteArrayOutputStream()
+        HSSFWorkbook().use { workbook ->
+            val sheet = workbook.createSheet("Хвост")
+            for (index in 0..2) sheet.createRow(index).createCell(0).setCellValue("r$index")
+            // Exporters keep records without a single cell down to the last row of the sheet.
+            for (index in 65_532..65_535) sheet.createRow(index)
+            workbook.write(buffer)
+        }
+
+        val sheet = WorkbookParser.open(buffer.toByteArray(), Locale.US).sheets.single()
+
+        assertEquals(3, sheet.usedRows, "the sheet ends at its last cell")
+        assertEquals(50, sheet.rowCount, "the empty tail does not stretch the sheet")
+        assertEquals("r2", sheet.cell(2, 0)?.text)
+        assertNull(sheet.cell(3, 0))
+    }
+
+    @Test
+    fun `keeps a formatted blank cell at the bottom of the sheet`() {
+        val buffer = ByteArrayOutputStream()
+        HSSFWorkbook().use { workbook ->
+            val sheet = workbook.createSheet("Формат")
+            sheet.createRow(0).createCell(0).setCellValue("value")
+            val style = workbook.createCellStyle().apply {
+                fillForegroundColor = HSSFColor.HSSFColorPredefined.YELLOW.index
+                fillPattern = FillPatternType.SOLID_FOREGROUND
+            }
+            sheet.createRow(9).createCell(2).apply {
+                setBlank()
+                cellStyle = style
+            }
+            workbook.write(buffer)
+        }
+
+        val sheet = WorkbookParser.open(buffer.toByteArray(), Locale.US).sheets.single()
+
+        assertEquals(10, sheet.usedRows, "a formatted blank cell is part of the sheet")
+        assertNotNull(sheet.cell(9, 2))
+    }
+
     private fun buildWorkbook(): ByteArray {
         val workbook = HSSFWorkbook()
         try {

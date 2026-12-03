@@ -18,6 +18,7 @@ import org.apache.poi.ss.usermodel.Sheet
 import org.apache.poi.ss.usermodel.Workbook
 import org.apache.poi.ss.util.CellRangeAddress
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
+import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.parse.CellFormatting
 import org.cprime.xlsviewer.parse.WorkbookFormat
 import org.cprime.xlsviewer.parse.WorkbookParser
@@ -198,12 +199,12 @@ object WorkbookWriter {
         if (row !in 0..maxRow) throw EditException("Row ${row + 1} is outside the sheet")
         if (row + count > maxRow + 1) throw EditException("The sheet cannot hold another $count row(s)")
         val regions = takeMergedRegions(sheet)
-        val lastRow = max(
-            sheet.lastRowNum,
-            regions.maxOfOrNull { it.lastRow } ?: -1,
-        )
+        val lastRow = lastRowToShift(sheet, regions)
         if (lastRow >= row) {
-            if (lastRow + count > maxRow) throw EditException("The sheet cannot hold another $count row(s)")
+            if (lastRow + count > maxRow) {
+                // Pass the number as text: MessageFormat would group the digits ("65,536").
+                throw EditException(XlsViewerBundle.message("edit.error.noRoomForRows", "${lastRow + 1}"))
+            }
             sheet.shiftRows(row, lastRow, count, false, false)
         }
         restoreMergedRegions(sheet, regions.mapNotNull { shiftRegionRows(it, row, count, insert = true) })
@@ -216,10 +217,7 @@ object WorkbookWriter {
         val maxRow = sheet.workbook.spreadsheetVersion.lastRowIndex
         if (row !in 0..maxRow) throw EditException("Row ${row + 1} is outside the sheet")
         val regions = takeMergedRegions(sheet)
-        val lastRow = max(
-            sheet.lastRowNum,
-            regions.maxOfOrNull { it.lastRow } ?: -1,
-        )
+        val lastRow = lastRowToShift(sheet, regions)
         val end = row + count - 1
         if (end < lastRow) {
             sheet.shiftRows(end + 1, lastRow, -count)
@@ -230,6 +228,36 @@ object WorkbookWriter {
         }
         restoreMergedRegions(sheet, regions.mapNotNull { shiftRegionRows(it, row, count, insert = false) })
         adjustFreezePaneForRows(sheet, row, count, insert = false)
+    }
+
+    /**
+     * Last row a row shift has to touch: a row that has a cell record - a formatted blank cell
+     * counts, it is part of the sheet layout - or a merged region.
+     *
+     * `Sheet.lastRowNum` is not that row. Some writers keep empty row records down to the very
+     * last row of the sheet (a 300-row `.xls` from such an exporter reports row 65536 as its last
+     * row), and those records hold no cell at all. They used to make every row insert fail with
+     * "the sheet cannot hold another row" and turned a row delete into a 65k-row rewrite, because
+     * POI's row shifter materialises every record in the range it is given. Only the rows that
+     * carry something have to move; the empty tail stays where it is.
+     */
+    private fun lastRowToShift(sheet: Sheet, regions: List<CellRangeAddress>): Int {
+        var last = lastRowWithCells(sheet)
+        for (region in regions) {
+            if (region.lastRow > last) last = region.lastRow
+        }
+        return last
+    }
+
+    /**
+     * Last row that has at least one cell record, or -1 for a sheet with no cells at all.
+     * `lastRowNum` is the upper bound, and for a normal sheet the walk stops at once; a sheet
+     * whose empty row records reach the bottom of the file is walked down to its real content.
+     */
+    private fun lastRowWithCells(sheet: Sheet): Int {
+        var index = sheet.lastRowNum
+        while (index >= 0 && (sheet.getRow(index)?.physicalNumberOfCells ?: 0) == 0) index--
+        return index
     }
 
     private fun shiftRegionRows(
@@ -592,8 +620,10 @@ object WorkbookWriter {
 
     /** Row counterpart of [ensureInsertedColumnsVisible]. */
     private fun ensureInsertedRowsVisible(sheet: Sheet, endRow: Int) {
+        // `lastRowNum` may sit far below the last cell on a sheet with an empty record tail: the
+        // inserted row has to stretch the sheet from the last row that actually holds a cell.
         val lastKnown = max(
-            sheet.lastRowNum,
+            lastRowWithCells(sheet),
             sheet.mergedRegions.maxOfOrNull { it.lastRow } ?: -1,
         )
         if (lastKnown >= endRow) return

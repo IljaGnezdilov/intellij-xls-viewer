@@ -15,8 +15,10 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.time.LocalDate
 import java.util.Locale
@@ -281,6 +283,157 @@ class WorkbookWriterTest {
             assertEquals("value", sheet.cell(0, 0)?.text)
             val marker = sheet.cell(60, 0)
             assertTrue(marker == null || marker.isEmpty, "marker must stay invisible: $marker")
+        }
+    }
+
+    @Test
+    fun `inserts a row when empty row records reach the last row of the sheet`() {
+        for (format in Format.values()) {
+            val lastRow = lastRowIndex(format)
+            val source = writeWorkbook(format) { workbook ->
+                val sheet = workbook.createSheet("Data")
+                for (index in 0..2) sheet.createRow(index).createCell(0).setCellValue("${index + 1}")
+                // Exporters keep such records for rows they never filled: no cell, only a record.
+                for (index in lastRow - 2..lastRow) sheet.createRow(index)
+            }
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.InsertRows(0, 1, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals("1", sheet.cell(0, 0)?.text)
+            assertNull(sheet.cell(1, 0))
+            assertEquals("2", sheet.cell(2, 0)?.text)
+            assertEquals("3", sheet.cell(3, 0)?.text)
+        }
+    }
+
+    @Test
+    fun `inserts a row on a sheet whose empty rows reach the bottom, next to a normal sheet`() {
+        for (format in Format.values()) {
+            val lastRow = lastRowIndex(format)
+            val source = writeWorkbook(format) { workbook ->
+                workbook.createSheet("First").createRow(0).createCell(0).setCellValue("first")
+                val second = workbook.createSheet("Second")
+                second.createRow(0).createCell(0).setCellValue("1")
+                second.createRow(1).createCell(0).setCellValue("2")
+                for (index in lastRow - 1..lastRow) second.createRow(index)
+            }
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.InsertRows(1, 1, 1)),
+                Locale.US,
+            )
+            val document = WorkbookParser.open(rendered, Locale.US)
+            val first = document.sheets.first { it.index == 0 }
+            val second = document.sheets.first { it.index == 1 }
+
+            assertEquals("first", first.cell(0, 0)?.text, "the untouched sheet must not change")
+            assertEquals("1", second.cell(0, 0)?.text)
+            assertNull(second.cell(1, 0))
+            assertEquals("2", second.cell(2, 0)?.text)
+        }
+    }
+
+    @Test
+    fun `deletes a row without materialising the empty tail of the sheet`() {
+        for (format in Format.values()) {
+            val lastRow = lastRowIndex(format)
+            val source = writeWorkbook(format) { workbook ->
+                val sheet = workbook.createSheet("Data")
+                for (index in 0..2) sheet.createRow(index).createCell(0).setCellValue("${index + 1}")
+                for (index in lastRow - 2..lastRow) sheet.createRow(index)
+            }
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.DeleteRows(0, 0, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals("2", sheet.cell(0, 0)?.text)
+            assertEquals("3", sheet.cell(1, 0)?.text)
+
+            openPoi(format, rendered).use { workbook ->
+                val poiSheet = workbook.getSheetAt(0)
+                assertEquals(lastRow, poiSheet.lastRowNum, "the empty tail is not moved")
+                assertTrue(
+                    poiSheet.physicalNumberOfRows <= 8,
+                    "the tail must not be materialised: ${poiSheet.physicalNumberOfRows} rows",
+                )
+            }
+            assertTrue(
+                rendered.size < source.size * 2,
+                "the rewrite must not blow the file up: ${source.size} -> ${rendered.size}",
+            )
+        }
+    }
+
+    @Test
+    fun `inserting below the last row of a sheet with an empty tail extends it`() {
+        for (format in Format.values()) {
+            val lastRow = lastRowIndex(format)
+            val source = writeWorkbook(format) { workbook ->
+                val sheet = workbook.createSheet("Data")
+                for (index in 0..2) sheet.createRow(index).createCell(0).setCellValue("${index + 1}")
+                for (index in lastRow - 1..lastRow) sheet.createRow(index)
+            }
+            assertEquals(3, WorkbookParser.open(source, Locale.US).sheets.single().usedRows)
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.InsertRows(0, 3, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals("1", sheet.cell(0, 0)?.text)
+            assertEquals("3", sheet.cell(2, 0)?.text)
+            assertEquals(4, sheet.usedRows, "the inserted row is part of the sheet")
+            val marker = sheet.cell(3, 0)
+            assertTrue(marker == null || marker.isEmpty, "marker must stay invisible: $marker")
+        }
+    }
+
+    @Test
+    fun `refuses to insert a row when the last row of the sheet has content`() {
+        for (format in Format.values()) {
+            val lastRow = lastRowIndex(format)
+            val source = write(format) { _, sheet ->
+                sheet.createRow(0).createCell(0).setCellValue("value")
+                sheet.createRow(lastRow).createCell(0).setCellValue("totals")
+            }
+
+            val error = assertThrows(EditException::class.java) {
+                WorkbookWriter.render(source, listOf(WorkbookEdit.InsertRows(0, 0, 1)), Locale.US)
+            }
+            assertTrue("${lastRow + 1}" in error.message.orEmpty(), "message names the row: ${error.message}")
+        }
+    }
+
+    @Test
+    fun `refuses to insert a row when the only bottom row is a formatted blank`() {
+        for (format in Format.values()) {
+            val lastRow = lastRowIndex(format)
+            val source = write(format) { workbook, sheet ->
+                val yellow = workbook.createCellStyle().apply {
+                    fillForegroundColor = IndexedColors.YELLOW.index
+                    fillPattern = FillPatternType.SOLID_FOREGROUND
+                }
+                sheet.createRow(0).createCell(0).setCellValue("value")
+                sheet.createRow(lastRow).createCell(0).apply {
+                    setBlank()
+                    cellStyle = yellow
+                }
+            }
+
+            assertThrows(EditException::class.java) {
+                WorkbookWriter.render(source, listOf(WorkbookEdit.InsertRows(0, 0, 1)), Locale.US)
+            }
         }
     }
 
@@ -658,19 +811,34 @@ class WorkbookWriterTest {
         evaluate(workbook, row.getCell(3))
     }
 
-    private fun write(format: Format, block: (Workbook, org.apache.poi.ss.usermodel.Sheet) -> Unit): ByteArray {
+    private fun write(format: Format, block: (Workbook, org.apache.poi.ss.usermodel.Sheet) -> Unit): ByteArray =
+        writeWorkbook(format) { workbook ->
+            block(workbook, workbook.createSheet("Data"))
+        }
+
+    private fun writeWorkbook(format: Format, block: (Workbook) -> Unit): ByteArray {
         val workbook: Workbook = when (format) {
             Format.XLS -> HSSFWorkbook()
             Format.XLSX -> XSSFWorkbook()
         }
         return workbook.use {
-            val sheet = workbook.createSheet("Data")
-            block(workbook, sheet)
+            block(workbook)
             ByteArrayOutputStream().use { output ->
                 workbook.write(output)
                 output.toByteArray()
             }
         }
+    }
+
+    private fun lastRowIndex(format: Format): Int = when (format) {
+        Format.XLS -> 65_535
+        Format.XLSX -> 1_048_575
+    }
+
+    /** Opens rendered bytes with POI to look at the row records a sheet really has. */
+    private fun openPoi(format: Format, bytes: ByteArray): Workbook = when (format) {
+        Format.XLS -> HSSFWorkbook(ByteArrayInputStream(bytes))
+        Format.XLSX -> XSSFWorkbook(ByteArrayInputStream(bytes))
     }
 
     private fun evaluate(workbook: Workbook, cell: org.apache.poi.ss.usermodel.Cell) {

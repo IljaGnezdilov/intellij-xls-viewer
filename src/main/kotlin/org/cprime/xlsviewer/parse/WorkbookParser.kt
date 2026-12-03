@@ -23,7 +23,6 @@ import org.cprime.xlsviewer.model.XlsDocument
 import java.io.ByteArrayInputStream
 import java.util.Locale
 import java.util.zip.ZipInputStream
-import kotlin.math.max
 
 open class WorkbookParseException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)
 
@@ -264,15 +263,18 @@ object WorkbookParser {
         var maxRowIndex = -1
         var maxColExclusive = 0
         for (row in rawRows) {
-            if (row.rowNum > maxRowIndex) maxRowIndex = row.rowNum
             val lastCell = runCatching { row.lastCellNum.toInt() }.getOrDefault(0)
+            // A row record without a single cell is exporter noise: it must not stretch the sheet
+            // to its last row. WorkbookWriter.lastRowToShift uses the same rule for shifts; a
+            // formatted blank cell still counts, because it is part of the layout.
+            if (lastCell <= 0) continue
+            if (row.rowNum > maxRowIndex) maxRowIndex = row.rowNum
             if (lastCell > maxColExclusive) maxColExclusive = lastCell
         }
         for (region in merged) {
             if (region.endRow > maxRowIndex) maxRowIndex = region.endRow
             if (region.endCol + 1 > maxColExclusive) maxColExclusive = region.endCol + 1
         }
-        maxRowIndex = max(maxRowIndex, runCatching { sheet.lastRowNum }.getOrDefault(-1))
         if (maxRowIndex >= maxRows) maxRowIndex = maxRows - 1
 
         val rowCount = (maxRowIndex + 1).coerceAtLeast(MIN_ROWS).coerceAtMost(maxRows)

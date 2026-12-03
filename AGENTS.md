@@ -198,7 +198,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 170 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
+- 180 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
   (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
   `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
   containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a fixture one
@@ -293,6 +293,22 @@ Only when explicitly asked to release:
     The parser either drops it or keeps it as a formatting-only empty cell, but counts it through
     `lastCellNum`/`lastRowNum`, so `colCount`/`rowCount` grow and the scroll range reaches the
     inserted empty column or row;
+  - row shifts move rows up to `WorkbookWriter.lastRowToShift`, not up to `Sheet.lastRowNum`.
+    Exporters routinely keep **empty row records** (a record without a single cell) down to the
+    last row of the sheet - a 300-row `.xls` then reports row 65536 as its last row - and sheet 1
+    usually has none while every other sheet has. Shifting that tail is wrong twice: `insertRows`
+    refused with "the sheet cannot hold another row" (the bottom is already the last possible
+    row), and `shiftRows` over it materialises every record in the range, turning a one-row
+    delete into a 65k-row rewrite (307 KB -> 1.6 MB observed). Empty records hold nothing, so
+    they are left in place and the shift stops at the last row with a cell record or a merge.
+    The refusal survives for a genuinely full sheet and is now a bundle message
+    (`edit.error.noRoomForRows`) instead of a hardcoded English string;
+  - `WorkbookParser.parseSheet` applies the same rule to the sheet extent: a row record without a
+    single cell does not stretch `rowCount`/`usedRows`, so such a sheet no longer claims 65 536
+    rows in the viewer, `Ctrl+End` lands on the last real row and the diff does not align tens of
+    thousands of empty rows. A formatted blank cell *is* part of the layout and still counts.
+    `WorkbookWriter.ensureInsertedRowsVisible` therefore compares against the last row with cells,
+    not `Sheet.lastRowNum`, otherwise "insert row below" on such a sheet would grow nothing;
   - files larger than 50 MiB, workbooks truncated by the 5M-cell budget and read-only VFS
     entries are view-only; do not remove the guard without measuring POI save memory on large
     `.xlsx` files;
