@@ -63,7 +63,8 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
 **User interface**
 - range selection with the mouse and with `Shift`+arrows;
 - `Ctrl+C` copies the selection as TSV and `Ctrl+V` pastes it back with cell
-  formatting; the text also pastes into Excel/LibreOffice and vice versa;
+  formatting (`⌘C` / `⌘V` on macOS); the text also pastes into Excel/LibreOffice
+  and vice versa;
 - zoom 50–300 %, grid toggle, "Excel colors" mode;
 - the background of unfilled cells comes from the IDE theme; near-black text on
   a dark theme is automatically replaced with a contrasting color;
@@ -86,19 +87,21 @@ Writable workbooks open with editing enabled:
 - numbers, dates and `TRUE`/`FALSE` are recognised. A leading apostrophe forces
   text (for example `'=1+1`), and a value starting with `=` is rejected because
   formula editing is not supported yet;
-- `Ctrl+C` / `Ctrl+V` copy and paste a block of cells. Inside one workbook the
-  paste keeps the full cell formatting (font, fill, borders, alignment, number
-  format); a block copied from another workbook or from Excel is pasted as values
-  into the existing formatting. Formulas are pasted as their computed values, and
-  the block is limited to 100 000 cells;
+- `Ctrl+C` / `Ctrl+V` (`⌘C` / `⌘V` on macOS) copy and paste a block of cells.
+  Inside one workbook the paste keeps the full cell formatting (font, fill,
+  borders, alignment, number format); a block copied from another workbook or
+  from Excel is pasted as values into the existing formatting. Formulas are
+  pasted as their computed values, and the block is limited to 100 000 cells;
 - right-click a cell, a row or a column header for "Copy", "Paste", "Clear
   contents" and "Clear formatting". "Clear formatting" resets the cell to the
   default style and keeps the value (a date then shows its serial number, exactly
   like Excel);
 - right-click a row or column header (or the grid) to insert a row above/below,
   insert a column left/right, or delete the selected rows/columns;
-- `Ctrl+S` / Save All saves the workbook, `Ctrl+Z` / `Ctrl+Y` undo and redo.
-  Closing a tab or the project with unsaved changes asks Save / Discard / Cancel.
+- `Ctrl+S` / Save All saves the workbook; undo and redo use the IDE keymap
+  (`Ctrl+Z` / `Ctrl+Shift+Z`, plus `Ctrl+Y` on Windows/Linux; `⌘Z` / `⇧⌘Z` on
+  macOS). Closing a tab or the project with unsaved changes asks Save / Discard /
+  Cancel.
 
 Edits are applied to an in-memory journal. Saving replays the journal on the
 original bytes with Apache POI, so formulas, merged cells, hyperlinks, conditional
@@ -142,7 +145,9 @@ against an `.xlsx` one) are supported too.
   row/column (for added/deleted ones — at the first marked cell).
 - `▲` `▼` `◀` `▶` buttons and `Alt+↑` `Alt+↓` `Alt+←` `Alt+→` — jump to the
   previous/next changed row or column.
-- `F7` / `Shift+F7` — jump to the next/previous change by rows.
+- `F7` / `Shift+F7` (the diff toolbar's ↑/↓ arrows) — jump to the next/previous
+  change block: a 4-connected group of changed cells, top-to-bottom and
+  left-to-right; a run of added or deleted rows/columns counts as one block.
 - The status bar shows the cell value in both workbooks and the change counts.
 
 Algorithm: columns are matched by the header row (the most populated row among

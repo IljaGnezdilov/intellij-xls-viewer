@@ -131,6 +131,7 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsNavPad             hand-drawn 2x2 navigation pad
          XlsToolbarButton      flat header button with hover/pressed feedback
          XlsHeaderLayout       one-row header that wraps actions on narrow editors
+         XlsKeyBindings        undo/redo/copy/paste strokes from the IDE keymap, macOS-aware
          XlsTheme              IDE-theme colors, "Excel colors", diff colors
 editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorPanel, XlsEditorState
          XlsSaveListener       Save All hook; XlsEditorLifecycle: pre-close/project-close prompts
@@ -138,7 +139,8 @@ diff/    XlsDiffTool, XlsDiffToolRegistrar, XlsDiffViewer, XlsDiffPanel
          SheetDiffer           sheet/row/column alignment, patience diff
          DiffSides             synthetic SheetModel for each pane
          XlsDiffContents       reading diff sides, OLE2/ZIP/LFS validation
-         DiffNavigation        next/previous change navigation
+         DiffNavigation        change blocks (4-connected cells) + next/previous navigation
+         XlsDiffNavigationActions  wrappers for the platform NextDiff/PreviousDiff actions
 XlsViewerSettings, XlsViewerBundle (messages + _ru bundle)
 ```
 
@@ -178,7 +180,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 131 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
+- 153 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
   (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
   `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
   containers and mixed `.xls` vs `.xlsx` comparisons.
@@ -209,6 +211,23 @@ Only when explicitly asked to release:
 
 ## Pitfalls
 
+- The platform diff navigation API is internal: `PrevNextDifferenceIterable` and
+  `DiffDataKeys.PREV_NEXT_DIFFERENCE_ITERABLE` are `@ApiStatus.Internal`, so a custom
+  `FrameDiffTool` cannot feed the standard ↑/↓ toolbar arrows through it without failing
+  `verifyPlugin`. `XlsDiffNavigationActions` replaces `NextDiff`/`PreviousDiff` with delegating
+  wrappers via the public `ActionManager.replaceAction` (installed from `XlsDiffViewer.init`,
+  before the toolbar collects its actions); outside an XLS diff the wrapper forwards
+  `update`/`actionPerformed` to the original action. Never reference the internal data key.
+  `F7` / `Shift+F7` walk 4-connected change blocks top-to-bottom and left-to-right; a run of
+  added/deleted rows or columns is one block, and cell blocks are anchored at their top-left cell.
+- Never hardcode `InputEvent.CTRL_DOWN_MASK` for undo/redo/copy/paste: on macOS the primary
+  modifier is Command and those bindings are dead there. `ui.XlsKeyBindings` reads
+  `$Undo`/`$Redo`/`$Copy`/`$Paste` from the active IDE keymap and falls back to
+  `Toolkit.getMenuShortcutKeyMaskEx()`; it rebinds on focus so a keymap change applies without
+  reopening the editor. Only single-stroke shortcuts are supported, Alt-based ones are skipped
+  (the Windows keymap undoes with `Alt+Backspace`, while Backspace clears the selection), and
+  `Ctrl+Y` is never added on macOS (`⌘Y` is QuickImplementations). Navigation keys
+  (`Ctrl+Home/End`, `Ctrl+PgUp/PgDn`) stay on Control, as in Excel for Mac.
 - `buildSearchableOptions` is disabled on purpose; do not re-enable it.
 - `kotlin.stdlib.default.dependency=false` — the Kotlin stdlib ships with the platform; never
   bundle a second copy.

@@ -48,6 +48,7 @@ import org.cprime.xlsviewer.ui.XlsColumnHeader
 import org.cprime.xlsviewer.ui.XlsCorner
 import org.cprime.xlsviewer.ui.XlsGridComponent
 import org.cprime.xlsviewer.ui.XlsHeaderLayout
+import org.cprime.xlsviewer.ui.XlsKeyBindings
 import org.cprime.xlsviewer.ui.XlsRowHeader
 import org.cprime.xlsviewer.ui.XlsSheetTabs
 import org.cprime.xlsviewer.ui.XlsTheme
@@ -1440,11 +1441,12 @@ class XlsEditorPanel(
 
     /** Copy / paste / clear entries shared by the cell, row and column context menus. */
     private fun addClipboardItems(menu: JPopupMenu) {
-        val copy = menuItem("edit.menu.copy", KeyStroke.getKeyStroke(KeyEvent.VK_C, InputEvent.CTRL_DOWN_MASK)) {
+        val shortcuts = XlsKeyBindings.fromPlatform()
+        val copy = menuItem("edit.menu.copy", shortcuts.copy.firstOrNull()) {
             grid.copySelection()
         }
         copy.isEnabled = grid.sheet != null
-        val paste = menuItem("edit.menu.paste", KeyStroke.getKeyStroke(KeyEvent.VK_V, InputEvent.CTRL_DOWN_MASK)) {
+        val paste = menuItem("edit.menu.paste", shortcuts.paste.firstOrNull()) {
             pasteFromClipboard()
         }
         paste.isEnabled = editableNow() && XlsClipboard.hasContent()

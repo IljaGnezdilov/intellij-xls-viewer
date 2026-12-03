@@ -1,8 +1,11 @@
 package org.cprime.xlsviewer.editor
 
 import com.intellij.icons.AllIcons
+import com.intellij.openapi.actionSystem.IdeActions
+import com.intellij.openapi.actionSystem.KeyboardShortcut
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.ide.CopyPasteManager
+import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.util.ui.JBUI
@@ -19,6 +22,7 @@ import java.awt.Component
 import java.awt.Container
 import java.awt.Dimension
 import java.awt.datatransfer.StringSelection
+import java.awt.event.InputEvent
 import java.util.Locale
 import javax.swing.JButton
 import javax.swing.JComboBox
@@ -249,6 +253,22 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
         assertFalse("the wide header must keep the groups apart", combo.bounds.intersects(undo.bounds))
         assertTrue("the actions must return to the first row", undo.y < combo.y + combo.height)
 
+        panel.dispose()
+    }
+
+    fun testGridBindsTheIdeKeymapShortcuts() {
+        val panel = loadFormattingPanel("keymap.xls")
+        val undoStrokes = KeymapManager.getInstance().activeKeymap
+            .getShortcuts(IdeActions.ACTION_UNDO)
+            .filterIsInstance<KeyboardShortcut>()
+            .map { it.firstKeyStroke }
+            .filter { (it.modifiers and (InputEvent.ALT_DOWN_MASK or InputEvent.ALT_GRAPH_DOWN_MASK)) == 0 }
+        assertFalse("the test keymap must bind \$Undo", undoStrokes.isEmpty())
+
+        val inputMap = panel.gridForTests().getInputMap(JComponent.WHEN_FOCUSED)
+        for (stroke in undoStrokes) {
+            assertNotNull("$stroke must undo in the grid", inputMap.get(stroke))
+        }
         panel.dispose()
     }
 

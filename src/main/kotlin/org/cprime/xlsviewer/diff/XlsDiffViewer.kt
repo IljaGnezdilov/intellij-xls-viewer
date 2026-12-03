@@ -26,7 +26,10 @@ class XlsDiffViewer(
 
     override fun getPreferredFocusedComponent(): JComponent = panel.preferredFocus
 
-    override fun init(): FrameDiffTool.ToolbarComponents = FrameDiffTool.ToolbarComponents()
+    override fun init(): FrameDiffTool.ToolbarComponents {
+        XlsDiffNavigationActions.install()
+        return FrameDiffTool.ToolbarComponents()
+    }
 
     override fun dispose() {
         panel.dispose()

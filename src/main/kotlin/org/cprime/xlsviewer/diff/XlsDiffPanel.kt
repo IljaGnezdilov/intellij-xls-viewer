@@ -113,6 +113,8 @@ class XlsDiffPanel(
     /** Diff per "show empty changes" mode; the comparison itself is deterministic. */
     private val diffCache = HashMap<Boolean, WorkbookDiff>()
     private var sheetIndex = 0
+    /** Top-left corner of every change block of the current sheet, sorted in reading order. */
+    private var changeBlocks = LongArray(0)
     private var onlyDiffs = XlsViewerSettings.getInstance().state.onlyDiffs
     private var diffContext = XlsViewerSettings.getInstance().state.diffContext.coerceIn(0, 3)
     private var showEmptyChanges = XlsViewerSettings.getInstance().state.showEmptyChanges
@@ -132,6 +134,12 @@ class XlsDiffPanel(
     }
 
     val preferredFocus: JComponent get() = leftGrid
+
+    internal fun changeBlocksForTests(): LongArray = changeBlocks
+
+    internal fun activeCellForTests(): Pair<Int, Int> = leftGrid.activeRow to leftGrid.activeCol
+
+    internal fun isLoadedForTests(): Boolean = workbookDiff != null
 
     // ------------------------------------------------------------------ UI
 
@@ -513,6 +521,7 @@ class XlsDiffPanel(
 
     private fun showError(throwable: Throwable) {
         stopSlowHint()
+        changeBlocks = LongArray(0)
         val isLfs = throwable is XlsLfsPointerException
         copyCommandButton.isVisible = isLfs
         workingCopyFile = if (isLfs) findWorkingCopy() else null
@@ -575,6 +584,7 @@ class XlsDiffPanel(
     private fun applySheet(index: Int) {
         val diff = workbookDiff?.sheets?.getOrNull(index) ?: return
         sheetIndex = index
+        changeBlocks = DiffNavigation.changeBlocks(diff)
         val theme = XlsTheme.current(originalColors = false)
         leftGrid.setSheet(DiffSides.build(diff, leftSide = true, collapsed = onlyDiffs, context = diffContext), zoom)
         rightGrid.setSheet(DiffSides.build(diff, leftSide = false, collapsed = onlyDiffs, context = diffContext), zoom)
@@ -605,11 +615,26 @@ class XlsDiffPanel(
 
     private fun currentDiff(): SheetDiff? = workbookDiff?.sheets?.getOrNull(sheetIndex)
 
-    private fun navigateChange(delta: Int) {
-        val diff = currentDiff() ?: return
-        val row = DiffNavigation.nextMarkedRow(diff, leftGrid.activeRow, delta) ?: return
-        val (targetRow, targetCol) = DiffNavigation.cellForRow(diff, row)
+    /** True while the workbook has at least one change; drives the diff toolbar arrows. */
+    internal val hasDiff: Boolean get() = workbookDiff?.sheets?.any { it.hasChanges } == true
+
+    /** True when the current sheet has at least one change block. */
+    internal fun canNavigateChange(): Boolean = changeBlocks.isNotEmpty()
+
+    /**
+     * Moves the caret to the next (`delta > 0`) or previous change block in reading order and
+     * returns whether the sheet had anything to navigate. Used by `F7` / `Shift+F7` and by the
+     * platform Next/Previous Difference actions.
+     */
+    internal fun navigateChange(delta: Int): Boolean {
+        val (targetRow, targetCol) = DiffNavigation.nextChange(
+            changeBlocks,
+            leftGrid.activeRow,
+            leftGrid.activeCol,
+            delta,
+        ) ?: return false
         selectCell(targetRow, targetCol)
+        return true
     }
 
     private fun navigateRow(delta: Int) {
@@ -687,10 +712,14 @@ class XlsDiffPanel(
         inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_F7, 0), "xls-diff-next")
         inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_F7, InputEvent.SHIFT_DOWN_MASK), "xls-diff-previous")
         actionMap.put("xls-diff-next", object : AbstractAction() {
-            override fun actionPerformed(event: ActionEvent) = navigateChange(1)
+            override fun actionPerformed(event: ActionEvent) {
+                navigateChange(1)
+            }
         })
         actionMap.put("xls-diff-previous", object : AbstractAction() {
-            override fun actionPerformed(event: ActionEvent) = navigateChange(-1)
+            override fun actionPerformed(event: ActionEvent) {
+                navigateChange(-1)
+            }
         })
 
         inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_UP, InputEvent.ALT_DOWN_MASK), "xls-diff-prev-row")

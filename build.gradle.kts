@@ -101,7 +101,7 @@ intellijPlatform {
             row heights, column widths, number formats, theme colors and colored sheet tabs.</p>
             <ul>
               <li>Sheet switching with Excel-like tabs, <code>Ctrl+PgUp</code> / <code>Ctrl+PgDn</code> and hidden sheets</li>
-              <li>Range selection and <code>Ctrl+C</code> as TSV, ready to paste into Excel</li>
+              <li>Range selection and <code>Ctrl+C</code> (<code>Cmd+C</code> on macOS) as TSV, ready to paste into Excel</li>
               <li>Zoom 50-300%, gridlines toggle, IDE theme aware colors</li>
               <li>Formula results are shown, the formula itself is available in a tooltip</li>
             </ul>

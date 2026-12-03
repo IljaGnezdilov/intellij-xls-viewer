@@ -89,7 +89,7 @@ class XlsGridComponent : JComponent(), Scrollable {
     /** Context-menu callback for the grid body. */
     var onPopup: ((row: Int, col: Int, event: MouseEvent) -> Unit)? = null
 
-    /** Paste requested by `Ctrl+V`; the editor panel decides whether the workbook is editable. */
+    /** Paste requested by the IDE paste shortcut; the editor panel decides whether the workbook is editable. */
     var onPaste: (() -> Unit)? = null
 
     /** Called when the selection is larger than the clipboard limit, so read-only grids stay silent. */
@@ -138,6 +138,9 @@ class XlsGridComponent : JComponent(), Scrollable {
     private var editCol = -1
     private var committing = false
 
+    /** Keystrokes currently bound from [XlsKeyBindings], removed when the keymap changes. */
+    private val shortcutStrokes = ArrayList<KeyStroke>()
+
     val isEditing: Boolean get() = cellEditor.isVisible
 
     init {
@@ -158,18 +161,18 @@ class XlsGridComponent : JComponent(), Scrollable {
         bindKey(KeyEvent.VK_END, KeyEvent.CTRL_DOWN_MASK) { moveToEnd() }
         bindKey(KeyEvent.VK_ENTER, 0) { move(1, 0, false) }
         bindKey(KeyEvent.VK_TAB, 0) { move(0, 1, false) }
-        bindKey(KeyEvent.VK_C, KeyEvent.CTRL_DOWN_MASK) { copySelection() }
-        bindKey(KeyEvent.VK_V, KeyEvent.CTRL_DOWN_MASK) {
-            if (editingEnabled && !isEditing) onPaste?.invoke()
-        }
         bindKey(KeyEvent.VK_F2, 0) { beginEdit(activeRow, activeCol, selectAll = true) }
         bindKey(KeyEvent.VK_DELETE, 0) { if (!isEditing) onClearSelection?.invoke() }
         bindKey(KeyEvent.VK_BACK_SPACE, 0) { if (!isEditing) onClearSelection?.invoke() }
-        bindKey(KeyEvent.VK_Z, KeyEvent.CTRL_DOWN_MASK) { if (!isEditing) onUndo?.invoke() }
-        bindKey(KeyEvent.VK_Y, KeyEvent.CTRL_DOWN_MASK) { if (!isEditing) onRedo?.invoke() }
-        bindKey(KeyEvent.VK_Z, KeyEvent.CTRL_DOWN_MASK or KeyEvent.SHIFT_DOWN_MASK) {
-            if (!isEditing) onRedo?.invoke()
-        }
+        installKeyBindings(XlsKeyBindings.fromPlatform())
+
+        // The active keymap can change while the editor is open: re-resolve the editing
+        // shortcuts when the grid gets the focus, so a remapped $Undo applies immediately.
+        addFocusListener(object : FocusAdapter() {
+            override fun focusGained(event: FocusEvent) {
+                installKeyBindings(XlsKeyBindings.fromPlatform())
+            }
+        })
 
         addKeyListener(object : KeyAdapter() {
             override fun keyTyped(event: KeyEvent) {
@@ -638,6 +641,36 @@ class XlsGridComponent : JComponent(), Scrollable {
         if (scroll) scrollToActive()
         onSelectionChanged?.invoke(selection)
         repaint()
+    }
+
+    /**
+     * (Re)binds undo, redo, copy and paste from the IDE keymap. Called on construction and on
+     * focus, because the active keymap can be changed while the editor is open.
+     */
+    internal fun installKeyBindings(bindings: XlsKeyBindings) {
+        val inputMap = getInputMap(WHEN_FOCUSED)
+        for (stroke in shortcutStrokes) inputMap.remove(stroke)
+        shortcutStrokes.clear()
+
+        bindStrokes("xls-undo", bindings.undo) { if (!isEditing) onUndo?.invoke() }
+        bindStrokes("xls-redo", bindings.redo) { if (!isEditing) onRedo?.invoke() }
+        bindStrokes("xls-copy", bindings.copy) { copySelection() }
+        bindStrokes("xls-paste", bindings.paste) {
+            if (editingEnabled && !isEditing) onPaste?.invoke()
+        }
+    }
+
+    /** Binds every stroke of one command; the action key stays stable across reinstalls. */
+    private fun bindStrokes(name: String, strokes: List<KeyStroke>, action: () -> Unit) {
+        val inputMap = getInputMap(WHEN_FOCUSED)
+        for ((index, stroke) in strokes.withIndex()) {
+            val key = "$name-$index"
+            inputMap.put(stroke, key)
+            actionMap.put(key, object : AbstractAction() {
+                override fun actionPerformed(event: ActionEvent) = action()
+            })
+            shortcutStrokes += stroke
+        }
     }
 
     private fun bindKey(keyCode: Int, modifiers: Int, action: () -> Unit) {
