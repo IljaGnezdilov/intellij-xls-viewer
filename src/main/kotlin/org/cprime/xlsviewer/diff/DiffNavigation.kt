@@ -85,6 +85,15 @@ object DiffNavigation {
         return rowOf(key) to colOf(key)
     }
 
+    /** First change block at or after [row]/[col], wrapping to the first block when none follows. */
+    fun changeAtOrAfter(anchors: LongArray, row: Int, col: Int): Pair<Int, Int>? {
+        if (anchors.isEmpty()) return null
+        val found = Arrays.binarySearch(anchors, CellRange.keyOf(row, col))
+        val next = if (found >= 0) found else -found - 1
+        val key = anchors[if (next >= anchors.size) 0 else next]
+        return rowOf(key) to colOf(key)
+    }
+
     /** Column of the first changed cell in [row], or null when the row has no changed cells. */
     fun firstChangedInRow(diff: SheetDiff, row: Int): Int? = diff.changedCells.keys.asSequence()
         .filter { rowOf(it) == row }

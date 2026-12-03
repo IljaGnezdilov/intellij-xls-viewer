@@ -154,6 +154,29 @@ class WorkbookWriterTest {
     }
 
     @Test
+    fun `writes a number with its format, also into an inserted row`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                sheet.createRow(0).createCell(0).setCellValue("header")
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.InsertRows(0, 1, 1),
+                    WorkbookEdit.SetNumber(0, 1, 0, 1.5, "0.00"),
+                    WorkbookEdit.SetNumber(0, 1, 1, 2.0),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals("header", sheet.cell(0, 0)?.text)
+            assertEquals("1.50", sheet.cell(1, 0)?.text)
+            assertEquals("0.00", sheet.styles[sheet.cell(1, 0)!!.styleId].dataFormat)
+            assertEquals("2", sheet.cell(1, 1)?.text)
+        }
+    }
+
+    @Test
     fun `recalculates formulas after a value edit`() {
         for (format in Format.values()) {
             val source = write(format) { workbook, sheet ->

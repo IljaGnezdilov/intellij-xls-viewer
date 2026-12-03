@@ -58,6 +58,9 @@ class XlsFileEditor(
 
     fun discardChanges() = panel.discardChanges()
 
+    /** Reloads the file after it was rewritten outside this editor; only when nothing is pending. */
+    fun reload() = panel.reloadFromDisk()
+
     override fun addPropertyChangeListener(listener: PropertyChangeListener) {
         listeners.addPropertyChangeListener(listener)
     }

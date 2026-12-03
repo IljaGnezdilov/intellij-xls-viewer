@@ -68,6 +68,7 @@ object WorkbookWriter {
         try {
             when (edit) {
                 is WorkbookEdit.SetCell -> applySetCell(sheet, edit, styleCache)
+                is WorkbookEdit.SetNumber -> applySetNumber(sheet, edit, styleCache)
                 is WorkbookEdit.SetCellFormat -> applyCellFormat(sheet, edit)
                 is WorkbookEdit.ClearFormat -> clearFormat(sheet, edit)
                 is WorkbookEdit.ClearValues -> clearValues(sheet, edit)
@@ -84,6 +85,20 @@ object WorkbookWriter {
     }
 
     // ------------------------------------------------------------------ cell values
+
+    private fun applySetNumber(sheet: Sheet, edit: WorkbookEdit.SetNumber, styleCache: MutableMap<StyleKey, CellStyle>) {
+        val maxRows = sheet.workbook.spreadsheetVersion.lastRowIndex
+        val maxCols = sheet.workbook.spreadsheetVersion.lastColumnIndex
+        if (edit.row !in 0..maxRows || edit.col !in 0..maxCols) {
+            throw EditException("Cell ${edit.row + 1}:${edit.col + 1} is outside the sheet")
+        }
+        val row = sheet.getRow(edit.row) ?: sheet.createRow(edit.row)
+        val cell = row.getCell(edit.col) ?: row.createCell(edit.col)
+        cell.setBlank()
+        cell.setCellValue(edit.value)
+        val format = edit.format ?: return
+        applyDateFormat(sheet.workbook, cell, format, styleCache)
+    }
 
     private fun applySetCell(sheet: Sheet, edit: WorkbookEdit.SetCell, styleCache: MutableMap<StyleKey, CellStyle>) {
         val maxRows = sheet.workbook.spreadsheetVersion.lastRowIndex

@@ -33,6 +33,7 @@ import org.cprime.xlsviewer.edit.EditSession.RedoPlan
 import org.cprime.xlsviewer.edit.EditSession.UndoPlan
 import org.cprime.xlsviewer.edit.TsvCodec
 import org.cprime.xlsviewer.edit.WorkbookEdit
+import org.cprime.xlsviewer.edit.WorkbookFileWriter
 import org.cprime.xlsviewer.edit.WorkbookWriter
 import org.cprime.xlsviewer.model.SheetTab
 import org.cprime.xlsviewer.model.XlsDocument
@@ -66,10 +67,7 @@ import java.awt.event.ActionEvent
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
-import java.io.IOException
-import java.nio.channels.FileChannel
 import java.nio.file.Files
-import java.nio.file.StandardOpenOption
 import java.util.Locale
 import javax.swing.AbstractAction
 import javax.swing.BorderFactory
@@ -445,7 +443,7 @@ class XlsEditorPanel(
                         // copy. Check the file on disk: when it parses, only the IDE copy is
                         // stale, and the user can repair it from the error card. The plugin only
                         // ever saves files it may edit, so larger workbooks are not diagnosed.
-                        val diskBytes = if (bytes.size.toLong() <= MAX_EDITABLE_BYTES) readSourceFromDisk() else null
+                        val diskBytes = if (bytes.size.toLong() <= WorkbookFileWriter.MAX_EDITABLE_BYTES) readSourceFromDisk() else null
                         if (diskBytes == null) throw first
                         try {
                             parseWorkbook(diskBytes, indicator)
@@ -570,7 +568,7 @@ class XlsEditorPanel(
         grid.date1904 = loaded.date1904
         loadedStamp = file.modificationStamp
         val truncated = loaded.warnings.any { it.contains("too large", ignoreCase = true) }
-        readOnlyBecauseOfSize = bytes.size > MAX_EDITABLE_BYTES || truncated
+        readOnlyBecauseOfSize = bytes.size > WorkbookFileWriter.MAX_EDITABLE_BYTES || truncated
         readOnly = !canEdit(file) || readOnlyBecauseOfSize
         grid.editingEnabled = !readOnly
         updatingUi = true
@@ -1257,22 +1255,22 @@ class XlsEditorPanel(
     }
 
     private fun writeBytes(bytes: ByteArray): Boolean {
-        if (isWriteDenied()) {
-            showLockedMessage()
-            return false
-        }
-        return try {
-            ApplicationManager.getApplication().runWriteAction {
-                file.setBinaryContent(bytes)
+        val result = WorkbookFileWriter.write(file, bytes)
+        return when (result) {
+            WorkbookFileWriter.Result.Ok -> true
+            WorkbookFileWriter.Result.Locked -> {
+                showLockedMessage()
+                false
             }
-            true
-        } catch (throwable: Throwable) {
-            // The VFS stores the content before the disk write, so this failure can leave a stale
-            // cached copy behind. There is no public API to drop it: reopening the file offers the
-            // "Try to repair" action, and a successful save replaces the copy anyway.
-            LOG.warn("XLS editor save failed for ${file.path}", throwable)
-            if (throwable is IOException) showLockedMessage() else showEditError(throwable)
-            false
+
+            is WorkbookFileWriter.Result.Failed -> {
+                // The VFS stores the content before the disk write, so this failure can leave a
+                // stale cached copy behind. There is no public API to drop it: reopening the file
+                // offers the "Try to repair" action, and a successful save replaces the copy.
+                LOG.warn("XLS editor save failed for ${file.path}", result.error)
+                showEditError(result.error)
+                false
+            }
         }
     }
 
@@ -1285,21 +1283,13 @@ class XlsEditorPanel(
     }
 
     /**
-     * True when the OS refuses to open [file] for writing, e.g. because Excel or LibreOffice has
-     * it open or the file is write-protected. Opening without TRUNCATE_EXISTING does not change
-     * the file and turns a doomed [VirtualFile.setBinaryContent] - which leaves the VFS with a
-     * half-applied content write - into a plain "cannot save" message.
+     * Reloads the workbook after it was rewritten outside this editor (for example by a revert
+     * in the diff viewer). The caller guarantees that there are no unsaved changes.
      */
-    private fun isWriteDenied(): Boolean {
-        if (!file.isValid || !file.isInLocalFileSystem) return false
-        val path = runCatching { file.toNioPath() }.getOrNull() ?: return false
-        return try {
-            FileChannel.open(path, StandardOpenOption.WRITE).use { }
-            false
-        } catch (e: IOException) {
-            LOG.info("XLS editor: ${file.path} cannot be opened for writing: ${e.message}")
-            true
-        }
+    fun reloadFromDisk() {
+        if (disposed || busy || saving) return
+        grid.cancelEdit()
+        load()
     }
 
     private fun reloadRequested() {
@@ -1532,8 +1522,6 @@ class XlsEditorPanel(
 
         const val MIN_ZOOM = 0.5f
         const val MAX_ZOOM = 3f
-        /** POI rewrites the whole workbook on save, so very large files are opened read-only. */
-        const val MAX_EDITABLE_BYTES = 50L * 1024 * 1024
 
         val ZOOM_LEVELS = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 3f)
     }

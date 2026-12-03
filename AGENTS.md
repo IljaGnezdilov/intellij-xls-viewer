@@ -22,10 +22,15 @@ i.e. 2025.2 through 2026.3 and newer.
   editing `SheetModel` alone.
 - **All saves go through `edit.WorkbookWriter`**: it replays the `EditSession` journal on the
   original bytes with POI. Never write a workbook by serialising `SheetModel`, and never write
-  a file directly to the `VirtualFile` outside `XlsEditorPanel.writeBytes` (write action,
-  read-only check, external-change check).
-- **The diff viewer stays read-only.** `XlsGridComponent.editingEnabled` is false in
-  `XlsDiffPanel`; keep it that way.
+  a file directly to the `VirtualFile` outside `edit.WorkbookFileWriter.write` (write action,
+  read-only check, locked-file probe, external-change check).
+- **The diff grid stays non-editable.** `XlsGridComponent.editingEnabled` is false in
+  `XlsDiffPanel`; keep it that way. Reverting from the diff is a separate context-menu command:
+  it builds a `WorkbookEdit` journal (`diff.DiffRevert`) for the pane that was clicked, writes
+  that pane's local file through `WorkbookFileWriter`, and reloads the diff. It transfers values
+  and the number format only - never fonts, fills, borders, widths, merges or sheets - and
+  formulas are written as their cached value. There is no undo: the file is rewritten at once,
+  so recovery is VCS or Local History.
 - **Saving is lossy by nature**: POI rewrites the workbook. Keep the first-save warning, the
   50 MiB editable limit, formula recalculation and the "reparse after structural edit" pipeline
   intact. Any change that silently alters unrelated workbook parts is a bug.
@@ -120,6 +125,7 @@ model/   XlsDocument, SheetModel, CellModel, CellStyleModel, CellRange,
 edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands and input parsing
          EditSession           current model, journal, undo/redo, dirty state
          WorkbookWriter        POI replay of the journal, row/column shifts, formula recalc
+         WorkbookFileWriter    guarded write of rendered bytes (probe, write action, 50 MiB limit)
          ClipboardBlock        copied cells (values, formula, XF index) + Base64 codec
          TsvCodec              quoted TSV: plain-text clipboard flavor for Excel/LibreOffice
 ui/      GridGeometry          prefix sums + binary search for hit testing
@@ -138,6 +144,7 @@ editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorPanel, XlsEditorState
 diff/    XlsDiffTool, XlsDiffToolRegistrar, XlsDiffViewer, XlsDiffPanel
          SheetDiffer           sheet/row/column alignment, patience diff
          DiffSides             synthetic SheetModel for each pane
+         DiffRevert            revert journals for the diff context menus (values + number format)
          XlsDiffContents       reading diff sides, OLE2/ZIP/LFS validation
          DiffNavigation        change blocks (4-connected cells) + next/previous navigation
          XlsDiffNavigationActions  wrappers for the platform NextDiff/PreviousDiff actions
@@ -162,6 +169,17 @@ Diff flow: `XlsDiffContents` reads both sides (handling LFS pointers and OLE2 ch
 `XlsParser` → `SheetDiffer` aligns sheets/rows/columns → `DiffSides` builds synthetic models →
 `XlsDiffPanel` renders them.
 
+Revert flow (context menu on a cell, row or column header): `XlsDiffPanel` picks the pane that
+was clicked and checks that its side is a writable local file under 50 MiB, that the file has not
+changed since the diff was read (`modificationStamp`) and that no `XlsFileEditor` has unsaved
+edits → `DiffRevert` maps the aligned row/column/cells to physical indexes and returns a
+`WorkbookEdit` journal → `WorkbookWriter.render` on the file's current bytes → validation parse →
+`WorkbookFileWriter.write` → both sides are re-read, the diff is recomputed and the caret moves to
+the nearest remaining change. An added row/column is removed with `DeleteRows`/`DeleteColumns`, a
+deleted one is restored with `InsertRows`/`InsertColumns` plus values (formatting is not
+restored), and a changed row/column is all of its changed cells. Runs are reverted one row/column
+per click; worksheets added or deleted as a whole are out of scope.
+
 ## Version and metadata
 
 `version = "0.7.0"` in `build.gradle.kts` is the **only** place with the version. Everything
@@ -180,10 +198,11 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 153 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
+- 170 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
   (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
   `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
-  containers and mixed `.xls` vs `.xlsx` comparisons.
+  containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a fixture one
+  context-menu action at a time (render, re-parse, re-diff) and asserts the workbooks converge.
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,

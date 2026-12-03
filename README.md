@@ -150,6 +150,27 @@ against an `.xlsx` one) are supported too.
   left-to-right; a run of added or deleted rows/columns counts as one block.
 - The status bar shows the cell value in both workbooks and the change counts.
 
+### Reverting changes
+
+Right-click a cell, row header or column header in the diff to undo that change in the
+workbook of the pane you clicked (usually the working copy on the right):
+
+- **changed cells** — right-click inside a selection; every changed cell of the block
+  gets the value of the other side. Selecting a range reverts the whole block at once.
+- **added row/column** — the line exists only on your side, so the revert deletes it.
+- **deleted row/column** — the line exists only on the other side, so the revert inserts
+  it back with its values.
+- **changed row/column** — all changed cells of that line.
+
+The file is saved immediately (one write per action) and the diff reloads, keeping the
+sheet and moving the caret to the nearest remaining change. Values and the number format
+are transferred; fonts, fills, borders, widths, merged regions and whole worksheets are
+not, and formulas are written as their cached value. A formatting-only difference has
+nothing to revert. There is no undo: restore the file from version control or
+`Local History` if the revert was not wanted. The command is offered only when the pane's
+side is a writable local file (not a VCS revision) under 50 MiB and is not open with
+unsaved edits.
+
 Algorithm: columns are matched by the header row (the most populated row among
 the first ten is used — this survives a merged title above the header), rows —
 by patience diff over the contents of the shared columns; "holes" are matched
@@ -287,10 +308,12 @@ ui/      GridGeometry       prefix sums of heights/widths, binary search for a c
          XlsSheetTabs       sheet tabs with dots and tab colors
          XlsTheme           colors matching the IDE theme, "Excel colors", diff colors
 editor/  XlsFileEditorProvider / XlsFileEditor / XlsEditorPanel
+edit/    WorkbookWriter / WorkbookFileWriter   POI journal replay + guarded file write
 diff/    XlsDiffTool / XlsDiffToolRegistrar   integration with the platform DiffTool API
          XlsDiffViewer / XlsDiffPanel       two panes, synchronized scrolling, tabs
          SheetDiffer                        sheet/row/column alignment, marks
          DiffSides                          synthetic SheetModels for the panes
+         DiffRevert                         revert journals for the context menus
          XlsDiffContents                    reading the diff sides and validating content
 ```
 

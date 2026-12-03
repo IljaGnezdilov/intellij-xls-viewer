@@ -36,6 +36,20 @@ sealed interface WorkbookEdit {
     ) : WorkbookEdit
 
     /**
+     * Writes a numeric value and, when given, the number format it should be displayed with.
+     * Used by the diff revert: a changed cell on the other side may differ only by its number or
+     * date format, and the displayed text (which the diff compares) has to match afterwards.
+     * Only the format is borrowed - font, fill and borders stay those of the target workbook.
+     */
+    data class SetNumber(
+        override val sheetIndex: Int,
+        val row: Int,
+        val col: Int,
+        val value: Double,
+        val format: String? = null,
+    ) : WorkbookEdit
+
+    /**
      * Applies an existing cell style of the same workbook to one cell.
      *
      * [xfIndex] is the XF record index, the same value as [org.cprime.xlsviewer.model.CellModel.styleId].

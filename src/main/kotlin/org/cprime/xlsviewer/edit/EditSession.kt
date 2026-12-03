@@ -529,6 +529,7 @@ class EditSession(
                 edit.col.toLong() + edit.count <= maxCols
             is WorkbookEdit.DeleteColumns -> edit.count > 0 && edit.col in 0..<maxCols
             is WorkbookEdit.SetCellFormat, is WorkbookEdit.ClearFormat, is WorkbookEdit.ClearValues -> false
+            is WorkbookEdit.SetNumber -> false
         }
     }
 
