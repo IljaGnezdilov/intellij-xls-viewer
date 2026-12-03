@@ -231,7 +231,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 222 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
+- 224 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
   (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
   `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
   containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a fixture one
@@ -329,7 +329,11 @@ Only when explicitly asked to release:
     cell at the end of the inserted range (`ensureInsertedColumnsVisible`/`ensureInsertedRowsVisible`).
     The parser either drops it or keeps it as a formatting-only empty cell, but counts it through
     `lastCellNum`/`lastRowNum`, so `colCount`/`rowCount` grow and the scroll range reaches the
-    inserted empty column or row;
+    inserted empty column or row. The marker always goes into the last row/column that already
+    holds a cell, never into the empty record tail: a marker cell in row 65535 turns the whole
+    tail into the sheet extent, and "insert column right" on any column past the last filled one
+    (including the empty columns the viewer shows beyond the data) made the sheet claim 65 536
+    rows. Both helpers therefore compare against `lastRowWithCells`, not `Sheet.lastRowNum`;
   - row shifts move rows up to `WorkbookWriter.lastRowToShift`, not up to `Sheet.lastRowNum`.
     Exporters routinely keep **empty row records** (a record without a single cell) down to the
     last row of the sheet - a 300-row `.xls` then reports row 65536 as its last row - and sheet 1

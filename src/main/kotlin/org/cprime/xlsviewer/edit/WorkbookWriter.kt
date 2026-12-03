@@ -672,21 +672,17 @@ object WorkbookWriter {
         return last
     }
 
-    /** Last row that exists in the sheet, or -1 for an empty sheet. */
-    private fun lastUsedRow(sheet: Sheet): Int {
-        var last = -1
-        for (row in sheet) {
-            if (row.rowNum > last) last = row.rowNum
-        }
-        return last
-    }
-
     /**
      * An insert past the last cell does not shift any data, so the reparsed sheet would keep its
      * old size and the viewer could not scroll to the new column. A single unstyled blank cell
      * extends `lastCellNum` without adding visible content: the parser keeps it at most as an
      * empty formatting-only cell (HSSF's default XF is not index 0), but always counts it when
      * it computes the sheet dimensions.
+     *
+     * The marker goes into the last row that holds a cell, never into the empty record tail an
+     * exporter may keep down to the bottom of the sheet: a cell in row 65535 turns the whole tail
+     * into the sheet extent and the viewer suddenly shows 65 536 rows after "insert column right"
+     * on any column past the last filled one. [ensureInsertedRowsVisible] applies the same rule.
      */
     private fun ensureInsertedColumnsVisible(sheet: Sheet, endCol: Int) {
         val lastKnown = max(
@@ -694,7 +690,7 @@ object WorkbookWriter {
             sheet.mergedRegions.maxOfOrNull { it.lastColumn } ?: -1,
         )
         if (lastKnown >= endCol) return
-        val rowIndex = lastUsedRow(sheet).coerceAtLeast(0)
+        val rowIndex = lastRowWithCells(sheet).coerceAtLeast(0)
         val row = sheet.getRow(rowIndex) ?: sheet.createRow(rowIndex)
         row.createCell(endCol).setBlank()
     }

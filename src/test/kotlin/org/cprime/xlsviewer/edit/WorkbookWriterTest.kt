@@ -263,6 +263,82 @@ class WorkbookWriterTest {
     }
 
     @Test
+    fun `inserts a column into an empty column on a sheet with an empty record tail`() {
+        for (format in Format.values()) {
+            val lastRow = lastRowIndex(format)
+            val source = writeWorkbook(format) { workbook ->
+                val sheet = workbook.createSheet("Data")
+                for (row in 0..2) {
+                    val rowRecord = sheet.createRow(row)
+                    for (col in 0..1) {
+                        rowRecord.createCell(col).setCellValue("r${row}c$col")
+                    }
+                }
+                // Exporters keep such records for rows they never filled: no cell, only a record.
+                for (index in lastRow - 2..lastRow) sheet.createRow(index)
+            }
+            val sourceSheet = WorkbookParser.open(source, Locale.US).sheets.single()
+            assertEquals(3, sourceSheet.usedRows, "the empty tail does not stretch the source")
+
+            // 2 sits right after the data, 3 and 7 are empty columns the viewer shows (12 minimum).
+            for (col in listOf(2, 3, 7)) {
+                val rendered = WorkbookWriter.render(
+                    source,
+                    listOf(WorkbookEdit.InsertColumns(0, col, 1)),
+                    Locale.US,
+                )
+                val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+                for (row in 0..2) {
+                    for (sourceCol in 0..1) {
+                        assertEquals("r${row}c$sourceCol", sheet.cell(row, sourceCol)?.text)
+                    }
+                }
+                assertEquals(3, sheet.usedRows, "column $col must not stretch the sheet downwards")
+                assertEquals(50, sheet.rowCount, "column $col must keep the minimum height")
+                assertEquals(col + 1, sheet.usedCols, "column $col must be part of the sheet")
+                assertEquals(maxOf(12, col + 1), sheet.colCount)
+                val marker = sheet.cell(2, col)
+                assertTrue(marker == null || marker.isEmpty, "marker at column $col must stay invisible: $marker")
+
+                openPoi(format, rendered).use { workbook ->
+                    val poiSheet = workbook.getSheetAt(0)
+                    assertEquals(lastRow, poiSheet.lastRowNum, "the empty tail is not moved")
+                    assertTrue(
+                        poiSheet.physicalNumberOfRows <= 8,
+                        "column $col must not materialise the tail: ${poiSheet.physicalNumberOfRows} rows",
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun `inserts a column into an empty sheet with an empty record tail without stretching it`() {
+        for (format in Format.values()) {
+            val lastRow = lastRowIndex(format)
+            val source = writeWorkbook(format) { workbook ->
+                val sheet = workbook.createSheet("Data")
+                for (index in lastRow - 2..lastRow) sheet.createRow(index)
+            }
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.InsertColumns(0, 2, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals(1, sheet.usedRows, "the marker is the only cell and it sits in the first row")
+            assertEquals(50, sheet.rowCount)
+            assertEquals(3, sheet.usedCols)
+            openPoi(format, rendered).use { workbook ->
+                assertEquals(lastRow, workbook.getSheetAt(0).lastRowNum, "the empty tail is not moved")
+            }
+        }
+    }
+
+    @Test
     fun `inserts a row after the last used row and keeps the sheet tall enough`() {
         for (format in Format.values()) {
             val source = write(format) { _, sheet ->
