@@ -22,6 +22,7 @@ import com.intellij.ui.components.JBTextArea
 import com.intellij.util.ui.JBUI
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.XlsViewerSettings
+import org.cprime.xlsviewer.edit.FileContentWatcher
 import org.cprime.xlsviewer.edit.WorkbookFileWriter
 import org.cprime.xlsviewer.edit.WorkbookWriteNotifier
 import org.cprime.xlsviewer.edit.WorkbookWriter
@@ -146,9 +147,13 @@ class XlsDiffPanel(
     private var disposed = false
     private var reloadScheduled = false
     private var reloadCount = 0
+    private var loadGeneration = 0
     private val writeListener = WorkbookWriteNotifier.Listener { file, origin ->
         onWorkbookWrittenElsewhere(file, origin)
     }
+    private val fileWatcher = FileContentWatcher(
+        listOfNotNull(sideFile(leftContent), sideFile(rightContent)),
+    ) { onFileChangedOnDisk() }
     private val LOG = Logger.getInstance(XlsDiffPanel::class.java)
 
     init {
@@ -173,6 +178,9 @@ class XlsDiffPanel(
 
     /** How many times the diff re-read its sides; lets tests observe an external reload. */
     internal fun reloadCounterForTests(): Int = reloadCount
+
+    /** Changed cells in the current diff; lets tests check what an external reload picked up. */
+    internal fun changedCellsForTests(): Int = workbookDiff?.changedCellCount ?: -1
 
     // ------------------------------------------------------------------ UI
 
@@ -490,6 +498,16 @@ class XlsDiffPanel(
         scheduleReload()
     }
 
+    /**
+     * One of the two files was replaced outside this IDE (a revert in the Local Changes tool
+     * window, a `git checkout`, another tool). Both sides are re-read, like after a write of the
+     * editor; the watcher filters the VFS events of the plugin's own writes.
+     */
+    private fun onFileChangedOnDisk() {
+        if (disposed || reverting) return
+        scheduleReload()
+    }
+
     /** Coalesces several writes into one reload and keeps the current sheet and caret. */
     private fun scheduleReload() {
         if (reloadScheduled || disposed) return
@@ -507,6 +525,7 @@ class XlsDiffPanel(
     // ------------------------------------------------------------------ loading
 
     private fun load(afterRevert: RevertPosition? = null, moveToChange: Boolean = true) {
+        val generation = ++loadGeneration
         if (afterRevert == null) {
             showCard(CARD_LOADING)
             failureSide = SIDE_NONE
@@ -558,7 +577,7 @@ class XlsDiffPanel(
             }
 
             override fun onSuccess() {
-                if (disposed) return
+                if (disposed || generation != loadGeneration) return
                 val leftDocument = left
                 val rightDocument = right
                 val error = failure
@@ -1372,6 +1391,7 @@ class XlsDiffPanel(
         disposed = true
         stopSlowHint()
         WorkbookWriteNotifier.removeListener(writeListener)
+        fileWatcher.dispose()
         leftGrid.onSelectionChanged = null
         rightGrid.onSelectionChanged = null
         tabs.onPopup = null

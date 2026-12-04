@@ -110,8 +110,13 @@ Writable workbooks open with editing enabled:
   and `.xlsx`;
 - `Ctrl+S` / Save All saves the workbook; undo and redo use the IDE keymap
   (`Ctrl+Z` / `Ctrl+Shift+Z`, plus `Ctrl+Y` on Windows/Linux; `⌘Z` / `⇧⌘Z` on
-  macOS). Closing a tab or the project with unsaved changes asks Save / Discard /
-  Cancel.
+  macOS). Closing a tab or the project with unsaved changes follows
+  Settings | Tools | XLS Viewer: save the workbook (default) or discard the
+  changes — no dialog. Unsaved edits mark the tab (and the file in the Project view) as
+  modified, like an edited text file; that mark never writes anything by itself.
+  Nothing else writes the workbook: the IDE's background saves
+  (switching to another window, autosave, a VCS operation) never rewrite it behind
+  your back.
 
 Edits are applied to an in-memory journal. Saving replays the journal on the
 original bytes with Apache POI, so formulas, merged cells, hyperlinks, conditional
@@ -191,10 +196,13 @@ each step and writes the file once, so the row/column coordinates are always the
 the grid currently shows. When both panes are writable files, the tab menu groups the
 items per side.
 
-The viewer and the diff stay in sync: a write from either side reloads the other one. A
-revert is refused while the workbook is open in the viewer with unsaved changes, and a
-failed write leaves both the file and the IDE's cached copy untouched instead of
-producing a damaged document.
+The viewer and the diff stay in sync: a write from either side reloads the other one, and a
+file rewritten outside the IDE — a revert in the Local Changes tool window, `git checkout`,
+another tool — is re-read too. Unsaved edits are never discarded by such a reload: the viewer
+keeps them and the status bar says the file changed on disk, so the next save asks before
+overwriting. A revert is refused while the workbook is open in the viewer with unsaved
+changes, and a failed write leaves both the file and the IDE's cached copy untouched instead
+of producing a damaged document.
 
 The file is saved immediately (one write per action) and the diff reloads, keeping the
 sheet and moving the caret to the nearest remaining change. Values and the number format
@@ -346,6 +354,7 @@ ui/      GridGeometry       prefix sums of heights/widths, binary search for a c
          XlsTheme           colors matching the IDE theme, "Excel colors", diff colors
 editor/  XlsFileEditorProvider / XlsFileEditor / XlsEditorPanel
 edit/    WorkbookWriter / WorkbookFileWriter   POI journal replay + guarded file write
+         FileContentWatcher                 reload after a write made outside the IDE
 diff/    XlsDiffTool / XlsDiffToolRegistrar   integration with the platform DiffTool API
          XlsDiffViewer / XlsDiffPanel       two panes, synchronized scrolling, tabs
          SheetDiffer                        sheet/row/column alignment, marks

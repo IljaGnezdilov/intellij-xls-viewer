@@ -1,11 +1,13 @@
 package org.cprime.xlsviewer.editor
 
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileEditor.FileEditor
 import com.intellij.openapi.fileEditor.FileEditorState
 import com.intellij.openapi.fileEditor.FileEditorStateLevel
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.UserDataHolderBase
+import com.intellij.openapi.vcs.FileStatusManager
 import com.intellij.openapi.vfs.VirtualFile
 import java.beans.PropertyChangeListener
 import java.beans.PropertyChangeSupport
@@ -28,6 +30,7 @@ class XlsFileEditor(
             val previous = modified
             modified = isModified
             listeners.firePropertyChange(FileEditor.getPropModified(), previous, isModified)
+            refreshFileStatus()
         }
     }
 
@@ -48,6 +51,9 @@ class XlsFileEditor(
     override fun isValid(): Boolean = file.isValid
 
     val hasPendingEdit: Boolean get() = panel.hasPendingEdit
+
+    /** The editable view of this editor; used by tests that drive cells directly. */
+    internal fun panelForTests(): XlsEditorPanel = panel
 
     /** Commits the active cell editor, so Save All sees the latest value. */
     fun commitPendingEdit() = panel.commitPendingEdit()
@@ -71,5 +77,21 @@ class XlsFileEditor(
 
     override fun dispose() {
         panel.dispose()
+        // Re-check the status after the editor is really gone: some close paths dispose the editor
+        // before the editor manager drops it from its bookkeeping. Otherwise the cached status of a
+        // closed tab would stay "modified" in the project view.
+        ApplicationManager.getApplication().invokeLater { refreshFileStatus() }
+    }
+
+    /**
+     * Tells the platform that the file status may have changed, i.e. that the tab title has to be
+     * repainted. The blue "modified" title of a tab comes from the file status, not from
+     * [isModified] (see [XlsFileStatusProvider]); without this call the cached status would stay
+     * `NOT_CHANGED` until some unrelated VCS refresh. The manager is not created just to post a
+     * notification.
+     */
+    private fun refreshFileStatus() {
+        if (project.isDisposed) return
+        project.getServiceIfCreated(FileStatusManager::class.java)?.fileStatusChanged(file)
     }
 }

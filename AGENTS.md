@@ -44,6 +44,32 @@ platform diff view for Git and file comparisons. One artifact serves IntelliJ ID
   diff refuses when `WorkbookEditors.withUnsavedChanges` is not empty - that helper searches
   **every open project**, because a diff request does not always carry one. Never write the file
   from a second path: the editor and the diff share one guard, one rollback and one notification.
+  Writes made outside the IDE (a revert in Local Changes, `git checkout`, another tool) are picked
+  up through `edit.FileContentWatcher`: `git4idea` rewrites the file and calls
+  `RefreshQueue.refreshPaths`, which raises an ordinary `VFileContentChangeEvent` - do not filter
+  out refresh events. `WorkbookFileWriter` marks the file via `WorkbookWriteNotifier.beginWrite`
+  for the duration of `setBinaryContent`, because the VFS publishes that event synchronously from
+  inside the write action, before `fire` runs; without the mark every neighbour would parse the
+  same bytes twice (the diff would re-read both sides).
+- **A workbook is written only on an explicit save.** Ctrl+S / the main toolbar "Save All" / File |
+  Save All reach `editor.XlsSaveAllAction`, a delegating wrapper around the platform `SaveAll`
+  action installed from `XlsEditorStartup`; the panel's Save button and the close prompts write
+  too. Nothing else may write. `FileDocumentManagerListener.beforeAllDocumentsSaving` also fires
+  for background saves: `SaveAndSyncHandlerImpl` calls `saveAllDocuments(false)` when the IDE frame
+  is deactivated ("Save files on frame deactivation" is on by default) and when the IDE is idle,
+  and VCS operations and run configurations call it as well; `saveAllDocuments` never tells its
+  listeners whether the save was explicit. Writing from that callback (the removed
+  `XlsSaveListener`) silently rewrote a workbook the user had not saved.
+- **Closing a tab or a project applies one setting.** `XlsViewerSettings.closeAction` (SAVE by
+  default, DISCARD optional, Settings | Tools | XLS Viewer, `XlsViewerConfigurable`) is applied by
+  `editor.XlsClosePolicy` from three places: `XlsFilePreCloseCheck`, the project-close veto and
+  `XlsClosePrompt`. The platform asks plugins in two ways - `closeFileWithChecks` (the tab's close
+  button and `Ctrl+F4`) runs `VirtualFilePreCloseCheck` and can cancel the close, while a middle
+  click, `Alt+click` "close others", dragging the tab out and `closeAllFiles` go through
+  `FileEditorManagerImpl.closeFile(..., runChecks = false)` and only publish `beforeFileClosed`,
+  after which the tab is removed regardless of the listener. Never add a Cancel option to the
+  latter: it cannot be honoured. The background-save rule above is unchanged - this setting is
+  about an explicit close only.
 - **No internal platform API.** `verifyPlugin` fails on `INTERNAL_API_USAGES`, and the
   Marketplace review rejects such builds. The diff tool is registered programmatically by
   `XlsDiffToolRegistrar`; do not reintroduce `com.intellij.diff.impl.DiffToolSubstitutor`
@@ -93,6 +119,15 @@ platform diff view for Git and file comparisons. One artifact serves IntelliJ ID
     right-click selects the sheet and then opens the menu, as in Excel. The diff sets
     `editingEnabled = false`, which hides the `+` tab and disables renaming but keeps the
     callback-driven revert menu.
+  - a workbook with unsaved edits marks its tab as modified (blue title) and the file in the
+    Project view, without writing anything: `editor.XlsFileStatusProvider` (extension point
+    `com.intellij.vcs.fileStatusProvider`) answers `FileStatus.MODIFIED` while an `XlsFileEditor`
+    of that file is modified, and `XlsFileEditor` calls `FileStatusManager.fileStatusChanged` on
+    every dirty-state change and after dispose. The tab color is taken from the file status, never
+    from `FileEditor.isModified()` (that one only drives the legacy asterisk), so a provider is the
+    only public way to mark a journal-based editor. The provider must return `null`, not
+    `FileStatus.NOT_CHANGED`, for a clean workbook - `NOT_CHANGED` would hide the VCS status of
+    every `.xls`/`.xlsx` file.
 
 ## Environment
 
@@ -146,6 +181,8 @@ edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands and in
          SheetNames            Excel worksheet-name rules shared by the UI and the writer
          WorkbookFileWriter    guarded write of rendered bytes (probe, VFS rollback, 50 MiB
                                limit) + WorkbookWriteNotifier for the other open views
+         FileContentWatcher    VFS content events of the workbook files that were written outside
+                               the IDE (VCS revert, checkout, external tools)
          ClipboardBlock        copied cells (values, formula, XF index) + Base64 codec
          TsvCodec              quoted TSV: plain-text clipboard flavor for Excel/LibreOffice
 ui/      GridGeometry          prefix sums + binary search for hit testing
@@ -160,7 +197,11 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsKeyBindings        undo/redo/copy/paste strokes from the IDE keymap, macOS-aware
          XlsTheme              IDE-theme colors, "Excel colors", diff colors
 editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorPanel, XlsEditorState
-         XlsSaveListener       Save All hook; XlsEditorLifecycle: pre-close/project-close prompts
+         XlsFileStatusProvider  modified file status for the tab and the project view (no writing)
+         XlsSaveAllAction      Save All wrapper: saves workbooks, then delegates to the platform
+         XlsClosePolicy        applies Settings | Tools | XLS Viewer on a tab or project close
+         XlsClosePrompt        applies the same policy to closes that skip the pre-close check
+         XlsEditorLifecycle    pre-close check and project-close veto
          WorkbookEditors       workbook editors of one file across every open project
 diff/    XlsDiffTool, XlsDiffToolRegistrar, XlsDiffViewer, XlsDiffPanel
          SheetDiffer           sheet pairing by name/position/similarity, row/column alignment,
@@ -171,7 +212,7 @@ diff/    XlsDiffTool, XlsDiffToolRegistrar, XlsDiffViewer, XlsDiffPanel
          XlsDiffContents       reading diff sides, OLE2/ZIP/LFS validation
          DiffNavigation        change blocks (4-connected cells) + next/previous navigation
          XlsDiffNavigationActions  wrappers for the platform NextDiff/PreviousDiff actions
-XlsViewerSettings, XlsViewerBundle (messages + _ru bundle)
+XlsViewerSettings, XlsViewerConfigurable (Settings | Tools | XLS Viewer), XlsViewerBundle (messages + _ru bundle)
 ```
 
 The grid is owner-drawn on purpose: merged cells, frozen panes and per-side borders cannot be
@@ -231,15 +272,20 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 224 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
+- 243 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
   (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
   `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
   containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a fixture one
   context-menu action at a time (render, re-parse, re-diff) and asserts the workbooks converge;
   `SheetEditTest` covers sheet create/rename/delete in both containers and their undo/redo;
   `XlsSheetTabsTest` drives the tab strip with synthetic mouse events;
-  `WorkbookFileWriterTest` checks the lock, the notification between two editors and the
-  conflict state of a modified editor.
+  `WorkbookFileWriterTest` checks the lock, the notification between two editors, the conflict
+  state of a modified editor and the reload after a write made outside the IDE (a plain
+  `setBinaryContent` without the notifier, which is what a VCS revert does); the same external
+  write is covered for the diff in `XlsDiffRevertTest`; `XlsSaveAllActionTest` proves that the
+  platform's background save does not write a workbook and that Save All does; `XlsClosePolicyTest`
+  covers SAVE/DISCARD on close, `XlsFileStatusTest` the modified tab status, and
+  `XlsViewerConfigurableTest` the settings page.
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
@@ -284,7 +330,13 @@ Only when explicitly asked to release:
   (the Windows keymap undoes with `Alt+Backspace`, while Backspace clears the selection), and
   `Ctrl+Y` is never added on macOS (`⌘Y` is QuickImplementations). Navigation keys
   (`Ctrl+Home/End`, `Ctrl+PgUp/PgDn`) stay on Control, as in Excel for Mac.
-- `buildSearchableOptions` is disabled on purpose; do not re-enable it.
+- `buildSearchableOptions` is disabled on purpose; do not re-enable it. It is switched off twice:
+  `intellijPlatform { buildSearchableOptions.set(false) }` and `matching { it.name ==
+  "buildSearchableOptions" }.configureEach { enabled = false }`. The extension flag is the one that
+  matters for the task graph: the Gradle plugin derives "searchable options are needed" from
+  `plugin.xml` (any `applicationConfigurable`/`projectConfigurable` turns it on) and then runs
+  `prepareJarSearchableOptions`, whose `@InputDirectory` is the output of the disabled task - the
+  build failed with "inputDirectory ... doesn't exist" as soon as the settings page was added.
 - `kotlin.stdlib.default.dependency=false` — the Kotlin stdlib ships with the platform; never
   bundle a second copy.
 - `idea-version since-build="252"` is set explicitly. Removing it would default to the major of

@@ -6,10 +6,12 @@ import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.XlsViewerSettings
 import org.cprime.xlsviewer.editor.XlsEditorPanel
 import org.cprime.xlsviewer.tools.createFormattingSample
+import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 
 /**
@@ -79,6 +81,7 @@ class WorkbookFileWriterTest : BasePlatformTestCase() {
             awaitSession(first)
             awaitSession(second)
             XlsViewerSettings.getInstance().state.warnedAboutRewrite = true
+            val loadsBeforeSave = second.loadCountForTests()
 
             assertTrue(first.editCellForTests(0, 0, "changed by the first panel"))
             assertTrue(first.saveBlocking())
@@ -93,9 +96,64 @@ class WorkbookFileWriterTest : BasePlatformTestCase() {
                 null,
             )
             assertFalse("the reloaded panel must not look modified", second.isModified)
+            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            assertEquals(
+                "the write must reload the neighbour once, not twice",
+                loadsBeforeSave + 1,
+                second.loadCountForTests(),
+            )
         } finally {
             first.dispose()
             second.dispose()
+        }
+    }
+
+    fun testWriteOutsideTheIdeReloadsTheViewer() {
+        val file = writeSample("external.xls")
+        val panel = XlsEditorPanel(project, file)
+        try {
+            awaitSession(panel)
+            val loadsBeforeWrite = panel.loadCountForTests()
+
+            // What a revert in Local Changes does: `git checkout` and a VFS refresh, no notification.
+            writeOutsideTheIde(file, workbookBytes("reverted outside the IDE"))
+
+            PlatformTestUtil.waitWithEventsDispatching(
+                { "the viewer did not re-read a file changed outside the IDE" },
+                {
+                    panel.currentSessionForTests()?.document?.sheets?.firstOrNull()?.cell(0, 0)?.text ==
+                        "reverted outside the IDE"
+                },
+                30,
+                null,
+            )
+            assertFalse("the reloaded panel must not look modified", panel.isModified)
+            assertEquals(loadsBeforeWrite + 1, panel.loadCountForTests())
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testAnEditorWithUnsavedChangesKeepsThemWhenTheFileChangesOutsideTheIde() {
+        val file = writeSample("external-modified.xls")
+        val panel = XlsEditorPanel(project, file)
+        try {
+            awaitSession(panel)
+            assertTrue(panel.editCellForTests(0, 0, "still editing"))
+            val loadsBeforeWrite = panel.loadCountForTests()
+
+            writeOutsideTheIde(file, workbookBytes("reverted outside the IDE"))
+
+            PlatformTestUtil.waitWithEventsDispatching(
+                { "the conflict did not appear in the status bar" },
+                { panel.statusTextForTests().contains(XlsViewerBundle.message("status.modified.external")) },
+                30,
+                null,
+            )
+            assertTrue("the unsaved edit must survive", panel.isModified)
+            assertEquals("the editor must not reload behind the user", loadsBeforeWrite, panel.loadCountForTests())
+        } finally {
+            panel.dispose()
         }
     }
 
@@ -125,6 +183,25 @@ class WorkbookFileWriterTest : BasePlatformTestCase() {
             file.setBinaryContent(createFormattingSample())
         }
         return file
+    }
+
+    /** A plain VFS write: no [WorkbookFileWriter], no [WorkbookWriteNotifier] — like a VCS revert. */
+    private fun writeOutsideTheIde(file: VirtualFile, bytes: ByteArray) {
+        ApplicationManager.getApplication().runWriteAction {
+            file.setBinaryContent(bytes)
+        }
+    }
+
+    private fun workbookBytes(text: String): ByteArray {
+        val workbook = HSSFWorkbook()
+        try {
+            workbook.createSheet("Data").createRow(0).createCell(0).setCellValue(text)
+            val buffer = ByteArrayOutputStream()
+            workbook.write(buffer)
+            return buffer.toByteArray()
+        } finally {
+            workbook.close()
+        }
     }
 
     private fun awaitSession(panel: XlsEditorPanel) {

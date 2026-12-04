@@ -87,6 +87,14 @@ java {
 }
 
 intellijPlatform {
+    // The plugin has a settings page, so the Gradle plugin derives "searchable options are needed"
+    // from `plugin.xml` and arms `buildSearchableOptions` plus the jar tasks. The index is not worth
+    // a headless IDE run in this project (see AGENTS.md), and turning the feature off at the
+    // extension level also skips `prepareJarSearchableOptions`, which otherwise fails on its
+    // `@InputDirectory` - the output of the disabled task - as soon as `plugin.xml` has a
+    // configurable.
+    buildSearchableOptions.set(false)
+
     pluginConfiguration {
         id = "org.cprime.xlsviewer"
         name = "XLS Viewer"

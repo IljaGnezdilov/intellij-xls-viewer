@@ -28,4 +28,16 @@ internal object WorkbookEditors {
     /** Editors that would lose something if the file were rewritten right now. */
     fun withUnsavedChanges(file: VirtualFile): List<XlsFileEditor> =
         all(file).filter { it.isModified() || it.hasPendingEdit }
+
+    /** Every workbook editor of every open project; Save All saves all of them. */
+    fun allOpen(): List<XlsFileEditor> {
+        val result = ArrayList<XlsFileEditor>()
+        for (project in ProjectManager.getInstance().openProjects) {
+            if (project.isDisposed) continue
+            for (editor in FileEditorManager.getInstance(project).allEditors) {
+                if (editor is XlsFileEditor) result += editor
+            }
+        }
+        return result
+    }
 }

@@ -6,6 +6,18 @@ import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.service
 
 /**
+ * What closing a tab or a project does with a workbook that has unsaved changes. Background saves
+ * of the IDE never write a workbook, whatever is selected here.
+ */
+enum class CloseAction {
+    /** Write the workbook to disk. */
+    SAVE,
+
+    /** Drop the changes; the file on disk stays as it is. */
+    DISCARD,
+}
+
+/**
  * Application level settings: view options and the last viewed position per file.
  */
 @State(name = "XlsViewerSettings", storages = [Storage("xlsViewer.xml")])
@@ -19,6 +31,8 @@ class XlsViewerSettings : PersistentStateComponent<XlsViewerSettings.State> {
         var showEmptyChanges: Boolean = false
         /** Set after the user has acknowledged that saving rewrites the workbook with POI. */
         var warnedAboutRewrite: Boolean = false
+        /** Applied when a tab or a project with unsaved changes is closed. */
+        var closeAction: CloseAction = CloseAction.SAVE
         var files: MutableList<FileState> = mutableListOf()
     }
 

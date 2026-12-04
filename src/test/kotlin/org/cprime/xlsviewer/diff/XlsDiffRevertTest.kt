@@ -96,9 +96,44 @@ class XlsDiffRevertTest : BasePlatformTestCase() {
                 30,
                 null,
             )
+            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            assertEquals(
+                "the save must reload the diff once, not twice",
+                before + 1,
+                diff.reloadCounterForTests(),
+            )
         } finally {
             editor.dispose()
             diff.dispose()
+        }
+    }
+
+    fun testWriteOutsideTheIdeReloadsTheOpenDiff() {
+        val (oldBytes, newBytes) = createCellChangePair()
+        val left = writeWorkbook("external-before.xls", oldBytes)
+        val right = writeWorkbook("external-after.xls", newBytes)
+        val panel = openPanel(left, right)
+        try {
+            awaitLoaded(panel)
+            assertEquals("the pair has exactly one changed cell", 1, panel.changedCellsForTests())
+            val reloads = panel.reloadCounterForTests()
+
+            // What a revert in Local Changes does: the file is rewritten and refreshed, no notification.
+            ApplicationManager.getApplication().runWriteAction {
+                right.setBinaryContent(oldBytes)
+            }
+
+            PlatformTestUtil.waitWithEventsDispatching(
+                { "the diff did not re-read a file changed outside the IDE" },
+                { panel.reloadCounterForTests() > reloads },
+                30,
+                null,
+            )
+            PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
+            assertEquals("the external write reverted the change", 0, panel.changedCellsForTests())
+            assertEquals("one reload per external write", reloads + 1, panel.reloadCounterForTests())
+        } finally {
+            panel.dispose()
         }
     }
 

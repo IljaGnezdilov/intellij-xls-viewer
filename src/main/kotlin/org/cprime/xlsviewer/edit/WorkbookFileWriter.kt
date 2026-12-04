@@ -19,7 +19,9 @@ import java.nio.file.StandardOpenOption
  *   disk, so a failure otherwise leaves the VFS serving the new bytes cut to the old length (the
  *   damaged-document state the "Try to repair" action exists for). The previous content is
  *   restored so a failure leaves both the disk and the VFS unchanged;
- * - every successful write notifies the other views of the file ([WorkbookWriteNotifier]).
+ * - every successful write notifies the other views of the file ([WorkbookWriteNotifier]), and the
+ *   file is marked as being written while the VFS event of that write fires, so
+ *   [FileContentWatcher] does not report it as an external change.
  */
 object WorkbookFileWriter {
 
@@ -62,8 +64,13 @@ object WorkbookFileWriter {
     }
 
     private fun writeNow(file: VirtualFile, bytes: ByteArray, previous: ByteArray?): Result = try {
-        ApplicationManager.getApplication().runWriteAction {
-            file.setBinaryContent(bytes)
+        WorkbookWriteNotifier.beginWrite(file)
+        try {
+            ApplicationManager.getApplication().runWriteAction {
+                file.setBinaryContent(bytes)
+            }
+        } finally {
+            WorkbookWriteNotifier.endWrite(file)
         }
         if (file.length != bytes.size.toLong()) {
             // The VFS stored the content but the disk write did not go through completely.
@@ -85,8 +92,14 @@ object WorkbookFileWriter {
     private fun rollBack(file: VirtualFile, previous: ByteArray?) {
         if (previous == null || !file.isValid) return
         try {
-            ApplicationManager.getApplication().runWriteAction {
-                file.setBinaryContent(previous)
+            // The views already show these bytes; the VFS event of the rollback must not reload them.
+            WorkbookWriteNotifier.beginWrite(file)
+            try {
+                ApplicationManager.getApplication().runWriteAction {
+                    file.setBinaryContent(previous)
+                }
+            } finally {
+                WorkbookWriteNotifier.endWrite(file)
             }
             LOG.info("XLS write rolled back: ${file.path} restored to ${previous.size} B")
         } catch (throwable: Throwable) {

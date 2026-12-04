@@ -31,6 +31,7 @@ import org.cprime.xlsviewer.edit.EditException
 import org.cprime.xlsviewer.edit.EditSession
 import org.cprime.xlsviewer.edit.EditSession.RedoPlan
 import org.cprime.xlsviewer.edit.EditSession.UndoPlan
+import org.cprime.xlsviewer.edit.FileContentWatcher
 import org.cprime.xlsviewer.edit.SheetNames
 import org.cprime.xlsviewer.edit.TsvCodec
 import org.cprime.xlsviewer.edit.WorkbookEdit
@@ -136,6 +137,7 @@ class XlsEditorPanel(
     private val writeListener = WorkbookWriteNotifier.Listener { written, origin ->
         onWorkbookWrittenElsewhere(written, origin)
     }
+    private val fileWatcher = FileContentWatcher(listOf(file)) { onFileChangedOnDisk() }
     private var loadGeneration = 0
     private var zoom = 1f
     private var updatingUi = false
@@ -167,6 +169,9 @@ class XlsEditorPanel(
 
     /** Status bar text, used to check the "changed on disk" conflict marker. */
     internal fun statusTextForTests(): String = statusLabel.text
+
+    /** How many times the panel re-read the file; lets tests observe an external reload. */
+    internal fun loadCountForTests(): Int = loadGeneration
 
     /** Renames without the inline editor; the structural render runs in the background. */
     internal fun renameSheetForTests(index: Int, name: String): Boolean = renameSheet(index, name)
@@ -562,8 +567,14 @@ class XlsEditorPanel(
                 indicator.isIndeterminate = true
                 val bytes = readSourceFromDisk() ?: return
                 try {
-                    ApplicationManager.getApplication().runWriteAction {
-                        file.setBinaryContent(bytes)
+                    // This is a VFS write of our own, not an external change.
+                    WorkbookWriteNotifier.beginWrite(file)
+                    try {
+                        ApplicationManager.getApplication().runWriteAction {
+                            file.setBinaryContent(bytes)
+                        }
+                    } finally {
+                        WorkbookWriteNotifier.endWrite(file)
                     }
                     LOG.info("XLS editor: rewrote ${file.path} to repair the cached copy")
                 } catch (throwable: Throwable) {
@@ -825,6 +836,29 @@ class XlsEditorPanel(
             updateStatus()
         } else {
             LOG.info("XLS editor: reloading ${file.path} after an external write")
+            reloadFromDisk()
+        }
+    }
+
+    /**
+     * The file was replaced outside this IDE: a revert in the Local Changes tool window, a
+     * `git checkout` or another tool. The VFS event arrives after the refresh, so the editor
+     * re-reads the new bytes; with unsaved changes the journal is kept and the conflict is shown
+     * in the status bar (the next save asks before overwriting).
+     */
+    private fun onFileChangedOnDisk() {
+        if (disposed) return
+        if (busy || saving) {
+            externalWritePending = true
+            return
+        }
+        if (file.modificationStamp == loadedStamp) return
+        if (isModified) {
+            LOG.info("XLS editor: ${file.path} changed outside the IDE, unsaved changes are kept")
+            externalChangeOnDisk = true
+            updateStatus()
+        } else {
+            LOG.info("XLS editor: reloading ${file.path} after an external change")
             reloadFromDisk()
         }
     }
@@ -1699,6 +1733,7 @@ class XlsEditorPanel(
     override fun dispose() {
         disposed = true
         WorkbookWriteNotifier.removeListener(writeListener)
+        fileWatcher.dispose()
         persist()
         scrollPane.viewport.removeChangeListener(headerSync)
         grid.onSelectionChanged = null
