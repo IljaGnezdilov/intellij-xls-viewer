@@ -256,7 +256,7 @@ which keeps the existing "added + deleted sheet" case apart from a real rename.
 
 ## Version and metadata
 
-`version = "0.7.0"` in `build.gradle.kts` is the **only** place with the version. Everything
+`version = "1.1.0"` in `build.gradle.kts` is the **only** place with the version. Everything
 else derives from it:
 
 - `patchPluginXml` injects `<version>`, `<description>`, `<change-notes>`, vendor and
@@ -302,9 +302,10 @@ Only when explicitly asked to release:
 1. Bump `version`, write `changeNotes` in `build.gradle.kts`.
 2. Release build against 2025.2 (the default command); tests must be green.
 3. `verifyPlugin` against 2025.2, 2026.2 and 2026.3 (configured in `pluginVerification`).
-   Requirements: **Compatible, 0 internal API usages, 0 deprecated API usages**. Two
-   experimental API usages from `VirtualFilePreCloseCheck` are expected: they implement the
-   tab-close Save/Discard/Cancel prompt and are reported by the Verifier.
+   Requirements: **Compatible, 0 internal API usages, 0 deprecated API usages**. Three
+   experimental API usages are expected and reported: two from `VirtualFilePreCloseCheck`
+   (the tab-close Save/Discard prompt) and one reference to `LightEditCompatible` from
+   `XlsSaveAllAction`, which keeps Save All available in Light Edit.
 4. `git tag -a v<version>` and `gh release create v<version> "build/distributions/xls-viewer-<version>.zip" --title ... --notes-file ...`.
 5. Marketplace upload is a browser action on the plugin page (artifact is >5 MiB, so the upload
    needs the OS file dialog). Automated publishing uses

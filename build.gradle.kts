@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "org.cprime"
-version = "1.0.0"
+version = "1.1.0"
 
 /**
  * IDE used to compile against. The release artifact is built against the oldest supported
@@ -130,6 +130,8 @@ intellijPlatform {
               <li>change markers on sheets, rows and columns; changed cells are outlined; added and deleted
               rows and columns are shown as hatched placeholders</li>
               <li>"Only changes" mode collapses unchanged rows and columns and marks skipped ranges with dashed gaps</li>
+              <li>revert a changed cell, row, column or whole worksheet from the context menu, straight
+              into the working copy</li>
               <li><code>Alt+Arrow</code> and <code>F7</code> / <code>Shift+F7</code> navigation between changes</li>
               <li>an <code>.xls</code> revision can be compared with an <code>.xlsx</code> one</li>
             </ul>
@@ -140,27 +142,25 @@ intellijPlatform {
 
         changeNotes = """
             <ul>
-              <li><b>XLS Viewer 1.0</b>: the viewer, the lightweight editor and the workbook diff
-              in one plugin.</li>
-              <li><b>Viewer</b>: <code>.xls</code> and <code>.xlsx</code> with Excel-like fonts,
-              fills, borders, alignment, merged cells, frozen panes, row heights, column widths,
-              number formats, formulas and colored sheet tabs.</li>
-              <li><b>Diff</b>: side-by-side comparison with change markers, "Only changes" mode and
-              navigation; picked up by Show Diff, Compare with Local and Diff in Commit.</li>
-              <li><b>Editing</b>: change cell values, insert and delete rows and columns, copy and
-              paste cells with formatting, undo/redo and save to the same file. Formulas are not
-              edited; saving rewrites the workbook through Apache POI, so unsupported Excel
-              features may be lost.</li>
-              <li><b>Sheets</b>: double-click a tab to rename a worksheet, the <code>+</code> tab
-              adds one, the tab menu renames and deletes. The diff pairs a renamed sheet instead
-              of showing a delete plus an add, and the tab menu reverts a whole worksheet,
-              including its rename and a worksheet deleted in the working copy.</li>
-              <li>The viewer and the diff reload each other after a write; a revert is refused
-              while the workbook has unsaved changes in the viewer, and a failed save no longer
-              leaves a damaged copy of the workbook in the IDE cache.</li>
-              <li>Header buttons now give hover and pressed feedback, icon-only and zoom buttons are
-              square, and the header wraps on narrow editors instead of hiding actions under the
-              sheet picker.</li>
+              <li><b>Revert from the diff</b>: a changed cell, row, column or whole worksheet can be
+              reverted in the working copy from the context menu; an added row, column or sheet is
+              removed, a deleted one is restored.</li>
+              <li><b>Worksheets</b>: rename a sheet by double-clicking its tab, add one with the
+              <code>+</code> tab, delete it from the tab menu. The diff pairs a renamed sheet, shows
+              both names and reverts the rename or the whole worksheet.</li>
+              <li><b>Editing shortcuts</b> come from the IDE keymap (Command on macOS) and navigation
+              stays Excel-like; <code>F7</code> / <code>Shift+F7</code> walk change blocks in the
+              diff.</li>
+              <li><b>Saving is explicit</b>: <code>Ctrl+S</code> / Save All and the Save button write
+              the workbook; closing a tab or the project follows Settings | Tools | XLS Viewer (save
+              or discard). The IDE's background saves never rewrite a workbook.</li>
+              <li><b>Unsaved edits are visible</b>: the tab and the file in the Project view are
+              marked modified, like an edited text file.</li>
+              <li><b>External changes</b>: a workbook rewritten outside the IDE (a revert in Local
+              Changes, <code>git checkout</code>) is re-read; unsaved edits are kept and the next save
+              asks before overwriting.</li>
+              <li>Row and column edits work on sheets that exporters leave with an empty row tail, and
+              an inserted column no longer stretches the sheet to 65 536 rows.</li>
               <li>Requires IntelliJ IDEA 2025.2 or newer.</li>
             </ul>
         """.trimIndent()
