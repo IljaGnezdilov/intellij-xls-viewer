@@ -1,8 +1,8 @@
 package org.cprime.xlsviewer
 
 import com.intellij.openapi.options.SearchableConfigurable
-import com.intellij.ui.SimpleListCellRenderer
 import com.intellij.ui.components.JBLabel
+import com.intellij.ui.dsl.listCellRenderer.textListCellRenderer
 import com.intellij.util.ui.FormBuilder
 import com.intellij.util.ui.UIUtil
 import javax.swing.JComboBox
@@ -33,7 +33,9 @@ class XlsViewerConfigurable : SearchableConfigurable {
         .panel
 
     init {
-        closeAction.renderer = SimpleListCellRenderer.create("") { action ->
+        // `SimpleListCellRenderer.create` is deprecated for removal in 2026.2+; the Kotlin UI DSL
+        // renderer exists since 2025.2 and paints the selection the way the platform does.
+        closeAction.renderer = textListCellRenderer<CloseAction> { action ->
             XlsViewerBundle.message("settings.closeAction.${action.name}")
         }
     }
