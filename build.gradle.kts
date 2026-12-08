@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "org.cprime"
-version = "1.1.0"
+version = "1.2.0"
 
 /**
  * IDE used to compile against. The release artifact is built against the oldest supported
@@ -109,7 +109,9 @@ intellijPlatform {
             row heights, column widths, number formats, theme colors and colored sheet tabs.</p>
             <ul>
               <li>Sheet switching with Excel-like tabs, <code>Ctrl+PgUp</code> / <code>Ctrl+PgDn</code> and hidden sheets</li>
-              <li>Range selection and <code>Ctrl+C</code> (<code>Cmd+C</code> on macOS) as TSV, ready to paste into Excel</li>
+              <li>copy a range with its formatting into another workbook or into Excel, LibreOffice and
+              Google Sheets and back; <code>Ctrl+Shift+V</code> pastes values only, <code>Ctrl+Alt+V</code>
+              formatting only</li>
               <li>Zoom 50-300%, gridlines toggle, IDE theme aware colors</li>
               <li>Formula results are shown, the formula itself is available in a tooltip</li>
             </ul>
@@ -142,25 +144,21 @@ intellijPlatform {
 
         changeNotes = """
             <ul>
-              <li><b>Revert from the diff</b>: a changed cell, row, column or whole worksheet can be
-              reverted in the working copy from the context menu; an added row, column or sheet is
-              removed, a deleted one is restored.</li>
-              <li><b>Worksheets</b>: rename a sheet by double-clicking its tab, add one with the
-              <code>+</code> tab, delete it from the tab menu. The diff pairs a renamed sheet, shows
-              both names and reverts the rename or the whole worksheet.</li>
-              <li><b>Editing shortcuts</b> come from the IDE keymap (Command on macOS) and navigation
-              stays Excel-like; <code>F7</code> / <code>Shift+F7</code> walk change blocks in the
-              diff.</li>
-              <li><b>Saving is explicit</b>: <code>Ctrl+S</code> / Save All and the Save button write
-              the workbook; closing a tab or the project follows Settings | Tools | XLS Viewer (save
-              or discard). The IDE's background saves never rewrite a workbook.</li>
-              <li><b>Unsaved edits are visible</b>: the tab and the file in the Project view are
-              marked modified, like an edited text file.</li>
-              <li><b>External changes</b>: a workbook rewritten outside the IDE (a revert in Local
-              Changes, <code>git checkout</code>) is re-read; unsaved edits are kept and the next save
-              asks before overwriting.</li>
-              <li>Row and column edits work on sheets that exporters leave with an empty row tail, and
-              an inserted column no longer stretches the sheet to 65 536 rows.</li>
+              <li><b>Formatting now travels between workbooks</b>: a copied block keeps its font,
+              fill, borders, alignment and number format wherever it is pasted - into another
+              workbook open in the IDE, from the diff, or through Excel, LibreOffice and Google
+              Sheets and back.</li>
+              <li><b>Paste values only</b> (<code>Ctrl+Shift+V</code>, <code>&#8984;&#8679;V</code> on
+              macOS) keeps the target formatting; <b>paste formatting only</b>
+              (<code>Ctrl+Alt+V</code>, <code>&#8984;&#8997;V</code>) keeps the target values. Both are
+              in the context menu and follow the paste shortcut of the active keymap.</li>
+              <li><b>Optional RTF on the clipboard</b> (Settings | Tools | XLS Viewer, off by
+              default) adds a Rich Text Format table, the only way to carry cell borders and exact
+              font sizes into LibreOffice and Excel - those applications guess number formats from
+              the displayed text, so a currency may arrive as text.</li>
+              <li>LibreOffice's HTML dialect is written and read, its style block is honoured even
+              when Google Sheets puts it into the body, and a value with a decimal comma or a date
+              keeps its type and format.</li>
               <li>Requires IntelliJ IDEA 2025.2 or newer.</li>
             </ul>
         """.trimIndent()

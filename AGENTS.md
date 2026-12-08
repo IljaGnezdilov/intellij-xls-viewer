@@ -291,7 +291,7 @@ which keeps the existing "added + deleted sheet" case apart from a real rename.
 
 ## Version and metadata
 
-`version = "1.1.0"` in `build.gradle.kts` is the **only** place with the version. Everything
+`version = "1.2.0"` in `build.gradle.kts` is the **only** place with the version. Everything
 else derives from it:
 
 - `patchPluginXml` injects `<version>`, `<description>`, `<change-notes>`, vendor and
