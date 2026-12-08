@@ -94,9 +94,28 @@ class GridRenderTest {
         assertNotNull(tabs.addTabBoundsForTests(), "the + tab must be laid out")
     }
 
-    private fun render(sheet: org.cprime.xlsviewer.model.SheetModel, scrollY: Int): BufferedImage {
+    @Test
+    fun `renders the spare trailing row and column of an editable sheet`() {
+        val document = WorkbookParser.open(createFormattingSample(), Locale.US)
+        val raw = document.sheets.first()
+        val sheet = raw.padded(document.maxRows, document.maxCols)
+        assertTrue(sheet.hasTrailingBlankRow)
+        assertTrue(sheet.hasTrailingBlankCol)
+        val image = render(sheet, scrollY = 0, spareTail = true, scrollToEnd = true, width = 1450)
+        writeImage("spare-tail", image)
+        assertTrue(distinctColors(image) > 12, "unexpectedly flat rendering")
+    }
+
+    private fun render(
+        sheet: org.cprime.xlsviewer.model.SheetModel,
+        scrollY: Int,
+        spareTail: Boolean = false,
+        scrollToEnd: Boolean = false,
+        width: Int = WIDTH,
+    ): BufferedImage {
         val grid = XlsGridComponent()
         grid.setTheme(XlsTheme.current(false))
+        grid.spareTail = spareTail
         grid.setSheet(sheet, 1f)
 
         val rowHeader = XlsRowHeader(grid)
@@ -117,12 +136,20 @@ class GridRenderTest {
         root.add(scroll, BorderLayout.CENTER)
         root.add(tabs, BorderLayout.SOUTH)
         root.background = Color.WHITE
-        root.setSize(WIDTH, HEIGHT)
+        root.setSize(width, HEIGHT)
         layoutTree(root)
-        scroll.viewport.viewPosition = java.awt.Point(0, scrollY)
+        if (scrollToEnd) {
+            val preferred = grid.preferredSize
+            scroll.viewport.viewPosition = java.awt.Point(
+                (preferred.width - scroll.viewport.width).coerceAtLeast(0),
+                (preferred.height - scroll.viewport.height).coerceAtLeast(0),
+            )
+        } else {
+            scroll.viewport.viewPosition = java.awt.Point(0, scrollY)
+        }
         layoutTree(root)
 
-        val image = BufferedImage(WIDTH, HEIGHT, BufferedImage.TYPE_INT_RGB)
+        val image = BufferedImage(width, HEIGHT, BufferedImage.TYPE_INT_RGB)
         val graphics = image.createGraphics()
         try {
             root.paint(graphics)

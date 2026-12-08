@@ -18,9 +18,14 @@ platform diff view for Git and file comparisons. One artifact serves IntelliJ ID
   insert/delete rows and columns, copy/paste of cell values *and* cell formatting inside one
   workbook, "clear formatting" / "clear contents" over a selection, and worksheet management
   (create, rename, delete). Formatting cannot be *changed* (no font/fill/border editors) and
-  formulas cannot be entered. Any further extension must go through the journal/save design
-  below, not by editing `SheetModel` alone: sheet operations are journal commands replayed by
-  POI and re-parsed, exactly like row and column edits.
+  formulas cannot be entered. An editable sheet always carries one empty **spare row and
+  column** at the end (`EditSession(spareTail = true)`, `SheetModel.padded`): typing into it or
+  pasting there records a plain `SetCell` and grows the model, so extending a sheet must never go
+  through `InsertRows`/`InsertColumns` - that is the cheap path by design. The spare tail is a
+  model artifact of the editor only: the parser, the diff and read-only views keep the exact
+  extent of the file. Any further extension must go through the journal/save design below, not
+  by editing `SheetModel` alone: sheet operations are journal commands replayed by POI and
+  re-parsed, exactly like row and column edits.
 - **All saves go through `edit.WorkbookWriter`**: it replays the `EditSession` journal on the
   original bytes with POI. Never write a workbook by serialising `SheetModel`, and never write
   a file directly to the `VirtualFile` outside `edit.WorkbookFileWriter.write` (write action,
@@ -85,6 +90,11 @@ platform diff view for Git and file comparisons. One artifact serves IntelliJ ID
   without raising the supported IDE range breaks 2025.2 at runtime with `NoSuchMethodError`.
 - UI invariants that were fixed deliberately:
   - the selection frame is a clean rectangle drawn only inside the selected block;
+  - row and column headers are drawn in a bold label font (`XlsGridComponent.headerFont()`), and
+    the virtual spare row/column shows a centered accent "+" instead of its number/letter
+    (`rowHeaderLabel`/`columnHeaderLabel`). At the container limit the last row/column is real, so
+    the number/letter comes back and the "+" is not drawn. Read-only views and the diff never
+    show the marker;
   - the `▲▼◀▶` navigation pad is one 2×2 block without gaps (50×50, four 25×25 cells);
   - diff markers: yellow = changed, green = added, red = deleted;
   - outlines only on changed cells; added/deleted rows and columns get hatched fill, not outlines;
@@ -272,7 +282,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 243 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
+- 261 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
   (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
   `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
   containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a fixture one
@@ -289,8 +299,8 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
-  `diff-empty-shown`, `sheet-tabs`, `toolbar-states`). These are generated offscreen and are
-  the fastest way to check visuals without launching the IDE.
+  `diff-empty-shown`, `sheet-tabs`, `spare-tail`, `toolbar-states`). These are generated
+  offscreen and are the fastest way to check visuals without launching the IDE.
 - Public screenshots for the README are `docs/viewer.png` and `docs/diff.png` and are tracked.
   `docs/marketplace/` (raw shots and normalized 1600×800 Marketplace images) is gitignored and
   lives only locally.
@@ -359,6 +369,19 @@ Only when explicitly asked to release:
   `WorkbookParser` intact. Encrypted `.xlsx` is an OLE2 container with `EncryptedPackage`,
   not a ZIP; detect it before reporting "not an Excel file".
 - Editing pitfalls:
+  - the editor model keeps one empty spare row and column beyond the parsed extent and the
+    content (`EditSession(spareTail = true)` -> `XlsDocument.padded()`): writing into them is an
+    ordinary `SetCell`, and `SheetModel.padded` derives the extent from `usedRows`/`usedCols` plus
+    the parsed base (`extraRows`/`extraCols` record what the editor appended), so a value typed
+    into the spare row grows the sheet and clearing or undoing it shrinks the sheet back. Never
+    turn that into an `InsertRows`/`InsertColumns` journal entry: the whole point is to avoid the
+    render. `EditSession.assign` re-applies the invariant after every document replacement
+    (reparse, undo/redo, save), every copy of a sheet must carry `extraRows`/`extraCols`,
+    `XlsEditorPanel.refreshSheet` has to rebuild the grid geometry when the size changed, and
+    `EditSession.applyPaste`/`applyValues` call `SheetModel.extendedTo` so a block is clipped by
+    the container limit, not by the visible extent. `XlsGridComponent.spareTail` only drives the
+    "+" header marker and the disabled insert/delete entries on the spare row/column; the diff
+    and read-only workbooks leave it off;
   - cell edits update `SheetModel` immediately; structural edits must be rendered by
     `WorkbookWriter` and re-parsed through `WorkbookParser`, otherwise merged ranges, formulas
     and column widths drift from the saved file;

@@ -101,6 +101,17 @@ Writable workbooks open with editing enabled:
   like Excel);
 - right-click a row or column header (or the grid) to insert a row above/below,
   insert a column left/right, or delete the selected rows/columns;
+- an editable sheet always shows one empty row below and one empty column to the
+  right of its extent (while the container limit allows it: 65 536 × 256 for
+  `.xls`, 1 048 576 × 16 384 for `.xlsx`). Typing a value into such a cell, or
+  pasting a block there, turns the row/column into a real one without the
+  "insert row/column" operation, which rewrites the whole workbook; the empty
+  spare row/column then moves one position further. Headers are drawn bold; the
+  spare row and column show a centred "+" in their headers instead of the number
+  and the letter, and keep the plain label when the file is only displayed
+  read-only or in the diff. Clearing the value again or undoing the edit removes
+  the row/column it added. A pasted block larger than the visible area grows the
+  sheet up to the container limit instead of being clipped;
 - double-click a sheet tab to rename the sheet; `Enter` applies the name, `Esc`
   cancels. The `+` tab after the last sheet adds a worksheet, and the tab context
   menu offers "Rename sheet" and "Delete sheet" (with a confirmation; the last

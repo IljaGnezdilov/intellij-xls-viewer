@@ -3,7 +3,9 @@ package org.cprime.xlsviewer.edit
 import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.apache.poi.ss.usermodel.DateUtil
 import org.cprime.xlsviewer.model.CellKind
+import org.cprime.xlsviewer.model.CellModel
 import org.cprime.xlsviewer.model.CellRange
+import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -139,7 +141,7 @@ class EditSessionTest {
     }
 
     @Test
-    fun `a block that does not fit is clipped`() {
+    fun `a block pasted at the end grows the sheet instead of being clipped`() {
         val bytes = buildWorkbook()
         val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
         val sheet = session.document.sheets.single()
@@ -151,12 +153,38 @@ class EditSessionTest {
             ),
         )
 
-        val result = session.applyPaste(0, sheet.rowCount - 1, 0, block, applyFormatting = true)!!
+        val start = sheet.rowCount - 1
+        val result = session.applyPaste(0, start, 0, block, applyFormatting = true)!!
+        assertFalse(result.clipped)
+        assertEquals(start + 1, result.range.endRow)
+        assertEquals(2, result.range.rowCount)
+        val after = session.document.sheets.single()
+        assertEquals("a", after.cell(start, 0)!!.text)
+        assertEquals("d", after.cell(start + 1, 1)!!.text)
+        assertEquals(after.usedRows + 1, after.rowCount, "the sheet ends with one empty spare row")
+        assertTrue(after.hasTrailingBlankRow)
+    }
+
+    @Test
+    fun `a paste is clipped only by the container limit`() {
+        val bytes = buildWorkbook()
+        val parsed = WorkbookParser.open(bytes, Locale.US)
+        val limited = XlsDocument(parsed.sheets, parsed.warnings, parsed.date1904, maxRows = 51, maxCols = 12)
+        val session = EditSession(Locale.US, bytes, limited)
+        val block = ClipboardBlock(
+            session.id,
+            listOf(
+                listOf(ClipboardCell("a", CellKind.TEXT)),
+                listOf(ClipboardCell("b", CellKind.TEXT)),
+                listOf(ClipboardCell("c", CellKind.TEXT)),
+            ),
+        )
+
+        val result = session.applyPaste(0, 50, 0, block, applyFormatting = true)!!
         assertTrue(result.clipped)
-        assertEquals(sheet.rowCount - 1, result.range.endRow)
         assertEquals(1, result.range.rowCount)
-        assertEquals("a", session.document.sheets.single().cell(sheet.rowCount - 1, 0)!!.text)
-        assertEquals(null, session.document.sheets.single().cell(sheet.rowCount, 0))
+        assertEquals("a", session.document.sheets.single().cell(50, 0)!!.text)
+        assertEquals(51, session.document.sheets.single().rowCount, "the limit is not exceeded")
     }
 
     @Test
@@ -279,10 +307,168 @@ class EditSessionTest {
         assertNull(session.document.sheets.single().cell(1, 1))
     }
 
+    @Test
+    fun `writing into the spare row adds a real row and moves the spare one down`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val before = session.document.sheets.single()
+        val row = before.rowCount - 1
+        assertTrue(before.hasTrailingBlankRow)
+        assertNull(before.cell(row, 0))
+
+        session.applyCell(0, row, 0, CellValue.Text("added"))
+
+        val after = session.document.sheets.single()
+        assertEquals("added", after.cell(row, 0)!!.text)
+        assertEquals(before.rowCount + 1, after.rowCount, "the sheet grew by one row")
+        assertEquals(after.rowCount - 1, after.usedRows, "the new row is part of the used range")
+        assertTrue(after.hasTrailingBlankRow, "the spare row moved one position down")
+    }
+
+    @Test
+    fun `writing into the spare column adds a real column and moves the spare one right`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val before = session.document.sheets.single()
+        val col = before.colCount - 1
+        assertTrue(before.hasTrailingBlankCol)
+
+        session.applyCell(0, 0, col, CellValue.Text("right"))
+
+        val after = session.document.sheets.single()
+        assertEquals("right", after.cell(0, col)!!.text)
+        assertEquals(before.colCount + 1, after.colCount, "the sheet grew by one column")
+        assertTrue(after.hasTrailingBlankCol, "the spare column moved one position right")
+    }
+
+    @Test
+    fun `undoing an edit in the spare row removes the row it added`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val before = session.document.sheets.single()
+        val row = before.rowCount - 1
+        session.applyCell(0, row, 0, CellValue.Text("temporary"))
+        assertEquals(before.rowCount + 1, session.document.sheets.single().rowCount)
+
+        val undo = session.planUndo() as EditSession.UndoPlan.Cell
+        assertTrue(session.commitUndoCell(undo.entry))
+
+        val after = session.document.sheets.single()
+        assertNull(after.cell(row, 0))
+        assertEquals(before.rowCount, after.rowCount, "the row added for the edit is gone again")
+        assertTrue(after.hasTrailingBlankRow)
+        assertFalse(session.isModified)
+    }
+
+    @Test
+    fun `clearing the last value removes the appended row again`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val before = session.document.sheets.single()
+        val row = before.rowCount - 1
+        session.applyCell(0, row, 0, CellValue.Text("temporary"))
+        assertEquals(before.rowCount + 1, session.document.sheets.single().rowCount)
+
+        session.applyCell(0, row, 0, CellValue.Blank)
+
+        assertEquals(before.rowCount, session.document.sheets.single().rowCount)
+        assertTrue(session.document.sheets.single().hasTrailingBlankRow)
+    }
+
+    @Test
+    fun `undoing a paste at the end restores the original extent`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val before = session.document.sheets.single()
+        val block = ClipboardBlock(
+            session.id,
+            listOf(
+                listOf(ClipboardCell("a", CellKind.TEXT), ClipboardCell("b", CellKind.TEXT)),
+                listOf(ClipboardCell("c", CellKind.TEXT), ClipboardCell("d", CellKind.TEXT)),
+            ),
+        )
+        assertTrue(session.applyPaste(0, before.rowCount - 1, 0, block, applyFormatting = true) != null)
+        assertTrue(session.document.sheets.single().rowCount > before.rowCount)
+
+        val undo = session.planUndo() as EditSession.UndoPlan.Block
+        assertTrue(session.commitUndoBlock(undo.entry))
+
+        assertEquals(before.rowCount, session.document.sheets.single().rowCount)
+    }
+
+    @Test
+    fun `a formatted blank cell keeps its row in the extent`() {
+        val sheet = WorkbookParser.open(buildStyledWorkbook(), Locale.US).sheets.single()
+        val row = sheet.rowCount - 1
+        val styled = sheet.cell(0, 0)!!
+        val blank = CellModel(row, 0, CellKind.BLANK, "", styled.styleId)
+
+        val padded = sheet.withCell(row, 0, blank).padded(65_536, 256)
+
+        assertEquals(row + 1, padded.usedRows, "a formatted blank is part of the layout")
+        assertEquals(row + 2, padded.rowCount, "the row stays, one spare row follows it")
+    }
+
+    @Test
+    fun `a session without a spare tail keeps the exact sheet extent`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US), spareTail = false)
+        val before = session.document.sheets.single()
+        val row = before.rowCount - 1
+
+        session.applyCell(0, row, 0, CellValue.Text("last"))
+
+        val after = session.document.sheets.single()
+        assertEquals(before.rowCount, after.rowCount, "nothing was appended")
+        assertEquals(before.colCount, after.colCount)
+    }
+
+    @Test
+    fun `a sheet at the container limit gets no spare row`() {
+        val bytes = buildWorkbook()
+        val parsed = WorkbookParser.open(bytes, Locale.US)
+        val limited = XlsDocument(parsed.sheets, parsed.warnings, parsed.date1904, maxRows = 50, maxCols = 12)
+        val session = EditSession(Locale.US, bytes, limited)
+
+        session.applyCell(0, 49, 0, CellValue.Text("last"))
+
+        val after = session.document.sheets.single()
+        assertEquals(50, after.rowCount)
+        assertEquals(12, after.colCount)
+        assertEquals("last", after.cell(49, 0)!!.text)
+    }
+
+    @Test
+    fun `a sheet filled to its last row gets one empty row on load`() {
+        val bytes = buildFullWorkbook()
+        val parsed = WorkbookParser.open(bytes, Locale.US)
+        val parsedSheet = parsed.sheets.single()
+        assertEquals(50, parsedSheet.rowCount)
+        assertEquals(50, parsedSheet.usedRows)
+
+        val session = EditSession(Locale.US, bytes, parsed)
+
+        val sheet = session.document.sheets.single()
+        assertEquals(51, sheet.rowCount, "the editor appended the spare row")
+        assertEquals(50, sheet.usedRows, "the spare row is not content")
+        assertTrue(sheet.hasTrailingBlankRow)
+        assertFalse(session.isModified, "the spare row is not a journal entry")
+    }
+
     private fun buildWorkbook(): ByteArray = HSSFWorkbook().use { workbook ->
         val sheet = workbook.createSheet("Data")
         sheet.createRow(0).createCell(0).setCellValue(1.0)
         sheet.getRow(0).createCell(1).setCellValue("text")
+        ByteArrayOutputStream().use { output ->
+            workbook.write(output)
+            output.toByteArray()
+        }
+    }
+
+    /** A sheet whose content reaches the last row the parser shows (the minimum is 50). */
+    private fun buildFullWorkbook(): ByteArray = HSSFWorkbook().use { workbook ->
+        val sheet = workbook.createSheet("Data")
+        for (row in 0 until 50) sheet.createRow(row).createCell(0).setCellValue(row.toDouble())
         ByteArrayOutputStream().use { output ->
             workbook.write(output)
             output.toByteArray()

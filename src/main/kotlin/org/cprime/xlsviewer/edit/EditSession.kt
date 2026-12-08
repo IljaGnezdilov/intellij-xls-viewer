@@ -21,6 +21,14 @@ class EditSession(
     val locale: Locale,
     initialBytes: ByteArray,
     initialDocument: XlsDocument,
+    /**
+     * Keeps one empty spare row and column beyond the parsed extent and the content, so the
+     * editor can offer a place to type a new row/column without a structural edit. The editor
+     * turns this on for writable workbooks; parsing, the diff and read-only views keep the exact
+     * file extent. The extent is recomputed after every change, so clearing or undoing the last
+     * value removes the appended row/column again.
+     */
+    private val spareTail: Boolean = true,
 ) {
     /**
      * Identity of the workbook this session edits. Copied cells remember it, so a paste can
@@ -28,11 +36,11 @@ class EditSession(
      */
     val id: String = UUID.randomUUID().toString()
 
-    var document: XlsDocument = initialDocument
+    var document: XlsDocument = initialDocument.withTail()
         private set
 
     private var baseline = initialBytes
-    private var baselineDocument = initialDocument
+    private var baselineDocument = document
     private val journal = ArrayList<WorkbookEdit>()
     private val undoStack = ArrayList<AppliedEdit>()
     private val redoStack = ArrayList<AppliedEdit>()
@@ -47,6 +55,13 @@ class EditSession(
 
     fun journalSnapshot(): List<WorkbookEdit> = journal.toList()
 
+    /** Replaces the document and re-applies the editor's spare-tail invariant. */
+    private fun assign(value: XlsDocument) {
+        document = value.withTail()
+    }
+
+    private fun XlsDocument.withTail(): XlsDocument = if (spareTail) padded() else this
+
     /**
      * Applies a typed value to the model and records it in the journal. Returns the cell that is
      * now displayed, or `null` when the edit was a no-op or outside the sheet.
@@ -59,7 +74,7 @@ class EditSession(
         if (existing == null && updated == null) return null
         if (existing != null && updated != null && sameCell(existing, updated)) return existing
 
-        document = document.replaceSheet(sheetIndex, sheet.withCell(row, col, updated))
+        assign(document.replaceSheet(sheetIndex, sheet.withCell(row, col, updated)))
         val edit = WorkbookEdit.SetCell(sheetIndex, row, col, value)
         journal += edit
         undoStack += AppliedEdit.Cell(edit, existing, updated)
@@ -78,7 +93,13 @@ class EditSession(
         block: ClipboardBlock,
         applyFormatting: Boolean,
     ): PasteResult? {
-        val sheet = sheetAt(sheetIndex) ?: return null
+        val sheet = grownToFit(
+            sheetAt(sheetIndex) ?: return null,
+            targetRow,
+            targetCol,
+            block.rowCount,
+            block.colCount,
+        ) ?: return null
         val range = pastedRange(sheet, targetRow, targetCol, block.rowCount, block.colCount) ?: return null
         val clipped = range.rowCount < block.rowCount || range.colCount < block.colCount
         val changes = ArrayList<BlockChange>()
@@ -124,9 +145,15 @@ class EditSession(
         targetCol: Int,
         values: List<List<CellValue>>,
     ): PasteResult? {
-        val sheet = sheetAt(sheetIndex) ?: return null
         val colCount = values.maxOfOrNull { it.size } ?: 0
         if (values.isEmpty() || colCount == 0) return null
+        val sheet = grownToFit(
+            sheetAt(sheetIndex) ?: return null,
+            targetRow,
+            targetCol,
+            values.size,
+            colCount,
+        ) ?: return null
         val range = pastedRange(sheet, targetRow, targetCol, values.size, colCount) ?: return null
         val clipped = range.rowCount < values.size || range.colCount < colCount
         val changes = ArrayList<BlockChange>()
@@ -240,14 +267,16 @@ class EditSession(
         journal += plan.edit
         undoStack += AppliedEdit.Structural(plan.edit)
         redoStack.clear()
-        document = newDocument
+        assign(newDocument)
     }
 
     fun commitUndoCell(entry: AppliedEdit.Cell): Boolean {
         val sheet = sheetAt(entry.edit.sheetIndex) ?: return false
-        document = document.replaceSheet(
-            entry.edit.sheetIndex,
-            sheet.withCell(entry.edit.row, entry.edit.col, entry.before),
+        assign(
+            document.replaceSheet(
+                entry.edit.sheetIndex,
+                sheet.withCell(entry.edit.row, entry.edit.col, entry.before),
+            ),
         )
         journal.removeLast()
         undoStack.removeLast()
@@ -257,9 +286,11 @@ class EditSession(
 
     fun commitRedoCell(entry: AppliedEdit.Cell): Boolean {
         val sheet = sheetAt(entry.edit.sheetIndex) ?: return false
-        document = document.replaceSheet(
-            entry.edit.sheetIndex,
-            sheet.withCell(entry.edit.row, entry.edit.col, entry.after),
+        assign(
+            document.replaceSheet(
+                entry.edit.sheetIndex,
+                sheet.withCell(entry.edit.row, entry.edit.col, entry.after),
+            ),
         )
         journal += entry.edit
         undoStack += entry
@@ -273,7 +304,7 @@ class EditSession(
         repeat(entry.edits.size) { journal.removeAt(journal.size - 1) }
         undoStack.removeLast()
         redoStack += entry
-        document = document.replaceSheet(entry.sheetIndex, sheet.withCells(blockChanges(entry, before = true)))
+        assign(document.replaceSheet(entry.sheetIndex, sheet.withCells(blockChanges(entry, before = true))))
         return true
     }
 
@@ -282,7 +313,7 @@ class EditSession(
         journal += entry.edits
         undoStack += entry
         redoStack.removeLast()
-        document = document.replaceSheet(entry.sheetIndex, sheet.withCells(blockChanges(entry, before = false)))
+        assign(document.replaceSheet(entry.sheetIndex, sheet.withCells(blockChanges(entry, before = false))))
         return true
     }
 
@@ -290,19 +321,19 @@ class EditSession(
         journal.removeLast()
         undoStack.removeLast()
         redoStack += entry
-        document = newDocument
+        assign(newDocument)
     }
 
     fun commitRedoRender(entry: AppliedEdit.Structural, newDocument: XlsDocument) {
         journal += entry.edit
         undoStack += entry
         redoStack.removeLast()
-        document = newDocument
+        assign(newDocument)
     }
 
     fun commitSave(savedBytes: ByteArray, savedDocument: XlsDocument? = null) {
         baseline = savedBytes
-        if (savedDocument != null) document = savedDocument
+        if (savedDocument != null) assign(savedDocument)
         baselineDocument = document
         journal.clear()
         undoStack.clear()
@@ -311,7 +342,7 @@ class EditSession(
 
     /** Drops all unsaved changes and returns the document that corresponds to the baseline bytes. */
     fun discardChanges(): XlsDocument {
-        document = baselineDocument
+        assign(baselineDocument)
         journal.clear()
         undoStack.clear()
         redoStack.clear()
@@ -322,6 +353,26 @@ class EditSession(
 
     private fun sheetAt(sheetIndex: Int): SheetModel? =
         document.sheets.firstOrNull { it.index == sheetIndex }
+
+    /**
+     * The sheet a paste writes into, extended so the whole block fits (up to the container limit).
+     * A block that starts in the empty spare row/column, or one that is simply taller than the
+     * area the sheet currently shows, grows the sheet instead of being clipped: typing and pasting
+     * are the cheap way to add rows and columns, a structural edit is not.
+     */
+    private fun grownToFit(
+        sheet: SheetModel,
+        targetRow: Int,
+        targetCol: Int,
+        rowCount: Int,
+        colCount: Int,
+    ): SheetModel? {
+        if (targetRow !in 0 until document.maxRows || targetCol !in 0 until document.maxCols) return null
+        if (rowCount <= 0 || colCount <= 0) return null
+        val neededRows = min(targetRow.toLong() + rowCount, document.maxRows.toLong()).toInt()
+        val neededCols = min(targetCol.toLong() + colCount, document.maxCols.toLong()).toInt()
+        return sheet.extendedTo(neededRows, neededCols, document.maxRows, document.maxCols)
+    }
 
     private fun pastedRange(
         sheet: SheetModel,
@@ -351,7 +402,7 @@ class EditSession(
     ) {
         if (changes.isEmpty()) return
         val updated = sheet.withCells(changes.associate { CellRange.keyOf(it.row, it.col) to it.after })
-        document = document.replaceSheet(sheetIndex, updated)
+        assign(document.replaceSheet(sheetIndex, updated))
         journal += edits
         undoStack += AppliedEdit.Block(sheetIndex, edits, changes)
         redoStack.clear()

@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.awt.Font
 import java.awt.event.InputEvent
 import java.awt.event.MouseEvent
 import java.util.Locale
@@ -184,6 +185,37 @@ class GridEditingTest {
         grid.dispatchEvent(
             MouseEvent(grid, MouseEvent.MOUSE_RELEASED, now, 0, x, y, 1, true, MouseEvent.BUTTON3),
         )
+    }
+
+    @Test
+    fun `the spare trailing row and column are marked only for the editor`() {
+        val padded = sheet.padded(65_536, 256)
+        val lastRow = padded.rowCount - 1
+        val lastCol = padded.colCount - 1
+        val grid = XlsGridComponent()
+        grid.setSheet(padded, 1f)
+        assertFalse(grid.isSpareRow(lastRow), "a read-only grid must not mark the last row")
+        assertFalse(grid.isSpareColumn(lastCol))
+        assertEquals((lastRow + 1).toString(), grid.rowHeaderLabel(lastRow))
+        assertEquals(columnName(lastCol), grid.columnHeaderLabel(lastCol))
+
+        grid.spareTail = true
+        assertTrue(grid.isSpareRow(lastRow))
+        assertTrue(grid.isSpareColumn(lastCol))
+        assertEquals("+", grid.rowHeaderLabel(lastRow))
+        assertEquals("+", grid.columnHeaderLabel(lastCol))
+        assertEquals("1", grid.rowHeaderLabel(0))
+        assertEquals("A", grid.columnHeaderLabel(0))
+
+        // At the container limit the last row/column is real, so the marker goes away again.
+        grid.spareTailMaxRows = padded.rowCount
+        grid.spareTailMaxCols = padded.colCount
+        assertFalse(grid.isSpareRow(lastRow))
+        assertFalse(grid.isSpareColumn(lastCol))
+        assertEquals((lastRow + 1).toString(), grid.rowHeaderLabel(lastRow))
+        assertEquals(columnName(lastCol), grid.columnHeaderLabel(lastCol))
+
+        assertEquals(Font.BOLD, grid.headerFont().style and Font.BOLD)
     }
 
     @Test

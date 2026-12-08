@@ -174,6 +174,88 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
         panel.dispose()
     }
 
+    fun testPanelWritesTheSpareRowAndSavesIt() {
+        val panel = loadFormattingPanel("spare-row.xls")
+        val grid = panel.gridForTests()
+        val before = grid.sheet!!
+        val row = before.rowCount - 1
+        assertTrue("the editor must keep a spare row", before.hasTrailingBlankRow)
+
+        assertTrue(panel.editCellForTests(row, 0, "below the data"))
+
+        val grown = grid.sheet!!
+        assertEquals("the spare row moved one position down", before.rowCount + 1, grown.rowCount)
+        assertEquals("below the data", grown.cell(row, 0)?.text)
+        assertTrue(grown.hasTrailingBlankRow)
+
+        XlsViewerSettings.getInstance().state.warnedAboutRewrite = true
+        assertTrue(panel.saveBlocking())
+
+        val saved = WorkbookParser.open(panel.fileForTests().contentsToByteArray(), Locale.US).sheets.first()
+        assertEquals("below the data", saved.cell(row, 0)?.text)
+        assertEquals("the saved sheet ends at the new row", row + 1, saved.usedRows)
+        panel.dispose()
+    }
+
+    fun testPanelPastesIntoTheSpareRow() {
+        val panel = loadFormattingPanel("paste-spare-row.xls")
+        val grid = panel.gridForTests()
+        val before = grid.sheet!!
+        val row = before.rowCount - 1
+        grid.selectCell(row, 0)
+
+        CopyPasteManager.getInstance().setContents(StringSelection("a\tb\r\nc\td"))
+        assertTrue(panel.pasteForTests())
+
+        val after = grid.sheet!!
+        assertEquals("a", after.cell(row, 0)?.text)
+        assertEquals("d", after.cell(row + 1, 1)?.text)
+        assertEquals(CellRange(row, 0, row + 1, 1), grid.selection)
+        assertTrue("the paste must grow the sheet", after.rowCount > before.rowCount)
+        assertTrue("the spare row moved below the pasted block", after.hasTrailingBlankRow)
+        panel.dispose()
+    }
+
+    fun testPanelUndoesTheSpareRowEdit() {
+        val panel = loadFormattingPanel("undo-spare-row.xls")
+        val grid = panel.gridForTests()
+        val before = grid.sheet!!.rowCount
+        assertTrue(panel.editCellForTests(before - 1, 0, "temporary"))
+        assertEquals("the row must be added first", before + 1, grid.sheet!!.rowCount)
+
+        panel.undoForTests()
+
+        assertEquals("undo removes the added row again", before, grid.sheet!!.rowCount)
+        assertTrue(grid.sheet!!.hasTrailingBlankRow)
+        panel.dispose()
+    }
+
+    fun testPanelClearContentsRemovesTheAddedRow() {
+        val panel = loadFormattingPanel("clear-spare-row.xls")
+        val grid = panel.gridForTests()
+        val before = grid.sheet!!.rowCount
+        assertTrue(panel.editCellForTests(before - 1, 0, "temporary"))
+        assertEquals("the row must be added first", before + 1, grid.sheet!!.rowCount)
+
+        grid.selectCell(before - 1, 0)
+        assertTrue(panel.clearContentsForTests())
+
+        assertEquals("clearing the value removes the added row", before, grid.sheet!!.rowCount)
+        panel.dispose()
+    }
+
+    fun testPanelMarksTheSpareRowAndColumn() {
+        val panel = loadFormattingPanel("spare-marker.xls")
+        val grid = panel.gridForTests()
+        val sheet = grid.sheet!!
+
+        assertEquals("+", grid.rowHeaderLabel(sheet.rowCount - 1))
+        assertEquals("+", grid.columnHeaderLabel(sheet.colCount - 1))
+        assertEquals("the panel passes the .xls row limit", 65_536, grid.spareTailMaxRows)
+        assertEquals("the panel passes the .xls column limit", 256, grid.spareTailMaxCols)
+        panel.dispose()
+    }
+
     fun testPanelClearsContentsOverSelection() {
         val panel = loadFormattingPanel("clear-contents.xls")
         val grid = panel.gridForTests()

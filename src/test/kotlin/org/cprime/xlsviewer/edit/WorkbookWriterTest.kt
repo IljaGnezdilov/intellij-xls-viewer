@@ -832,6 +832,25 @@ class WorkbookWriterTest {
         }
     }
 
+    @Test
+    fun `a cell written past the sheet extent becomes a real row and column`() {
+        for (format in Format.values()) {
+            val source = build(format)
+            val parsed = WorkbookParser.open(source, Locale.US).sheets.single()
+            val row = parsed.rowCount
+            val col = parsed.colCount
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetCell(0, row, col, CellValue.Text("appended"))),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals("appended", sheet.cell(row, col)?.text)
+            assertEquals(row + 1, sheet.usedRows)
+            assertEquals(col + 1, sheet.usedCols)
+        }
+    }
+
     private fun build(format: Format): ByteArray = write(format) { workbook, sheet ->
         val header = sheet.createRow(0)
         header.heightInPoints = 30f

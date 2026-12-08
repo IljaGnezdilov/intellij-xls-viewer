@@ -449,6 +449,7 @@ class XlsEditorPanel(
         editSession = null
         document = null
         grid.workbookId = null
+        grid.spareTail = false
         grid.editingEnabled = false
         tabs.editingEnabled = false
         syncModifiedState()
@@ -602,14 +603,20 @@ class XlsEditorPanel(
     private fun onDocumentLoaded(loaded: XlsDocument, bytes: ByteArray) {
         externalChangeOnDisk = false
         externalWritePending = false
-        document = loaded
-        editSession = EditSession(locale, bytes, loaded)
-        grid.workbookId = editSession?.id
-        grid.date1904 = loaded.date1904
         loadedStamp = file.modificationStamp
         val truncated = loaded.warnings.any { it.contains("too large", ignoreCase = true) }
         readOnlyBecauseOfSize = bytes.size > WorkbookFileWriter.MAX_EDITABLE_BYTES || truncated
         readOnly = !canEdit(file) || readOnlyBecauseOfSize
+        // The session keeps one empty spare row and column at the end of every sheet, so a new
+        // row or column can be typed or pasted in place instead of running a structural edit.
+        // Read-only workbooks keep the exact extent of the file.
+        editSession = EditSession(locale, bytes, loaded, spareTail = !readOnly)
+        document = editSession?.document ?: loaded
+        grid.workbookId = editSession?.id
+        grid.date1904 = loaded.date1904
+        grid.spareTail = !readOnly
+        grid.spareTailMaxRows = loaded.maxRows
+        grid.spareTailMaxCols = loaded.maxCols
         grid.editingEnabled = !readOnly
         refreshSheetList()
 
@@ -668,6 +675,7 @@ class XlsEditorPanel(
     private fun resetDocumentAfterFailure() {
         editSession = null
         grid.workbookId = null
+        grid.spareTail = false
         grid.editingEnabled = false
         tabs.editingEnabled = false
         readOnly = true
@@ -1297,7 +1305,11 @@ class XlsEditorPanel(
         val sheet = session.document.sheets.firstOrNull { it.index == index }
             ?: session.document.sheets.firstOrNull()
             ?: return
-        if (!structural) {
+        // A cell written into the spare trailing row/column grows the sheet, so even a plain
+        // value edit can change the geometry and the scroll extent.
+        val shown = grid.sheet
+        val resized = shown == null || shown.rowCount != sheet.rowCount || shown.colCount != sheet.colCount
+        if (!structural && !resized) {
             grid.updateCellValues(sheet)
             updateStatus()
             return
@@ -1461,6 +1473,9 @@ class XlsEditorPanel(
     private fun showRowMenu(row: Int, event: MouseEvent) {
         val sheet = grid.sheet ?: return
         val maxRows = editSession?.document?.maxRows ?: Int.MAX_VALUE
+        // An explicit insert on the empty spare row would only produce the row typing already
+        // creates, at the price of a full workbook rewrite; the same for deleting it.
+        val spare = grid.isSpareRow(row)
         val menu = JPopupMenu()
         addClipboardItems(menu)
         menu.addSeparator()
@@ -1470,13 +1485,13 @@ class XlsEditorPanel(
         val below = menuItem("edit.menu.insertRowBelow") {
             applyStructural(WorkbookEdit.InsertRows(sheet.index, min(row + 1, maxRows - 1), 1))
         }
-        below.isEnabled = editableNow() && row + 1 < maxRows
-        above.isEnabled = editableNow()
+        below.isEnabled = editableNow() && !spare && row + 1 < maxRows
+        above.isEnabled = editableNow() && !spare
         menu.add(above)
         menu.add(below)
         menu.addSeparator()
         val delete = menuItem("edit.menu.deleteRows") { deleteSelectedRows() }
-        delete.isEnabled = editableNow()
+        delete.isEnabled = editableNow() && !spare
         menu.add(delete)
         menu.show(event.component, event.x, event.y)
     }
@@ -1484,6 +1499,7 @@ class XlsEditorPanel(
     private fun showColumnMenu(col: Int, event: MouseEvent) {
         val sheet = grid.sheet ?: return
         val maxCols = editSession?.document?.maxCols ?: Int.MAX_VALUE
+        val spare = grid.isSpareColumn(col)
         val menu = JPopupMenu()
         addClipboardItems(menu)
         menu.addSeparator()
@@ -1493,13 +1509,13 @@ class XlsEditorPanel(
         val right = menuItem("edit.menu.insertColumnRight") {
             applyStructural(WorkbookEdit.InsertColumns(sheet.index, min(col + 1, maxCols - 1), 1))
         }
-        left.isEnabled = editableNow()
-        right.isEnabled = editableNow() && col + 1 < maxCols
+        left.isEnabled = editableNow() && !spare
+        right.isEnabled = editableNow() && !spare && col + 1 < maxCols
         menu.add(left)
         menu.add(right)
         menu.addSeparator()
         val delete = menuItem("edit.menu.deleteColumns") { deleteSelectedColumns() }
-        delete.isEnabled = editableNow()
+        delete.isEnabled = editableNow() && !spare
         menu.add(delete)
         menu.show(event.component, event.x, event.y)
     }
@@ -1508,6 +1524,8 @@ class XlsEditorPanel(
         val sheet = grid.sheet ?: return
         val maxRows = editSession?.document?.maxRows ?: Int.MAX_VALUE
         val maxCols = editSession?.document?.maxCols ?: Int.MAX_VALUE
+        val spareRow = grid.isSpareRow(row)
+        val spareCol = grid.isSpareColumn(col)
         val menu = JPopupMenu()
         val editCell = menuItem("edit.menu.editCell") { grid.beginEdit(row, col) }
         editCell.isEnabled = editableNow()
@@ -1521,12 +1539,15 @@ class XlsEditorPanel(
         val rowBelow = menuItem("edit.menu.insertRowBelow") {
             applyStructural(WorkbookEdit.InsertRows(sheet.index, min(row + 1, maxRows - 1), 1))
         }
-        rowAbove.isEnabled = editableNow()
-        rowBelow.isEnabled = editableNow() && row + 1 < maxRows
+        rowAbove.isEnabled = editableNow() && !spareRow
+        rowBelow.isEnabled = editableNow() && !spareRow && row + 1 < maxRows
         menu.add(rowAbove)
         menu.add(rowBelow)
         val deleteRows = menuItem("edit.menu.deleteRows") { deleteSelectedRows() }
-        deleteRows.isEnabled = editableNow()
+        val selection = grid.selection
+        val onlySpareRow = spareRow && selection.startRow == selection.endRow
+        val onlySpareCol = spareCol && selection.startCol == selection.endCol
+        deleteRows.isEnabled = editableNow() && !onlySpareRow
         menu.add(deleteRows)
         menu.addSeparator()
 
@@ -1536,12 +1557,12 @@ class XlsEditorPanel(
         val colRight = menuItem("edit.menu.insertColumnRight") {
             applyStructural(WorkbookEdit.InsertColumns(sheet.index, min(col + 1, maxCols - 1), 1))
         }
-        colLeft.isEnabled = editableNow()
-        colRight.isEnabled = editableNow() && col + 1 < maxCols
+        colLeft.isEnabled = editableNow() && !spareCol
+        colRight.isEnabled = editableNow() && !spareCol && col + 1 < maxCols
         menu.add(colLeft)
         menu.add(colRight)
         val deleteCols = menuItem("edit.menu.deleteColumns") { deleteSelectedColumns() }
-        deleteCols.isEnabled = editableNow()
+        deleteCols.isEnabled = editableNow() && !onlySpareCol
         menu.add(deleteCols)
         menu.addSeparator()
 

@@ -30,6 +30,14 @@ class SheetModel(
     /** Number of rows that actually contain data, used for the status bar and navigation. */
     val usedRows: Int,
     val usedCols: Int,
+    /**
+     * Empty trailing rows/columns the editor appended to the parsed extent, so a new row/column
+     * can be typed into without a structural edit. Zero for parsed models and the diff. The
+     * extent is recomputed from this base and the content on every change, so clearing a value
+     * or undoing it removes the appended row/column again.
+     */
+    val extraRows: Int = 0,
+    val extraCols: Int = 0,
     /** Diff metadata, only present for synthetic models shown in the diff viewer. */
     val diff: SheetDiffMarks? = null,
 ) {
@@ -79,14 +87,92 @@ class SheetModel(
         return CellRange.single(row, col)
     }
 
+    /**
+     * True when the last displayed row holds nothing at all. The editor keeps such a row at the
+     * end of every editable sheet ([padded]), so a new row can be added by typing into it
+     * instead of inserting one, which would rewrite the whole workbook.
+     */
+    val hasTrailingBlankRow: Boolean get() = rowCount > 0 && rows[rowCount - 1] == null
+
+    /** True when no cell reaches the last displayed column; the column counterpart of [hasTrailingBlankRow]. */
+    val hasTrailingBlankCol: Boolean get() = colCount > 0 && usedCols < colCount
+
+    /**
+     * Returns a copy whose extent is the parsed extent ([extraRows]/[extraCols] below the last
+     * row/column) or the content end, whichever is larger, plus one empty row and column to type
+     * into. Both directions are possible: a value typed into the spare row grows the sheet, and
+     * clearing or undoing it shrinks the sheet back, because the extent is derived from
+     * [usedRows]/[usedCols] and never grows past the container limits.
+     */
+    fun padded(maxRows: Int, maxCols: Int): SheetModel {
+        val baseRows = (rowCount - extraRows).coerceIn(1, maxRows)
+        val baseCols = (colCount - extraCols).coerceIn(1, maxCols)
+        val newRows = minOf(maxOf(baseRows, usedRows + 1), maxRows)
+        val newCols = minOf(maxOf(baseCols, usedCols + 1), maxCols)
+        if (newRows == rowCount && newCols == colCount) return this
+        return resized(newRows, newCols, newRows - baseRows, newCols - baseCols)
+    }
+
+    /**
+     * Returns a copy large enough to cover [rows] x [cols] cells. Never shrinks the sheet and never
+     * exceeds the container limits. Used by a paste whose block does not fit into the area the
+     * sheet currently shows; the added empty rows/columns count as editor padding, so undoing the
+     * paste restores the original extent.
+     */
+    fun extendedTo(rows: Int, cols: Int, maxRows: Int, maxCols: Int): SheetModel {
+        val newRows = maxOf(rowCount, minOf(rows, maxRows))
+        val newCols = maxOf(colCount, minOf(cols, maxCols))
+        if (newRows == rowCount && newCols == colCount) return this
+        return resized(
+            newRows,
+            newCols,
+            extraRows + (newRows - rowCount),
+            extraCols + (newCols - colCount),
+        )
+    }
+
+    /** Copies the geometry into a larger grid, filling the appended rows/columns with the last entry. */
+    private fun resized(newRowCount: Int, newColCount: Int, extraRows: Int, extraCols: Int): SheetModel {
+        val height = rowHeights.getOrElse(rowCount - 1) { DEFAULT_ROW_HEIGHT }
+        val width = colWidths.getOrElse(colCount - 1) { DEFAULT_COL_WIDTH }
+        val newHeights = rowHeights.copyOf(newRowCount)
+        for (index in rowCount until newRowCount) newHeights[index] = height
+        val newWidths = colWidths.copyOf(newColCount)
+        for (index in colCount until newColCount) newWidths[index] = width
+        return SheetModel(
+            index = index,
+            name = name,
+            hidden = hidden,
+            tabColor = tabColor,
+            rowCount = newRowCount,
+            colCount = newColCount,
+            rows = rows.copyOf(newRowCount),
+            rowHeights = newHeights,
+            colWidths = newWidths,
+            hiddenRows = hiddenRows.copyOf(newRowCount),
+            hiddenCols = hiddenCols.copyOf(newColCount),
+            merged = merged,
+            freezeRows = freezeRows,
+            freezeCols = freezeCols,
+            showGridlines = showGridlines,
+            rtl = rtl,
+            styles = styles,
+            usedRows = usedRows,
+            usedCols = usedCols,
+            extraRows = extraRows.coerceIn(0, newRowCount),
+            extraCols = extraCols.coerceIn(0, newColCount),
+            diff = diff,
+        )
+    }
+
     fun isHidden(row: Int): Boolean = row in hiddenRows.indices && hiddenRows[row]
 
     fun isHiddenColumn(col: Int): Boolean = col in hiddenCols.indices && hiddenCols[col]
 
     /** Column width used by the UI, honouring hidden columns. */
-    fun widthOf(col: Int): Float = if (isHiddenColumn(col)) 0f else colWidths.getOrElse(col) { 64f }
+    fun widthOf(col: Int): Float = if (isHiddenColumn(col)) 0f else colWidths.getOrElse(col) { DEFAULT_COL_WIDTH }
 
-    fun heightOf(row: Int): Float = if (isHidden(row)) 0f else rowHeights.getOrElse(row) { 17f }
+    fun heightOf(row: Int): Float = if (isHidden(row)) 0f else rowHeights.getOrElse(row) { DEFAULT_ROW_HEIGHT }
 
     /**
      * Returns a copy of this sheet with one cell replaced. The row model is rebuilt because
@@ -147,6 +233,8 @@ class SheetModel(
             styles = styles,
             usedRows = newUsedRows,
             usedCols = newUsedCols,
+            extraRows = extraRows,
+            extraCols = extraCols,
             diff = diff,
         )
     }
@@ -219,12 +307,18 @@ class SheetModel(
             styles = styles,
             usedRows = newUsedRows,
             usedCols = newUsedCols,
+            extraRows = extraRows,
+            extraCols = extraCols,
             diff = diff,
         )
     }
 
     companion object {
         private val EMPTY_CELLS = emptyArray<CellModel?>()
+
+        /** Default geometry of a row and a column, used when a sheet has no entry of its own. */
+        private const val DEFAULT_ROW_HEIGHT = 17f
+        private const val DEFAULT_COL_WIDTH = 64f
 
         /** Placeholder used by UI components before a real sheet is attached. */
         fun empty(): SheetModel = SheetModel(
@@ -274,6 +368,24 @@ class XlsDocument(
         maxRows = maxRows,
         maxCols = maxCols,
     )
+
+    /**
+     * Applies the editor's spare-tail invariant to every sheet: one empty row and column beyond
+     * the parsed extent and the content. This is a view invariant of the editor only - the
+     * parser, the diff and read-only viewers keep the exact sheet extent of the file - and it
+     * works both ways: `EditSession` calls it after every change, so a value typed into the spare
+     * row grows the sheet and clearing or undoing it shrinks the sheet back.
+     */
+    fun padded(): XlsDocument {
+        var changed = false
+        val updated = sheets.map { sheet ->
+            val padded = sheet.padded(maxRows, maxCols)
+            if (padded !== sheet) changed = true
+            padded
+        }
+        if (!changed) return this
+        return XlsDocument(updated, warnings, date1904, maxRows, maxCols)
+    }
 
     companion object {
         val EMPTY = XlsDocument(emptyList())

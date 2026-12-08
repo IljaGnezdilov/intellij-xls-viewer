@@ -107,13 +107,15 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
 
         val dot = if (diff != null) grid.markerDiameter(metrics) else 0
         val dotSpace = if (dot > 0) dot + 3 else 0
-        val label = if (placeholder) null else diff?.displayRow(row)?.takeIf { it > 0 } ?: (row + 1)
+        val spare = grid.isSpareRow(row)
+        val label = grid.rowHeaderLabel(row)
         if (label != null) {
-            g2.color = if (selected) grid.theme.accent else grid.theme.headerForeground
-            val text = label.toString()
-            val x = width - 7 - dotSpace - metrics.stringWidth(text)
+            g2.color = if (spare || selected) grid.theme.accent else grid.theme.headerForeground
+            val textWidth = metrics.stringWidth(label)
+            // The "+" marker of the virtual spare row is centred; row numbers stay right-aligned.
+            val x = if (spare) (width - dotSpace - textWidth) / 2 else width - 7 - dotSpace - textWidth
             val baseline = y + (height + metrics.ascent - metrics.descent) / 2
-            g2.drawString(text, x, baseline)
+            g2.drawString(label, x, baseline)
         }
 
         val mark = if (placeholder) null else diff?.rowMark(row)
@@ -224,8 +226,8 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
             g2.fillRect(x, 0, width, height)
         }
 
-        val sourceCol = diff?.displayCol(col) ?: col
-        val label = if (placeholder || sourceCol < 0) null else columnName(sourceCol)
+        val spare = grid.isSpareColumn(col)
+        val label = grid.columnHeaderLabel(col)
         val textWidth = label?.let { metrics.stringWidth(it) } ?: 0
         val mark = if (placeholder) null else diff?.colMark(col)
         val dot = if (diff != null) grid.markerDiameter(metrics) else 0
@@ -234,7 +236,7 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
         val startX = x + (width - groupWidth) / 2
 
         if (label != null) {
-            g2.color = if (selected) grid.theme.accent else grid.theme.headerForeground
+            g2.color = if (spare || selected) grid.theme.accent else grid.theme.headerForeground
             val baseline = (height + metrics.ascent - metrics.descent) / 2
             g2.drawString(label, startX, baseline)
         }

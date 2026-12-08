@@ -113,6 +113,66 @@ class XlsGridComponent : JComponent(), Scrollable {
         }
 
     /**
+     * True when the sheet is shown by the editor, which keeps one empty spare row and column at
+     * the end for typing. Read-only viewers and the diff leave this off and show the exact extent
+     * of the file. Only the row/column headers change their appearance because of it.
+     */
+    var spareTail: Boolean = false
+        set(value) {
+            field = value
+            repaint()
+        }
+
+    /**
+     * Container limits of the workbook shown in the editor, set from `XlsDocument.maxRows` and
+     * `XlsDocument.maxCols`. At the limit the last row/column is real, not a spare one, so the
+     * headers show its number/letter instead of the "+" marker.
+     */
+    var spareTailMaxRows: Int = Int.MAX_VALUE
+    var spareTailMaxCols: Int = Int.MAX_VALUE
+
+    /** True when [row] is the empty spare row the editor keeps at the end of the sheet. */
+    fun isSpareRow(row: Int): Boolean {
+        val sheet = sheet ?: return false
+        return spareTail &&
+            row == sheet.rowCount - 1 &&
+            sheet.rowCount < spareTailMaxRows &&
+            sheet.hasTrailingBlankRow
+    }
+
+    /** True when [col] is the empty spare column the editor keeps at the end of the sheet. */
+    fun isSpareColumn(col: Int): Boolean {
+        val sheet = sheet ?: return false
+        return spareTail &&
+            col == sheet.colCount - 1 &&
+            sheet.colCount < spareTailMaxCols &&
+            sheet.hasTrailingBlankCol
+    }
+
+    /**
+     * Label of a row header: "+" for the empty spare row (the one that becomes real when a value
+     * is typed into it), the displayed row number otherwise, and `null` for a filler row of the
+     * diff.
+     */
+    fun rowHeaderLabel(row: Int): String? {
+        val sheet = sheet ?: return null
+        if (isSpareRow(row)) return SPARE_MARKER
+        val diff = sheet.diff
+        if (diff?.isPlaceholderRow(row) == true) return null
+        return (diff?.displayRow(row)?.takeIf { it > 0 } ?: (row + 1)).toString()
+    }
+
+    /** Column counterpart of [rowHeaderLabel]: "+" for the empty spare column, the letter otherwise. */
+    fun columnHeaderLabel(col: Int): String? {
+        val sheet = sheet ?: return null
+        if (isSpareColumn(col)) return SPARE_MARKER
+        val diff = sheet.diff
+        if (diff?.isPlaceholderCol(col) == true) return null
+        val sourceCol = diff?.displayCol(col) ?: col
+        return if (sourceCol < 0) null else columnName(sourceCol)
+    }
+
+    /**
      * Called when the in-place editor is committed. Returning `false` keeps the editor open,
      * which is used for unsupported input such as a formula.
      */
@@ -318,6 +378,14 @@ class XlsGridComponent : JComponent(), Scrollable {
      */
     fun updateCellValues(newSheet: SheetModel) {
         this.sheet = newSheet
+        // A value typed into the spare trailing row/column grows the sheet; rebuilding the
+        // geometry here keeps the scroll extent and hit testing correct even if the caller
+        // missed the size change.
+        if (newSheet.rowCount != geometryValue.rowCount || newSheet.colCount != geometryValue.colCount) {
+            fontCache.clear()
+            rebuildGeometry()
+            revalidate()
+        }
         repaint()
     }
 
@@ -470,7 +538,7 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     fun markerDiameter(metrics: FontMetrics): Int = max(3, metrics.ascent / 2)
 
-    fun headerFont(): Font = UIUtil.getLabelFont()
+    fun headerFont(): Font = UIUtil.getLabelFont().deriveFont(Font.BOLD)
 
     fun headerHeight(): Int = getFontMetrics(headerFont()).height + 8
 
@@ -1160,5 +1228,8 @@ class XlsGridComponent : JComponent(), Scrollable {
         const val MIN_FONT_SIZE = 5
         const val MAX_PREPAINTED_REGIONS = 4_000
         const val MARK_OUTLINE_WIDTH = 2f
+
+        /** Glyph the headers show instead of the number/letter of the virtual spare row/column. */
+        const val SPARE_MARKER = "+"
     }
 }
