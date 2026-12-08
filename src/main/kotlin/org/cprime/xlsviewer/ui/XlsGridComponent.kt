@@ -92,6 +92,10 @@ class XlsGridComponent : JComponent(), Scrollable {
     /** Paste requested by the IDE paste shortcut; the editor panel decides whether the workbook is editable. */
     var onPaste: (() -> Unit)? = null
 
+    /** "Paste values only" and "paste formatting only", same contract as [onPaste]. */
+    var onPasteValues: (() -> Unit)? = null
+    var onPasteFormat: (() -> Unit)? = null
+
     /** Called when the selection is larger than the clipboard limit, so read-only grids stay silent. */
     var onClipboardWarning: (() -> Unit)? = null
 
@@ -599,6 +603,20 @@ class XlsGridComponent : JComponent(), Scrollable {
             onClipboardWarning?.invoke()
             return null
         }
+        val styles = ArrayList<CellStyleModel>()
+        val styleIndexes = HashMap<CellStyleModel, Int>()
+        val indexesByStyleId = HashMap<Int, Int>()
+        fun register(styleId: Int): Int {
+            val style = sheet.styles[styleId].copy(index = 0)
+            styleIndexes[style]?.let { return it }
+            if (styles.size >= ClipboardBlock.MAX_STYLES) return -1
+            styles += style
+            val index = styles.size - 1
+            styleIndexes[style] = index
+            return index
+        }
+        fun styleIndexOf(styleId: Int): Int =
+            indexesByStyleId.getOrPut(styleId) { register(styleId) }
         val rows = ArrayList<List<ClipboardCell>>(range.rowCount)
         for (row in range.startRow..range.endRow) {
             val cells = ArrayList<ClipboardCell>(range.colCount)
@@ -610,11 +628,12 @@ class XlsGridComponent : JComponent(), Scrollable {
                     numeric = cell?.numericValue,
                     styleId = cell?.styleId ?: 0,
                     formatOverride = cell?.formatOverride,
+                    styleIndex = styleIndexOf(cell?.styleId ?: 0),
                 )
             }
             rows += cells
         }
-        return ClipboardBlock(workbookId, rows, date1904)
+        return ClipboardBlock(workbookId, rows, date1904, styles)
     }
 
     /** Selects a whole area, used after a paste to show what was written. */
@@ -712,8 +731,8 @@ class XlsGridComponent : JComponent(), Scrollable {
     }
 
     /**
-     * (Re)binds undo, redo, copy and paste from the IDE keymap. Called on construction and on
-     * focus, because the active keymap can be changed while the editor is open.
+     * (Re)binds undo, redo, copy, paste and the two paste variants from the IDE keymap. Called on
+     * construction and on focus, because the active keymap can be changed while the editor is open.
      */
     internal fun installKeyBindings(bindings: XlsKeyBindings) {
         val inputMap = getInputMap(WHEN_FOCUSED)
@@ -725,6 +744,12 @@ class XlsGridComponent : JComponent(), Scrollable {
         bindStrokes("xls-copy", bindings.copy) { copySelection() }
         bindStrokes("xls-paste", bindings.paste) {
             if (editingEnabled && !isEditing) onPaste?.invoke()
+        }
+        bindStrokes("xls-paste-values", bindings.pasteValues) {
+            if (editingEnabled && !isEditing) onPasteValues?.invoke()
+        }
+        bindStrokes("xls-paste-format", bindings.pasteFormat) {
+            if (editingEnabled && !isEditing) onPasteFormat?.invoke()
         }
     }
 

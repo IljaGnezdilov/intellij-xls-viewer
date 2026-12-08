@@ -21,7 +21,10 @@ import org.cprime.xlsviewer.ui.XlsToolbarButton
 import java.awt.Component
 import java.awt.Container
 import java.awt.Dimension
+import java.awt.Toolkit
+import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
+import java.awt.datatransfer.Transferable
 import java.awt.event.InputEvent
 import java.util.Locale
 import javax.swing.JButton
@@ -149,6 +152,271 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
         assertEquals(block.rows[0][0].text, savedCell.text)
         assertEquals(sourceFormat, saved.styles[savedCell.styleId].dataFormat)
         panel.dispose()
+    }
+
+    /**
+     * Copies a block of the sample, pretends it came from another workbook and pastes it back.
+     * The whole path runs: portable styles, the writer, the save and the re-parse.
+     */
+    fun testPanelPastesBlockFromAnotherWorkbook() {
+        val panel = loadFormattingPanel("paste-foreign.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val sheet = session.document.sheets.first()
+        val source = sheet.cell(1, 0)!!
+        assertTrue("the sample cell must be formatted", source.styleId != 0)
+        val expected = sheet.styles[source.styleId]
+        assertTrue("the sample cell must be bold", expected.font.bold)
+
+        grid.selectCell(1, 0)
+        val block = grid.selectionBlock()!!.copy(workbookId = "another-workbook")
+        assertTrue(block.hasStyles)
+        XlsClipboard.copy(block, TsvCodec.encode(block.rows.map { row -> row.map { it.text } }))
+        grid.selectCell(6, 6)
+        assertTrue(panel.pasteForTests())
+
+        val pasted = session.document.sheets.first().cell(6, 6)!!
+        assertEquals(source.text, pasted.text)
+        assertTrue(expected.sameAppearance(session.document.sheets.first().styles[pasted.styleId]))
+
+        XlsViewerSettings.getInstance().state.warnedAboutRewrite = true
+        assertTrue(panel.saveBlocking())
+
+        val saved = WorkbookParser.open(panel.fileForTests().contentsToByteArray(), Locale.US).sheets.first()
+        val savedCell = saved.cell(6, 6)!!
+        assertEquals(source.text, savedCell.text)
+        val savedStyle = saved.styles[savedCell.styleId]
+        assertTrue("the pasted formatting reached the file", savedStyle.font.bold)
+        assertEquals(expected.fillColor, savedStyle.fillColor)
+        assertEquals(expected.hAlign, savedStyle.hAlign)
+        panel.dispose()
+    }
+
+    /**
+     * A clipboard that carries the HTML of another application and no block flavor at all: the
+     * paste must go through the HTML reader and restore the formatting.
+     */
+    fun testPanelPastesHtmlFromAnotherApplication() {
+        val panel = loadFormattingPanel("paste-html.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val html = """
+            <table><tr>
+              <td bgcolor="#FFFF00" align="center" sdval="42.5" sdnum="1033;0;0.00"><b>42.50</b></td>
+              <td>text</td>
+            </tr></table>
+        """.trimIndent()
+        val documentFlavor = DataFlavor("text/html;document=all;class=java.lang.String;charset=unicode")
+        CopyPasteManager.getInstance().setContents(object : Transferable {
+            private val flavors = arrayOf(documentFlavor, DataFlavor.stringFlavor)
+
+            override fun getTransferDataFlavors(): Array<DataFlavor> = flavors.copyOf()
+
+            override fun isDataFlavorSupported(flavor: DataFlavor): Boolean = flavors.contains(flavor)
+
+            override fun getTransferData(flavor: DataFlavor): Any =
+                if (flavor == documentFlavor) html else "42.50\ttext"
+        })
+
+        grid.selectCell(6, 0)
+        assertTrue(panel.pasteForTests())
+
+        val sheet = session.document.sheets.first()
+        val number = sheet.cell(6, 0)!!
+        assertEquals(CellKind.NUMBER, number.kind)
+        assertEquals(42.5, number.numericValue)
+        val style = sheet.styles[number.styleId]
+        assertTrue("the fill of the foreign cell is kept", style.fillColor == 0xFFFFFF00.toInt())
+        assertTrue("the bold font of the foreign cell is kept", style.font.bold)
+        assertEquals("text", sheet.cell(6, 1)!!.text)
+        // The grid draws from its own sheet model; it must see the same style table.
+        val shown = grid.sheet?.cell(6, 0)!!
+        assertTrue("the grid shows the pasted fill", grid.sheet?.styles?.get(shown.styleId)?.fillColor == 0xFFFFFF00.toInt())
+        panel.dispose()
+    }
+
+    /**
+     * The platform clipboard sometimes hands out the data of the system clipboard without a
+     * usable HTML flavor. The paste must then fall back to the AWT clipboard instead of silently
+     * dropping the formatting.
+     */
+    fun testPanelFallsBackToTheSystemClipboardForHtml() {
+        val panel = loadFormattingPanel("paste-html-fallback.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val html = """<table><tr><td bgcolor="#FFFF00"><b>42</b></td></tr></table>"""
+        val documentFlavor = DataFlavor("text/html;document=all;class=java.lang.String;charset=unicode")
+        val clipboard = runCatching { Toolkit.getDefaultToolkit().getSystemClipboard() }.getOrNull()
+            ?: return
+        val previous = runCatching { clipboard.getContents(null) }.getOrNull()
+
+        fun transferable(htmlValue: (() -> Any)?): Transferable = object : Transferable {
+            private val flavors = arrayOf(documentFlavor, DataFlavor.stringFlavor)
+
+            override fun getTransferDataFlavors(): Array<DataFlavor> = flavors.copyOf()
+
+            override fun isDataFlavorSupported(flavor: DataFlavor): Boolean = flavors.contains(flavor)
+
+            override fun getTransferData(flavor: DataFlavor): Any = when {
+                flavor == documentFlavor -> htmlValue?.invoke() ?: throw IllegalStateException("clipboard is busy")
+                else -> "42"
+            }
+        }
+
+        try {
+            clipboard.setContents(transferable { html }, null)
+            // The platform clipboard claims the same text but its HTML flavor cannot be read.
+            CopyPasteManager.getInstance().setContents(transferable(null))
+
+            grid.selectCell(6, 0)
+            assertTrue(panel.pasteForTests())
+
+            val sheet = session.document.sheets.first()
+            val cell = sheet.cell(6, 0)!!
+            assertEquals(42.0, cell.numericValue)
+            assertTrue("the fallback keeps the fill", sheet.styles[cell.styleId].fillColor == 0xFFFFFF00.toInt())
+        } finally {
+            if (previous != null) runCatching { clipboard.setContents(previous, null) }
+            panel.dispose()
+        }
+    }
+
+    /**
+     * The whole path with the markup LibreOffice really puts on the clipboard, including the
+     * CF_HTML header and the `<style>` block in the head.
+     */
+    fun testPanelPastesTheRealLibreOfficePayload() {
+        val panel = loadFormattingPanel("paste-lo-real.xls")
+        val grid = panel.gridForTests()
+        val html = javaClass.classLoader.getResourceAsStream("clipboard/libreoffice.html")
+            ?.use { it.readBytes().toString(Charsets.UTF_8) }
+            ?: return
+        val documentFlavor = DataFlavor("text/html;document=all;class=java.lang.String;charset=unicode")
+        CopyPasteManager.getInstance().setContents(object : Transferable {
+            private val flavors = arrayOf(documentFlavor, DataFlavor.stringFlavor)
+
+            override fun getTransferDataFlavors(): Array<DataFlavor> = flavors.copyOf()
+
+            override fun isDataFlavorSupported(flavor: DataFlavor): Boolean = flavors.contains(flavor)
+
+            override fun getTransferData(flavor: DataFlavor): Any = if (flavor == documentFlavor) html else "+"
+        })
+
+        grid.selectCell(6, 0)
+        assertTrue(panel.pasteForTests())
+
+        // What the user sees is the grid, so read the style from the grid's sheet.
+        val shown = grid.sheet?.cell(6, 0)!!
+        assertEquals("+", shown.text)
+        assertEquals("Liberation Serif", grid.sheet?.styles?.get(shown.styleId)?.font?.name)
+        panel.dispose()
+    }
+
+    /**
+     * Two foreign pastes in one session: the merged style table of the first one must not hide
+     * the styles registered by the second (the grid draws from its own sheet model).
+     */
+    fun testPanelPastesTwoForeignRangesInARow() {
+        val panel = loadFormattingPanel("paste-two-foreign.xls")
+        val grid = panel.gridForTests()
+        val documentFlavor = DataFlavor("text/html;document=all;class=java.lang.String;charset=unicode")
+
+        fun copyFixture(name: String, text: String): Boolean {
+            val html = javaClass.classLoader.getResourceAsStream("clipboard/$name")
+                ?.use { it.readBytes().toString(Charsets.UTF_8) } ?: return false
+            CopyPasteManager.getInstance().setContents(object : Transferable {
+                private val flavors = arrayOf(documentFlavor, DataFlavor.stringFlavor)
+
+                override fun getTransferDataFlavors(): Array<DataFlavor> = flavors.copyOf()
+
+                override fun isDataFlavorSupported(flavor: DataFlavor): Boolean = flavors.contains(flavor)
+
+                override fun getTransferData(flavor: DataFlavor): Any = if (flavor == documentFlavor) html else text
+            })
+            return true
+        }
+
+        if (!copyFixture("libreoffice.html", "+")) return
+        grid.selectCell(6, 0)
+        assertTrue(panel.pasteForTests())
+
+        if (!copyFixture("excel.html", "286 038")) return
+        grid.selectCell(10, 0)
+        assertTrue(panel.pasteForTests())
+
+        val shown = grid.sheet!!
+        val libreOffice = shown.cell(6, 0)!!
+        assertEquals("Liberation Serif", shown.styles[libreOffice.styleId].font.name)
+        val excel = shown.cell(10, 0)!!
+        val excelStyle = shown.styles[excel.styleId]
+        assertEquals(
+            "the second foreign paste keeps the fill of its own payload",
+            0xFFFF8080.toInt(),
+            excelStyle.fillColor,
+        )
+        assertTrue("and its borders", excelStyle.borders.visible)
+        panel.dispose()
+    }
+
+    fun testPanelPastesValuesOnlyAndFormattingOnly() {
+        val panel = loadFormattingPanel("paste-modes.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val source = session.document.sheets.first().cell(1, 0)!!
+        assertTrue(session.document.sheets.first().styles[source.styleId].font.bold)
+
+        grid.selectCell(1, 0)
+        val block = grid.selectionBlock()!!.copy(workbookId = "another-workbook")
+        XlsClipboard.copy(block, TsvCodec.encode(block.rows.map { row -> row.map { it.text } }))
+
+        // values only: the target keeps its own (plain) style
+        grid.selectCell(20, 0)
+        assertTrue(panel.pasteValuesForTests())
+        val values = session.document.sheets.first().cell(20, 0)!!
+        assertEquals(source.text, values.text)
+        assertEquals(0, values.styleId)
+
+        // formatting only: the target keeps its own value, but not its style
+        assertTrue(panel.editCellForTests(21, 0, "target"))
+        grid.selectCell(21, 0)
+        assertTrue(panel.pasteFormatForTests())
+        val formatted = session.document.sheets.first().cell(21, 0)!!
+        assertEquals("target", formatted.text)
+        assertTrue(session.document.sheets.first().styles[formatted.styleId].font.bold)
+        panel.dispose()
+    }
+
+    fun testPanelPublishesRtfOnlyWhenTheSettingIsOn() {
+        val settings = XlsViewerSettings.getInstance().state
+        val previous = settings.rtfClipboard
+        val rtfFlavor = DataFlavor("text/rtf;class=java.io.InputStream")
+        val htmlDocumentFlavor = DataFlavor("text/html;document=all;class=java.lang.String;charset=unicode")
+        try {
+            val panel = loadFormattingPanel("clipboard-rtf.xls")
+            val grid = panel.gridForTests()
+            grid.selectCell(1, 0)
+            val block = grid.selectionBlock()!!
+            val text = TsvCodec.encode(block.rows.map { row -> row.map { it.text } })
+
+            settings.rtfClipboard = false
+            XlsClipboard.copy(block, text)
+            val without = CopyPasteManager.getInstance().contents!!
+            assertFalse("RTF must stay off by default", without.isDataFlavorSupported(rtfFlavor))
+            assertTrue("the Windows HTML payload is always published", without.isDataFlavorSupported(htmlDocumentFlavor))
+
+            settings.rtfClipboard = true
+            XlsClipboard.copy(block, text)
+            val with = CopyPasteManager.getInstance().contents!!
+            assertTrue("the RTF flavor appears when enabled", with.isDataFlavorSupported(rtfFlavor))
+            val rtf = String(
+                (with.getTransferData(rtfFlavor) as java.io.InputStream).use { it.readBytes() },
+                Charsets.UTF_8,
+            )
+            assertTrue("the RTF payload is a table", rtf.startsWith("{\\rtf1") && rtf.contains("\\cellx"))
+            panel.dispose()
+        } finally {
+            settings.rtfClipboard = previous
+        }
     }
 
     fun testPanelClearsFormattingOverSelection() {

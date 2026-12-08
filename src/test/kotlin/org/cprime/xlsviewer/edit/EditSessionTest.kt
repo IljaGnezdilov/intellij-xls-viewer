@@ -2,9 +2,15 @@ package org.cprime.xlsviewer.edit
 
 import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.apache.poi.ss.usermodel.DateUtil
+import org.cprime.xlsviewer.model.BorderKind
+import org.cprime.xlsviewer.model.BorderSide
+import org.cprime.xlsviewer.model.Borders
 import org.cprime.xlsviewer.model.CellKind
 import org.cprime.xlsviewer.model.CellModel
 import org.cprime.xlsviewer.model.CellRange
+import org.cprime.xlsviewer.model.CellStyleModel
+import org.cprime.xlsviewer.model.FontModel
+import org.cprime.xlsviewer.model.StyleTable
 import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -98,7 +104,7 @@ class EditSessionTest {
                 ),
             ),
         )
-        val result = session.applyPaste(0, 2, 0, block, applyFormatting = true)!!
+        val result = session.applyPaste(0, 2, 0, block, sameWorkbook = true)!!
         assertEquals(CellRange(2, 0, 2, 1), result.range)
         assertEquals(2, result.cellsChanged)
         assertFalse(result.clipped)
@@ -133,7 +139,7 @@ class EditSessionTest {
             "another-workbook",
             listOf(listOf(ClipboardCell("9", CellKind.NUMBER, numeric = 9.0, styleId = 0))),
         )
-        session.applyPaste(0, 0, 0, block, applyFormatting = false)
+        session.applyPaste(0, 0, 0, block, sameWorkbook = false)
 
         val sheet = session.document.sheets.single()
         assertEquals("9", sheet.cell(0, 0)!!.text)
@@ -154,7 +160,7 @@ class EditSessionTest {
         )
 
         val start = sheet.rowCount - 1
-        val result = session.applyPaste(0, start, 0, block, applyFormatting = true)!!
+        val result = session.applyPaste(0, start, 0, block, sameWorkbook = true)!!
         assertFalse(result.clipped)
         assertEquals(start + 1, result.range.endRow)
         assertEquals(2, result.range.rowCount)
@@ -180,7 +186,7 @@ class EditSessionTest {
             ),
         )
 
-        val result = session.applyPaste(0, 50, 0, block, applyFormatting = true)!!
+        val result = session.applyPaste(0, 50, 0, block, sameWorkbook = true)!!
         assertTrue(result.clipped)
         assertEquals(1, result.range.rowCount)
         assertEquals("a", session.document.sheets.single().cell(50, 0)!!.text)
@@ -206,7 +212,7 @@ class EditSessionTest {
                 ),
             ),
         )
-        session.applyPaste(0, 2, 0, block, applyFormatting = true)
+        session.applyPaste(0, 2, 0, block, sameWorkbook = true)
 
         val pasted = session.document.sheets.single().cell(2, 0)!!
         assertEquals(CellKind.DATE, pasted.kind)
@@ -234,7 +240,7 @@ class EditSessionTest {
             session.id,
             listOf(listOf(ClipboardCell("copied", CellKind.TEXT, styleId = styled.styleId))),
         )
-        val result = session.applyPaste(1, 0, 0, block, applyFormatting = true)!!
+        val result = session.applyPaste(1, 0, 0, block, sameWorkbook = true)!!
 
         val second = session.document.sheets[1]
         assertEquals(CellRange(0, 0, 0, 0), result.range)
@@ -387,7 +393,7 @@ class EditSessionTest {
                 listOf(ClipboardCell("c", CellKind.TEXT), ClipboardCell("d", CellKind.TEXT)),
             ),
         )
-        assertTrue(session.applyPaste(0, before.rowCount - 1, 0, block, applyFormatting = true) != null)
+        assertTrue(session.applyPaste(0, before.rowCount - 1, 0, block, sameWorkbook = true) != null)
         assertTrue(session.document.sheets.single().rowCount > before.rowCount)
 
         val undo = session.planUndo() as EditSession.UndoPlan.Block
@@ -453,6 +459,218 @@ class EditSessionTest {
         assertEquals(50, sheet.usedRows, "the spare row is not content")
         assertTrue(sheet.hasTrailingBlankRow)
         assertFalse(session.isModified, "the spare row is not a journal entry")
+    }
+
+    @Test
+    fun `pasting from another workbook carries the formatting`() {
+        val source = WorkbookParser.open(buildStyledWorkbook(), Locale.US).sheets.single()
+        val bold = source.styles[source.cell(0, 0)!!.styleId].copy(index = 0)
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val block = ClipboardBlock(
+            "another-workbook",
+            listOf(
+                listOf(
+                    ClipboardCell("copied", CellKind.TEXT, styleIndex = 0),
+                    ClipboardCell("42", CellKind.NUMBER, numeric = 42.0),
+                ),
+            ),
+            styles = listOf(bold),
+        )
+
+        val result = session.applyPaste(0, 1, 0, block, sameWorkbook = false)!!
+
+        assertEquals(2, result.cellsChanged)
+        val sheet = session.document.sheets.single()
+        val pasted = sheet.cell(1, 0)!!
+        assertEquals("copied", pasted.text)
+        assertTrue(pasted.styleId >= StyleTable.PORTABLE_BASE, "a pasted style has no XF record yet")
+        assertEquals(bold, sheet.styles[pasted.styleId])
+        assertEquals(0, sheet.cell(1, 1)!!.styleId, "a cell without a style keeps the target formatting")
+
+        val undo = session.planUndo() as EditSession.UndoPlan.Block
+        assertTrue(session.commitUndoBlock(undo.entry))
+        assertNull(session.document.sheets.single().cell(1, 0))
+
+        val redo = session.planRedo() as EditSession.RedoPlan.Block
+        assertTrue(session.commitRedoBlock(redo.entry))
+        val restored = session.document.sheets.single()
+        assertEquals(bold, restored.styles[restored.cell(1, 0)!!.styleId])
+    }
+
+    @Test
+    fun `a pasted portable style reaches the saved workbook`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val style = CellStyleModel(
+            index = 0,
+            font = FontModel("Courier New", 13f, bold = true, color = 0xFFFF0000.toInt()),
+            fillColor = 0xFFFFFF00.toInt(),
+            borders = Borders(left = BorderSide(BorderKind.MEDIUM, 0)),
+            dataFormat = "0.00",
+        )
+        val block = ClipboardBlock(
+            "another-workbook",
+            listOf(listOf(ClipboardCell("1.5", CellKind.NUMBER, numeric = 1.5, styleIndex = 0))),
+            styles = listOf(style),
+        )
+
+        session.applyPaste(0, 4, 2, block, sameWorkbook = false)
+
+        val rendered = WorkbookWriter.render(session.baselineBytes, session.journalSnapshot(), Locale.US)
+        val saved = WorkbookParser.open(rendered, Locale.US).sheets.single()
+        val cell = saved.cell(4, 2)!!
+        assertEquals("1.50", cell.text)
+        assertTrue(cell.styleId < StyleTable.PORTABLE_BASE, "the saved workbook has a real XF record")
+        val written = saved.styles[cell.styleId]
+        assertEquals("Courier New", written.font.name)
+        assertTrue(written.font.bold)
+        assertEquals(0xFFFF0000.toInt(), written.font.color)
+        assertEquals(0xFFFFFF00.toInt(), written.fillColor)
+        assertEquals(BorderKind.MEDIUM, written.borders.left.kind)
+        assertEquals("0.00", written.dataFormat)
+        assertEquals(4, cell.row)
+        assertEquals(2, cell.col)
+    }
+
+    @Test
+    fun `pasting values only keeps the target formatting`() {
+        val bytes = buildStyledWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val targetStyle = session.document.sheets.single().cell(0, 0)!!.styleId
+        val block = ClipboardBlock(
+            "another-workbook",
+            listOf(listOf(ClipboardCell("new", CellKind.TEXT, styleIndex = 0))),
+            styles = listOf(CellStyleModel(0, FontModel("Arial", 10f), fillColor = 0xFFFFFF00.toInt())),
+        )
+
+        session.applyPaste(0, 0, 0, block, sameWorkbook = false, mode = PasteMode.VALUES_ONLY)
+
+        val cell = session.document.sheets.single().cell(0, 0)!!
+        assertEquals("new", cell.text)
+        assertEquals(targetStyle, cell.styleId)
+    }
+
+    @Test
+    fun `pasting formatting only keeps the values`() {
+        val bytes = buildStyledWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val block = ClipboardBlock(
+            "another-workbook",
+            listOf(listOf(ClipboardCell("ignored", CellKind.TEXT, styleIndex = 0))),
+            styles = listOf(CellStyleModel(0, FontModel("Arial", 10f), fillColor = 0xFFFFFF00.toInt())),
+        )
+
+        session.applyPaste(0, 0, 0, block, sameWorkbook = false, mode = PasteMode.FORMAT_ONLY)
+        session.applyPaste(0, 1, 1, block, sameWorkbook = false, mode = PasteMode.FORMAT_ONLY)
+
+        val sheet = session.document.sheets.single()
+        val filled = sheet.cell(0, 0)!!
+        assertEquals("styled", filled.text, "the target value stays")
+        assertEquals(0xFFFFFF00.toInt(), sheet.styles[filled.styleId].fillColor)
+
+        val blank = sheet.cell(1, 1)!!
+        assertEquals(CellKind.BLANK, blank.kind, "pasting a format creates a formatted empty cell")
+        assertEquals(0xFFFFFF00.toInt(), sheet.styles[blank.styleId].fillColor)
+    }
+
+    @Test
+    fun `an html table is typed and formatted`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val table = HtmlClipboard.decode(
+            "<table><tr>" +
+                "<td style='background-color:#FFFF00;font-weight:700'>42</td>" +
+                "<td>text</td>" +
+                "</tr></table>",
+            Locale.US,
+        )!!
+
+        val result = session.applyHtml(0, 1, 0, table)!!
+
+        assertEquals(2, result.cellsChanged)
+        val sheet = session.document.sheets.single()
+        val first = sheet.cell(1, 0)!!
+        assertEquals(CellKind.NUMBER, first.kind)
+        assertEquals("42", first.text)
+        val style = sheet.styles[first.styleId]
+        assertTrue(style.font.bold)
+        assertEquals(0xFFFFFF00.toInt(), style.fillColor)
+        assertEquals("text", sheet.cell(1, 1)!!.text)
+        assertEquals(0, sheet.cell(1, 1)!!.styleId, "a cell without css keeps the target formatting")
+    }
+
+    @Test
+    fun `an html date keeps its number format`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val serial = 46387.0
+        val expected = DateUtil.getLocalDateTime(serial, false).toLocalDate()
+            .format(java.time.format.DateTimeFormatter.ofPattern("dd.MM.yyyy", Locale.US))
+        val table = HtmlClipboard.decode(
+            "<table><tr><td x:num=\"$serial\" style='mso-number-format:\"dd.MM.yyyy\"'>$expected</td></tr></table>",
+            Locale.US,
+        )!!
+
+        session.applyHtml(0, 1, 0, table)
+
+        val cell = session.document.sheets.single().cell(1, 0)!!
+        assertEquals(CellKind.DATE, cell.kind)
+        assertEquals(expected, cell.text)
+        assertEquals(serial, cell.numericValue)
+    }
+
+    @Test
+    fun `pasting a block of the same workbook reuses the style records`() {
+        val bytes = buildStyledWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val sheet = session.document.sheets.single()
+        val styled = sheet.cell(0, 0)!!
+        val block = ClipboardBlock(
+            session.id,
+            listOf(listOf(ClipboardCell("again", CellKind.TEXT, styleId = styled.styleId, styleIndex = 0))),
+            styles = listOf(sheet.styles[styled.styleId].copy(index = 0)),
+        )
+
+        session.applyPaste(0, 2, 0, block, sameWorkbook = true)
+
+        val pasted = session.document.sheets.single().cell(2, 0)!!
+        assertEquals(styled.styleId, pasted.styleId, "an XF record of this workbook is reused as is")
+    }
+
+    @Test
+    fun `a second paste from another workbook also carries its formatting`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val first = CellStyleModel(0, FontModel("Arial", 10f), fillColor = 0xFFFFFF00.toInt())
+        val second = CellStyleModel(0, FontModel("Courier New", 12f), fillColor = 0xFF00FF00.toInt())
+
+        session.applyPaste(
+            0,
+            1,
+            0,
+            ClipboardBlock(
+                "first",
+                listOf(listOf(ClipboardCell("one", CellKind.TEXT, styleIndex = 0))),
+                styles = listOf(first),
+            ),
+            sameWorkbook = false,
+        )
+        session.applyPaste(
+            0,
+            2,
+            0,
+            ClipboardBlock(
+                "second",
+                listOf(listOf(ClipboardCell("two", CellKind.TEXT, styleIndex = 0))),
+                styles = listOf(second),
+            ),
+            sameWorkbook = false,
+        )
+
+        val sheet = session.document.sheets.single()
+        assertEquals(first, sheet.styles[sheet.cell(1, 0)!!.styleId], "the first paste keeps its style")
+        assertEquals(second, sheet.styles[sheet.cell(2, 0)!!.styleId], "the second paste keeps its style")
     }
 
     private fun buildWorkbook(): ByteArray = HSSFWorkbook().use { workbook ->

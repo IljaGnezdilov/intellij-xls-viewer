@@ -18,7 +18,8 @@ enum class CloseAction {
 }
 
 /**
- * Application level settings: view options and the last viewed position per file.
+ * Application level settings: view options, clipboard behavior and the last viewed position per
+ * file.
  */
 @State(name = "XlsViewerSettings", storages = [Storage("xlsViewer.xml")])
 class XlsViewerSettings : PersistentStateComponent<XlsViewerSettings.State> {
@@ -33,6 +34,14 @@ class XlsViewerSettings : PersistentStateComponent<XlsViewerSettings.State> {
         var warnedAboutRewrite: Boolean = false
         /** Applied when a tab or a project with unsaved changes is closed. */
         var closeAction: CloseAction = CloseAction.SAVE
+        /**
+         * Also publish Rich Text Format on the clipboard. LibreOffice and Excel put RTF before
+         * HTML in their paste priority, so it is the only way to transfer cell borders and exact
+         * font sizes there - at the price of number formats, which RTF cannot describe: those
+         * applications guess them from the displayed text (a currency like `1 234,50 EUR` paste
+         * as text). Off by default.
+         */
+        var rtfClipboard: Boolean = false
         var files: MutableList<FileState> = mutableListOf()
     }
 

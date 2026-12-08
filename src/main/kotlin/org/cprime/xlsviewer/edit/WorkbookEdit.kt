@@ -1,5 +1,6 @@
 package org.cprime.xlsviewer.edit
 
+import org.cprime.xlsviewer.model.CellStyleModel
 import java.time.LocalDate
 
 /**
@@ -61,6 +62,20 @@ sealed interface WorkbookEdit {
         val row: Int,
         val col: Int,
         val xfIndex: Int,
+    ) : WorkbookEdit
+
+    /**
+     * Applies formatting described by the model to one cell.
+     *
+     * Used when a block is pasted from another workbook: the style has no XF record in this
+     * workbook, so [WorkbookWriter] creates one from the description and reuses it for every
+     * cell that asks for the same appearance.
+     */
+    data class SetCellStyle(
+        override val sheetIndex: Int,
+        val row: Int,
+        val col: Int,
+        val style: CellStyleModel,
     ) : WorkbookEdit
 
     /** Resets every cell in the range to the workbook default style, keeping values. */

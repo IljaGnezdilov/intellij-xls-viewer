@@ -1,6 +1,10 @@
 package org.cprime.xlsviewer.ui
 
 import com.intellij.ui.components.JBScrollPane
+import org.cprime.xlsviewer.edit.ClipboardBlock
+import org.cprime.xlsviewer.edit.ClipboardCell
+import org.cprime.xlsviewer.edit.EditSession
+import org.cprime.xlsviewer.model.CellKind
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createFormattingSample
 import org.cprime.xlsviewer.tools.createFormattingSampleXlsx
@@ -103,6 +107,35 @@ class GridRenderTest {
         assertTrue(sheet.hasTrailingBlankCol)
         val image = render(sheet, scrollY = 0, spareTail = true, scrollToEnd = true, width = 1450)
         writeImage("spare-tail", image)
+        assertTrue(distinctColors(image) > 12, "unexpectedly flat rendering")
+    }
+
+    @Test
+    fun `renders a block pasted from another workbook`() {
+        val bytes = createFormattingSample()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val source = session.document.sheets.first()
+        val header = source.styles[source.cell(1, 0)!!.styleId].copy(index = 0)
+        val title = source.styles[source.cell(0, 0)!!.styleId].copy(index = 0)
+        val block = ClipboardBlock(
+            "another-workbook",
+            listOf(
+                listOf(
+                    ClipboardCell("Позаимствовано", CellKind.TEXT, styleIndex = 0),
+                    ClipboardCell("42", CellKind.NUMBER, numeric = 42.0, styleIndex = 0),
+                ),
+                listOf(
+                    ClipboardCell("формат", CellKind.TEXT, styleIndex = 1),
+                    ClipboardCell("1 234,50", CellKind.NUMBER, numeric = 1234.5, styleIndex = 1),
+                ),
+            ),
+            styles = listOf(header, title),
+        )
+        session.applyPaste(0, 12, 3, block, sameWorkbook = false)
+
+        val image = render(session.document.sheets.first(), scrollY = 120)
+        writeImage("paste-cross-workbook", image)
+
         assertTrue(distinctColors(image) > 12, "unexpectedly flat rendering")
     }
 

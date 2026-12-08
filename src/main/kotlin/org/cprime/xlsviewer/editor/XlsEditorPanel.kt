@@ -32,6 +32,8 @@ import org.cprime.xlsviewer.edit.EditSession
 import org.cprime.xlsviewer.edit.EditSession.RedoPlan
 import org.cprime.xlsviewer.edit.EditSession.UndoPlan
 import org.cprime.xlsviewer.edit.FileContentWatcher
+import org.cprime.xlsviewer.edit.HtmlClipboard
+import org.cprime.xlsviewer.edit.PasteMode
 import org.cprime.xlsviewer.edit.SheetNames
 import org.cprime.xlsviewer.edit.TsvCodec
 import org.cprime.xlsviewer.edit.WorkbookEdit
@@ -159,6 +161,10 @@ class XlsEditorPanel(
 
     internal fun pasteForTests(): Boolean = pasteFromClipboard()
 
+    internal fun pasteValuesForTests(): Boolean = pasteFromClipboard(PasteMode.VALUES_ONLY)
+
+    internal fun pasteFormatForTests(): Boolean = pasteFromClipboard(PasteMode.FORMAT_ONLY)
+
     internal fun clearFormattingForTests(): Boolean = clearSelectionFormatting()
 
     internal fun clearContentsForTests(): Boolean = clearSelectionContents()
@@ -189,6 +195,8 @@ class XlsEditorPanel(
         grid.onCellEditCommitted = { row, col, text -> commitCell(row, col, text) }
         grid.onClearSelection = { clearSelectionContents() }
         grid.onPaste = { pasteFromClipboard() }
+        grid.onPasteValues = { pasteFromClipboard(PasteMode.VALUES_ONLY) }
+        grid.onPasteFormat = { pasteFromClipboard(PasteMode.FORMAT_ONLY) }
         grid.onClipboardWarning = { showClipboardLimit() }
         grid.onUndo = { undo() }
         grid.onRedo = { redo() }
@@ -1077,11 +1085,14 @@ class XlsEditorPanel(
     }
 
     /**
-     * Pastes the clipboard at the top-left corner of the selection. A block copied from this very
-     * workbook keeps its formatting (the style records are reused); anything else is pasted as
-     * values into the existing formatting.
+     * Pastes the clipboard at the top-left corner of the selection.
+     *
+     * [PasteMode.ALL] takes values and formatting: a block copied from this workbook reuses its
+     * style records, a block from another workbook (or from Excel, LibreOffice, Google Sheets)
+     * carries its formatting as an HTML table or as a portable description. [PasteMode.VALUES_ONLY]
+     * keeps the target formatting, [PasteMode.FORMAT_ONLY] keeps the target values.
      */
-    private fun pasteFromClipboard(): Boolean {
+    private fun pasteFromClipboard(mode: PasteMode = PasteMode.ALL): Boolean {
         if (!editableNow()) return false
         if (!grid.commitEdit()) return false
         val session = editSession ?: return false
@@ -1091,10 +1102,24 @@ class XlsEditorPanel(
         val block = XlsClipboard.readBlock()
         val result = if (block != null) {
             val sameWorkbook = block.workbookId != null && block.workbookId == session.id
-            session.applyPaste(sheet.index, targetRow, targetCol, block, sameWorkbook)
+            session.applyPaste(sheet.index, targetRow, targetCol, block, sameWorkbook, mode)
         } else {
-            val text = XlsClipboard.readText() ?: return false
-            pasteText(session, sheet.index, targetRow, targetCol, text)
+            val html = XlsClipboard.readHtml()
+            val table = html?.let { HtmlClipboard.decode(it, locale) }
+            if (html != null && table == null) {
+                LOG.debug("XLS viewer: the clipboard HTML could not be parsed (${html.length} chars)")
+            } else if (table != null && table.rows.all { row -> row.all { it.style == null } }) {
+                // A table without any styling is legitimate (plain HTML), so this is a hint for
+                // debugging an unexpected result rather than a warning.
+                LOG.debug("XLS viewer: the clipboard HTML has no cell formatting: ${html?.take(500)}")
+            }
+            if (table != null) {
+                session.applyHtml(sheet.index, targetRow, targetCol, table, mode)
+            } else {
+                if (mode == PasteMode.FORMAT_ONLY) return false
+                val text = XlsClipboard.readText() ?: return false
+                pasteText(session, sheet.index, targetRow, targetCol, text)
+            }
         } ?: return false
 
         refreshSheet(session, structural = false)
@@ -1704,12 +1729,35 @@ class XlsEditorPanel(
         paste.isEnabled = editableNow() && XlsClipboard.hasContent()
         menu.add(copy)
         menu.add(paste)
+        val pasteValues = menuItem("edit.menu.pasteValues", shortcuts.pasteValues.firstOrNull()) {
+            pasteFromClipboard(PasteMode.VALUES_ONLY)
+        }
+        pasteValues.isEnabled = editableNow() && XlsClipboard.hasContent()
+        menu.add(pasteValues)
+        val pasteFormat = menuItem("edit.menu.pasteFormat", shortcuts.pasteFormat.firstOrNull()) {
+            pasteFromClipboard(PasteMode.FORMAT_ONLY)
+        }
+        pasteFormat.isEnabled = editableNow() && canPasteFormatting()
+        menu.add(pasteFormat)
         val clear = menuItem("edit.menu.clear") { clearSelectionContents() }
         clear.isEnabled = editableNow()
         menu.add(clear)
         val clearFormat = menuItem("edit.menu.clearFormat") { clearSelectionFormatting() }
         clearFormat.isEnabled = editableNow()
         menu.add(clearFormat)
+    }
+
+    /**
+     * "Paste formatting only" needs a description of the formatting: the portable styles of a
+     * copied block, the style records of this very workbook, or an HTML table. Plain text carries
+     * none.
+     */
+    private fun canPasteFormatting(): Boolean {
+        val block = XlsClipboard.readBlock()
+        if (block != null) {
+            return block.hasStyles || (block.workbookId != null && block.workbookId == editSession?.id)
+        }
+        return XlsClipboard.readHtml() != null
     }
 
     private fun menuItem(key: String, accelerator: KeyStroke? = null, action: () -> Unit): JMenuItem {
@@ -1761,6 +1809,8 @@ class XlsEditorPanel(
         grid.onCellEditCommitted = null
         grid.onClearSelection = null
         grid.onPaste = null
+        grid.onPasteValues = null
+        grid.onPasteFormat = null
         grid.onClipboardWarning = null
         grid.onUndo = null
         grid.onRedo = null

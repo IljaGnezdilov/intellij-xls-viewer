@@ -93,4 +93,27 @@ class StyleTable(
     operator fun get(index: Int): CellStyleModel = styles[index] ?: default
 
     val size: Int get() = styles.size
+
+    /**
+     * Returns a table that also holds [added], keeping every existing entry. Used for formatting
+     * pasted from another workbook, which has no XF record in this one.
+     */
+    fun withStyles(added: Map<Int, CellStyleModel>): StyleTable {
+        if (added.isEmpty()) return this
+        val merged = HashMap<Int, CellStyleModel>(styles.size + added.size)
+        merged.putAll(styles)
+        merged.putAll(added)
+        return StyleTable(merged, default)
+    }
+
+    companion object {
+        /**
+         * Style ids from this value up never come from a parsed workbook: BIFF8 allows a few
+         * thousand XF records and OOXML stays in the same order of magnitude. An id at or above
+         * this limit therefore always describes formatting pasted from another workbook. Such a
+         * style has no XF record yet, so `WorkbookEdit.SetCellStyle` turns it into one when the
+         * workbook is written.
+         */
+        const val PORTABLE_BASE = 1_000_000
+    }
 }

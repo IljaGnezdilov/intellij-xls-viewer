@@ -165,6 +165,40 @@ class SheetModel(
         )
     }
 
+    /**
+     * Returns a copy that references [table] instead of the parsed style table. Used when
+     * formatting pasted from another workbook is added to the session: the style ids the editor
+     * assigned to those cells only exist in the merged table.
+     */
+    fun withStyles(table: StyleTable): SheetModel = if (styles === table) {
+        this
+    } else {
+        SheetModel(
+            index = index,
+            name = name,
+            hidden = hidden,
+            tabColor = tabColor,
+            rowCount = rowCount,
+            colCount = colCount,
+            rows = rows,
+            rowHeights = rowHeights,
+            colWidths = colWidths,
+            hiddenRows = hiddenRows,
+            hiddenCols = hiddenCols,
+            merged = merged,
+            freezeRows = freezeRows,
+            freezeCols = freezeCols,
+            showGridlines = showGridlines,
+            rtl = rtl,
+            styles = table,
+            usedRows = usedRows,
+            usedCols = usedCols,
+            extraRows = extraRows,
+            extraCols = extraCols,
+            diff = diff,
+        )
+    }
+
     fun isHidden(row: Int): Boolean = row in hiddenRows.indices && hiddenRows[row]
 
     fun isHiddenColumn(col: Int): Boolean = col in hiddenCols.indices && hiddenCols[col]
@@ -363,6 +397,18 @@ class XlsDocument(
 
     fun replaceSheet(index: Int, sheet: SheetModel): XlsDocument = XlsDocument(
         sheets = sheets.map { if (it.index == index) sheet else it },
+        warnings = warnings,
+        date1904 = date1904,
+        maxRows = maxRows,
+        maxCols = maxCols,
+    )
+
+    /**
+     * Points every sheet at [table]. The parser builds one style table per workbook and all
+     * sheets share it, so a single table has to be replaced everywhere.
+     */
+    fun withStyleTable(table: StyleTable): XlsDocument = XlsDocument(
+        sheets = sheets.map { it.withStyles(table) },
         warnings = warnings,
         date1904 = date1904,
         maxRows = maxRows,

@@ -16,16 +16,33 @@ platform diff view for Git and file comparisons. One artifact serves IntelliJ ID
 
 - **Editing is deliberately narrow**: cell values (text, number, date, boolean, error),
   insert/delete rows and columns, copy/paste of cell values *and* cell formatting inside one
-  workbook, "clear formatting" / "clear contents" over a selection, and worksheet management
-  (create, rename, delete). Formatting cannot be *changed* (no font/fill/border editors) and
-  formulas cannot be entered. An editable sheet always carries one empty **spare row and
-  column** at the end (`EditSession(spareTail = true)`, `SheetModel.padded`): typing into it or
-  pasting there records a plain `SetCell` and grows the model, so extending a sheet must never go
-  through `InsertRows`/`InsertColumns` - that is the cheap path by design. The spare tail is a
-  model artifact of the editor only: the parser, the diff and read-only views keep the exact
-  extent of the file. Any further extension must go through the journal/save design below, not
-  by editing `SheetModel` alone: sheet operations are journal commands replayed by POI and
-  re-parsed, exactly like row and column edits.
+  workbook and between workbooks (also through the HTML clipboard of Excel, LibreOffice and
+  Google Sheets), "clear formatting" / "clear contents" over a selection, and worksheet
+  management (create, rename, delete). Formatting cannot be *changed* (no font/fill/border
+  editors) and formulas cannot be entered. An editable sheet always carries one empty **spare
+  row and column** at the end (`EditSession(spareTail = true)`, `SheetModel.padded`): typing
+  into it or pasting there records a plain `SetCell` and grows the model, so extending a sheet
+  must never go through `InsertRows`/`InsertColumns` - that is the cheap path by design. The
+  spare tail is a model artifact of the editor only: the parser, the diff and read-only views
+  keep the exact extent of the file. Any further extension must go through the journal/save
+  design below, not by editing `SheetModel` alone: sheet operations are journal commands
+  replayed by POI and re-parsed, exactly like row and column edits.
+- **Formatting crosses workbooks as a description, never as a style id.** A style id is an XF
+  index of one workbook. Inside one workbook a paste reuses the record
+  (`WorkbookEdit.SetCellFormat`), which keeps the parts the viewer does not model (patterns,
+  protection, diagonal borders). A block from another workbook carries `CellStyleModel`
+  descriptions in `ClipboardBlock.styles`; the target session registers them in
+  `EditSession.portableStyles` under ids at or above `StyleTable.PORTABLE_BASE` (1 000 000, a
+  range no parsed workbook uses), `assign()` re-applies the merged style table after every
+  document replacement, and `WorkbookEdit.SetCellStyle` makes `edit.PortableStyles` build one
+  cached XF/font record per distinct appearance on save. Never write a portable id through
+  `SetCellFormat`, never serialize a `CellStyleModel` with Java serialization, and never apply
+  the formatting to `SheetModel` only: it is still written by `edit.WorkbookWriter` alone.
+  **`registerStyle` has to invalidate `mergedTable`** (`EditSession.mergedTable`): it caches the
+  table merged from the styles known at that moment, so without the reset only the *first*
+  cross-workbook paste of a session shows its formatting - later cells point at ids the sheets'
+  table does not hold and silently fall back to the workbook default (the saved file is correct,
+  because the journal carries the description; only the grid lies until the next re-parse).
 - **All saves go through `edit.WorkbookWriter`**: it replays the `EditSession` journal on the
   original bytes with POI. Never write a workbook by serialising `SheetModel`, and never write
   a file directly to the `VirtualFile` outside `edit.WorkbookFileWriter.write` (write action,
@@ -193,18 +210,26 @@ edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands and in
                                limit) + WorkbookWriteNotifier for the other open views
          FileContentWatcher    VFS content events of the workbook files that were written outside
                                the IDE (VCS revert, checkout, external tools)
-         ClipboardBlock        copied cells (values, formula, XF index) + Base64 codec
+         ClipboardBlock        copied cells (values, formula, XF index) + portable styles and
+                               the hand-written clipboard codec (v1 payloads still decode)
+         PortableStyles        CellStyleModel -> POI cell style/font, cached per appearance
+         HtmlClipboard         HTML table export (inline CSS for Excel/Sheets, the tag dialect of
+                               LibreOffice) and import (classes, x:num/sdval/sdnum, bgcolor, font
+                               tags); CF_HTML payload with markers; the JDK writes it verbatim
+         RtfClipboard          optional RTF table: borders and exact font sizes for LibreOffice
+                               and Excel, off by default (Settings | Tools | XLS Viewer)
          TsvCodec              quoted TSV: plain-text clipboard flavor for Excel/LibreOffice
 ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsGridComponent      owner-drawn virtualized grid (merges, freeze, borders,
                                diff tint/outlines, filler hatching, selection, cell editor)
-         XlsClipboard          custom clipboard flavor (rich block) + TSV text fallback
+         XlsClipboard          clipboard flavors: rich block, HTML table (CF_HTML), TSV text
          XlsHeaders            row/column headers, marker dots, tab colors
          XlsSheetTabs          sheet tabs with dots, inline rename and the trailing "+" tab
          XlsNavPad             hand-drawn 2x2 navigation pad
          XlsToolbarButton      flat header button with hover/pressed feedback
          XlsHeaderLayout       one-row header that wraps actions on narrow editors
-         XlsKeyBindings        undo/redo/copy/paste strokes from the IDE keymap, macOS-aware
+         XlsKeyBindings        undo/redo/copy/paste strokes from the IDE keymap (plus
+                               Shift/Alt paste variants), macOS-aware
          XlsTheme              IDE-theme colors, "Excel colors", diff colors
 editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorPanel, XlsEditorState
          XlsFileStatusProvider  modified file status for the tab and the project view (no writing)
@@ -282,7 +307,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 261 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
+- 319 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
   (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
   `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
   containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a fixture one
@@ -295,12 +320,22 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   write is covered for the diff in `XlsDiffRevertTest`; `XlsSaveAllActionTest` proves that the
   platform's background save does not write a workbook and that Save All does; `XlsClosePolicyTest`
   covers SAVE/DISCARD on close, `XlsFileStatusTest` the modified tab status, and
-  `XlsViewerConfigurableTest` the settings page.
+  `XlsViewerConfigurableTest` the settings page. The clipboard has its own tests:
+  `ClipboardBlockTest` (codec v1 and v2, portable styles, broken payloads), `HtmlClipboardTest`
+  (export of both dialects, CF_HTML byte offsets, Excel/LO/Sheets markup, merged cells, CSS
+  filtering, `sdnum` translation) and `RtfClipboardTest` (table, borders, escaping, number
+  fallback); `PortableStyleTest` (a style description written into `.xls` and `.xlsx`, one record
+  per appearance); `XlsClipboardTest` (the per-flavor HTML read, its richness choice and its
+  fallback); `EditSessionTest` covers cross-workbook paste, values-only, formatting-only and HTML
+  paste, and `XlsEditorPanelTest` the whole paste -> save -> re-parse path, HTML paste from another
+  application (including the real LibreOffice clipboard fixture in `src/test/resources/clipboard`)
+  and the system-clipboard fallback.
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
-  `diff-empty-shown`, `sheet-tabs`, `spare-tail`, `toolbar-states`). These are generated
-  offscreen and are the fastest way to check visuals without launching the IDE.
+  `diff-empty-shown`, `sheet-tabs`, `spare-tail`, `toolbar-states`,
+  `paste-cross-workbook`). These are generated offscreen and are the fastest way to check
+  visuals without launching the IDE.
 - Public screenshots for the README are `docs/viewer.png` and `docs/diff.png` and are tracked.
   `docs/marketplace/` (raw shots and normalized 1600×800 Marketplace images) is gitignored and
   lives only locally.
@@ -491,19 +526,82 @@ Only when explicitly asked to release:
       stale copy (internally `PersistentFSImpl.cleanPersistedContent` sets
       `MUST_RELOAD_CONTENT`, which `contentsToByteArray` does honour).
   - copy/paste pitfalls:
-    - formatting is transferred by reusing the source XF record (`WorkbookEdit.SetCellFormat`),
-      which only works inside one workbook. `ClipboardBlock.workbookId` decides: a block from
-      another workbook, from the diff viewer or from Excel is pasted as values only;
+    - formatting is transferred by reusing the source XF record (`WorkbookEdit.SetCellFormat`)
+      inside one workbook, and as a portable description (`WorkbookEdit.SetCellStyle`) from any
+      other source. `ClipboardBlock.workbookId` only selects the cheap path; the formatting
+      itself comes from `ClipboardBlock.styles`, so a block from the diff viewer, from a
+      read-only viewer or from Excel keeps its appearance. Diff tints and hatching are not part
+      of `CellStyleModel`, so a copy from the diff carries the real formatting of that side;
+    - a portable id is never an XF index: check `styleId >= StyleTable.PORTABLE_BASE` before
+      passing an id to `SetCellFormat`. `EditSession.assign` re-applies the merged style table
+      after every document replacement (re-parse, undo, save) and `commitSave` drops it, because
+      the saved workbook has real records again;
+    - the clipboard payload is hand-written (v2) precisely to avoid `ObjectInputStream` on
+      untrusted data; v1 payloads still decode and are treated as a block without styles;
+    - the HTML flavor is what makes Excel, LibreOffice and Google Sheets exchange formatting.
+      Export writes both dialects into one table: inline CSS (`background-color`, `font-*`,
+      `border-*`, `mso-number-format`) for Excel and Sheets, and LibreOffice's tag dialect
+      (`<b>/<i>/<u>/<s>`, `<font face size color>`, `bgcolor`, `align`, `valign`, `sdval`,
+      `sdnum`) because LibreOffice Calc's HTML import **ignores CSS entirely** - it kept every
+      cell plain text until the tags were added. On import, read the tags too, treat a
+      `td` element rule that shares its selector list with `body/div/p` as a document default
+      (LibreOffice writes one), and prefer `x:num` -> `sdval` -> text: LibreOffice's
+      `data-sheets-value` is truncated to an integer (`1,5` becomes `1`). `sdval` carries the
+      document locale's decimal separator (`1,5`) and `sdnum` its own format syntax
+      (`# ##0,00 "rub"`), so translate it before handing it to POI.
+    - reading HTML goes through **two** clipboard sources (`XlsClipboard.readHtml`):
+      `CopyPasteManager` first and the AWT clipboard (`Toolkit.getDefaultToolkit()`) as a second
+      chance. The platform clipboard does not always hand out a readable `text/html` flavor -
+      pasting from LibreOffice, Excel or Sheets lost all formatting while the very same payload
+      read fine through `Toolkit` - so every `text/html` flavor is tried in order
+      (`document=all` first) and the payload with the most formatting markers wins
+      (`XlsClipboard.richness`): one flavor may return a bare `<table>` while another has the
+      styles. The system clipboard is used when the platform one has no readable table *and*
+      describes the same text (otherwise a test's own `StringSelection` would be overridden by
+      whatever the OS clipboard holds). `XlsClipboardTest` and
+      `testPanelFallsBackToTheSystemClipboardForHtml` keep that path honest. All of that is logged
+      at **debug** only (`Help | Diagnostic Tools | Debug Log Settings`,
+      `#org.cprime.xlsviewer`): the chosen source, payload length, formatting markers, the
+      clipboard flavors when nothing was found, and the payload head of a table that arrived
+      without any cell formatting. Keep it at debug - a successful paste must not write to
+      `idea.log`.
+    - **`<style>` only works when it sits in `<head>` for the JDK parser.** Google Sheets puts its
+      style sheet into the body (inside `google-sheets-html-origin`), so the rules are collected
+      from the markup with a regex *before* parsing (`HtmlClipboard.STYLE_BLOCK` ->
+      `HtmlReader.addRules`). Without that, a Sheets paste keeps its inline fills but loses the
+      `td {border: ...}` rule.
+    - the Windows `HTML Format` payload is built in `HtmlClipboard.document` (header, byte
+      offsets, `<!--StartFragment-->`/`<!--EndFragment-->`) and published as
+      `text/html;document=all`; the JDK writes that flavor verbatim to the native clipboard.
+      Do not rely on the JDK to wrap a bare fragment: it adds no fragment markers and
+      `SourceURL:about:blank`, which is a needless risk with LibreOffice.
+    - the optional RTF flavor (Settings | Tools | XLS Viewer, off by default) exists because
+      LibreOffice Calc and Excel prefer RTF over HTML: their paste priority is
+      `... Biff8 -> RTF -> HTML -> text`. RTF carries cell borders and exact font sizes, which
+      HTML cannot for LibreOffice, but it has no number formats - the target guesses from the
+      text. Calibrated against LibreOffice: border widths 15/45/60 twips become THIN/MEDIUM/
+      THICK, `\brdrnil` becomes a *hairline* (so omit border tokens instead), a cell paragraph
+      needs its own `\pard\intbl` or the alignment of one cell applies to the whole row, and a
+      control word must be followed by a space before text (`\i 1.50`, otherwise `\i1` is read
+      as italic-with-parameter).
     - BIFF8 uses XF 15 as the default cell record while `getCellStyleAt(0)` is "Normal", so
       never compare `styleId` with 0; use `CellStyleModel.sameAppearance`;
     - formulas are not transferred, their cached value is pasted; a `DateValue` with a
-      per-cell format must be written *after* `SetCellFormat` so the cloned style starts from
+      per-cell format must be written *after* the style edit so the cloned style starts from
       the copied XF;
+    - "paste formatting only" must keep values and formulas: a formula cell only gets the style
+      edit, its display text is recomputed from `numericValue` with the new number format;
     - the selection of a whole row/column is trimmed to the used range before copying, and a
       block is limited to `ClipboardBlock.MAX_CELLS`, otherwise a full `.xlsx` column would
       allocate a million cells;
     - paste must stay behind `editableNow()`/`editingEnabled`, and the clipboard key bindings
-      must not fire while the cell editor has focus.
+      must not fire while the cell editor has focus;
+    - "paste values only" and "paste formatting only" derive their shortcuts from the paste
+      stroke found in the keymap (Shift / Alt added), so they follow a rebound paste and stay
+      platform-correct. They are grid input-map bindings, like `Ctrl+V` itself: IDE actions such
+      as "Paste from History" require a `PasteProvider` and are disabled in the grid, so the
+      strokes reach the component. Do not hardcode `CTRL_DOWN_MASK` and do not register a global
+      action with the same stroke - it would take the keymap binding away from editors.
 - `Log4j API could not find a logging provider` on the first parse is harmless.
 - `install-plugin.ps1` needs the target IDE closed: it fails fast when plugin jars are locked.
 - Git normalizes line endings via `.gitattributes`; the working tree may show CRLF. Do not

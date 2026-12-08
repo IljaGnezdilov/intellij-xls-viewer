@@ -106,4 +106,44 @@ class XlsKeyBindingsTest {
             bindings.redo,
         )
     }
+
+    @Test
+    fun `paste variants add shift and alt to the paste shortcut`() {
+        val shift = InputEvent.SHIFT_DOWN_MASK
+        val alt = InputEvent.ALT_DOWN_MASK
+
+        val windows = XlsKeyBindings.forMenuMask(ctrl)
+        assertEquals(listOf(stroke(KeyEvent.VK_V, ctrl or shift)), windows.pasteValues)
+        assertEquals(listOf(stroke(KeyEvent.VK_V, ctrl or alt)), windows.pasteFormat)
+
+        val mac = XlsKeyBindings.forMenuMask(meta)
+        assertEquals(listOf(stroke(KeyEvent.VK_V, meta or shift)), mac.pasteValues)
+        assertEquals(listOf(stroke(KeyEvent.VK_V, meta or alt)), mac.pasteFormat)
+    }
+
+    @Test
+    fun `paste variants follow a rebound paste shortcut`() {
+        val bindings = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId == IdeActions.ACTION_PASTE) listOf(shortcut(KeyEvent.VK_B, ctrl)) else emptyList()
+        }
+
+        assertEquals(listOf(stroke(KeyEvent.VK_B, ctrl)), bindings.paste)
+        assertEquals(listOf(stroke(KeyEvent.VK_B, ctrl or InputEvent.SHIFT_DOWN_MASK)), bindings.pasteValues)
+        assertEquals(listOf(stroke(KeyEvent.VK_B, ctrl or InputEvent.ALT_DOWN_MASK)), bindings.pasteFormat)
+    }
+
+    @Test
+    fun `a paste variant that is already taken is dropped`() {
+        // the keymap pastes with Ctrl+Shift+V, so "paste values" would collide with it
+        val bindings = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId == IdeActions.ACTION_PASTE) {
+                listOf(shortcut(KeyEvent.VK_V, ctrl or InputEvent.SHIFT_DOWN_MASK))
+            } else {
+                emptyList()
+            }
+        }
+
+        assertEquals(listOf(stroke(KeyEvent.VK_V, ctrl or InputEvent.SHIFT_DOWN_MASK)), bindings.paste)
+        assertTrue(bindings.pasteValues.isEmpty())
+    }
 }

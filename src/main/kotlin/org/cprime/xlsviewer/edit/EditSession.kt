@@ -5,7 +5,9 @@ import org.apache.poi.ss.usermodel.FormulaError
 import org.cprime.xlsviewer.model.CellKind
 import org.cprime.xlsviewer.model.CellModel
 import org.cprime.xlsviewer.model.CellRange
+import org.cprime.xlsviewer.model.CellStyleModel
 import org.cprime.xlsviewer.model.SheetModel
+import org.cprime.xlsviewer.model.StyleTable
 import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.CellFormatting
 import java.util.Locale
@@ -45,6 +47,19 @@ class EditSession(
     private val undoStack = ArrayList<AppliedEdit>()
     private val redoStack = ArrayList<AppliedEdit>()
 
+    /**
+     * Formatting pasted from other workbooks, keyed by the style id this session assigned to it.
+     * Those ids start at [StyleTable.PORTABLE_BASE] and have no XF record: the grid renders them
+     * from this map, and [WorkbookEdit.SetCellStyle] makes POI create the record on save.
+     */
+    private val portableStyles = HashMap<Int, CellStyleModel>()
+    private val portableIds = HashMap<CellStyleModel, Int>()
+
+    /** Last table handed to the sheets, so a merged table is not rebuilt on every edit. */
+    private var mergedTable: StyleTable? = null
+    private var nextPortableStyle = StyleTable.PORTABLE_BASE
+    private var stylesRegistered = false
+
     val baselineBytes: ByteArray get() = baseline
 
     val isModified: Boolean get() = journal.isNotEmpty()
@@ -55,12 +70,53 @@ class EditSession(
 
     fun journalSnapshot(): List<WorkbookEdit> = journal.toList()
 
-    /** Replaces the document and re-applies the editor's spare-tail invariant. */
+    /** Replaces the document and re-applies the editor's invariants. */
     private fun assign(value: XlsDocument) {
-        document = value.withTail()
+        document = value.withTail().withPortableStyles()
     }
 
     private fun XlsDocument.withTail(): XlsDocument = if (spareTail) padded() else this
+
+    /**
+     * Adds the formatting pasted from other workbooks to every style table of [this] document.
+     * The parser builds one table per workbook, so the merged table has to be installed once and
+     * then reused: rebuilding it per cell edit would copy the whole style map on every keystroke.
+     */
+    private fun XlsDocument.withPortableStyles(): XlsDocument {
+        if (portableStyles.isEmpty()) return this
+        val current = sheets.firstOrNull()?.styles ?: return this
+        if (mergedTable === current) return this
+        val merged = current.withStyles(portableStyles)
+        mergedTable = merged
+        return withStyleTable(merged)
+    }
+
+    /**
+     * Registers formatting copied from another workbook and returns the style id of this
+     * session. Equal appearances share one id, so a pasted block adds at most a handful of
+     * styles no matter how many cells it has.
+     */
+    private fun registerStyle(style: CellStyleModel): Int {
+        val normalized = style.copy(index = 0)
+        portableIds[normalized]?.let { return it }
+        val id = nextPortableStyle++
+        portableIds[normalized] = id
+        portableStyles[id] = normalized
+        // The table the sheets reference was merged from the styles known at that moment; a new
+        // id is not in it yet, so the next assign has to build it again. Without this only the
+        // first cross-workbook paste of a session shows its formatting: the later cells point at
+        // ids the table does not hold and fall back to the workbook default.
+        mergedTable = null
+        stylesRegistered = true
+        return id
+    }
+
+    private fun clearPortableStyles() {
+        portableStyles.clear()
+        portableIds.clear()
+        mergedTable = null
+        stylesRegistered = false
+    }
 
     /**
      * Applies a typed value to the model and records it in the journal. Returns the cell that is
@@ -83,59 +139,188 @@ class EditSession(
     }
 
     /**
-     * Pastes a copied block. Formatting is only applied when [block] was copied from this very
-     * workbook; otherwise the cells are pasted as values into the existing formatting.
+     * Pastes a copied block.
+     *
+     * Formatting travels two ways. A block copied from this very workbook reuses the XF records
+     * of its style ids ([WorkbookEdit.SetCellFormat]), which keeps the parts of the appearance
+     * the viewer does not model. A block from another workbook carries a portable description of
+     * every style instead, and [WorkbookEdit.SetCellStyle] makes the saved workbook build them.
+     * Without any formatting hint the cells are pasted as values into the existing formatting.
      */
     fun applyPaste(
         sheetIndex: Int,
         targetRow: Int,
         targetCol: Int,
         block: ClipboardBlock,
-        applyFormatting: Boolean,
+        sameWorkbook: Boolean,
+        mode: PasteMode = PasteMode.ALL,
     ): PasteResult? {
+        if (block.rowCount <= 0 || block.colCount <= 0) return null
+        return pasteCells(sheetIndex, targetRow, targetCol, block.rowCount, block.colCount) { row, col ->
+            val cell = block.rows.getOrNull(row)?.getOrNull(col) ?: return@pasteCells null
+            val style = when {
+                mode == PasteMode.VALUES_ONLY -> null
+                sameWorkbook && cell.styleId < StyleTable.PORTABLE_BASE -> PasteStyle.Record(cell.styleId)
+                else -> block.styleOf(cell)?.let { PasteStyle.Portable(registerStyle(it), it.copy(index = 0)) }
+            }
+            when (mode) {
+                PasteMode.FORMAT_ONLY -> PasteSource(style) { existing -> formattedValue(existing) }
+                else -> {
+                    val value = clipboardValue(cell, block)
+                    PasteSource(style) { value }
+                }
+            }
+        }
+    }
+
+    /**
+     * Pastes a table read from an HTML fragment of Excel, LibreOffice or Google Sheets. The
+     * cells are already typed by [CellValueParser]; the styles are portable descriptions, just
+     * like those of a block copied from another workbook.
+     */
+    fun applyHtml(
+        sheetIndex: Int,
+        targetRow: Int,
+        targetCol: Int,
+        table: HtmlTable,
+        mode: PasteMode = PasteMode.ALL,
+    ): PasteResult? {
+        if (table.rowCount <= 0 || table.colCount <= 0) return null
+        val base = sheetAt(sheetIndex)?.styles?.default ?: HtmlStyle.NEUTRAL
+        return pasteCells(sheetIndex, targetRow, targetCol, table.rowCount, table.colCount) { row, col ->
+            val cell = table.rows.getOrNull(row)?.getOrNull(col) ?: return@pasteCells null
+            val style = if (mode == PasteMode.VALUES_ONLY) {
+                null
+            } else {
+                cell.style?.let { description ->
+                    val resolved = description.resolve(base)
+                    PasteStyle.Portable(registerStyle(resolved), resolved)
+                }
+            }
+            when (mode) {
+                PasteMode.FORMAT_ONLY -> PasteSource(style) { existing -> formattedValue(existing) }
+                else -> PasteSource(style) { cell.value }
+            }
+        }
+    }
+
+    /**
+     * The single paste loop: resolves the style and the value of every cell, applies the value to
+     * the model and records the journal entries. [source] is called before anything is written,
+     * because registering a portable style has to reach the style table first.
+     */
+    private fun pasteCells(
+        sheetIndex: Int,
+        targetRow: Int,
+        targetCol: Int,
+        rowCount: Int,
+        colCount: Int,
+        source: (rowOffset: Int, colOffset: Int) -> PasteSource?,
+    ): PasteResult? {
+        sheetAt(sheetIndex) ?: return null
+        val sources = ArrayList<Array<PasteSource?>>(rowCount)
+        for (row in 0 until rowCount) {
+            sources += Array(colCount) { col -> source(row, col) }
+        }
+        if (stylesRegistered) {
+            stylesRegistered = false
+            assign(document)
+        }
         val sheet = grownToFit(
             sheetAt(sheetIndex) ?: return null,
             targetRow,
             targetCol,
-            block.rowCount,
-            block.colCount,
+            rowCount,
+            colCount,
         ) ?: return null
-        val range = pastedRange(sheet, targetRow, targetCol, block.rowCount, block.colCount) ?: return null
-        val clipped = range.rowCount < block.rowCount || range.colCount < block.colCount
+        val range = pastedRange(sheet, targetRow, targetCol, rowCount, colCount) ?: return null
+        val clipped = range.rowCount < rowCount || range.colCount < colCount
         val changes = ArrayList<BlockChange>()
         val edits = ArrayList<WorkbookEdit>()
         for (row in range.startRow..range.endRow) {
-            val sourceRow = block.rows.getOrNull(row - targetRow) ?: continue
+            val sourceRow = sources.getOrNull(row - targetRow) ?: continue
             for (col in range.startCol..range.endCol) {
                 if (isMergeCovered(sheet, row, col)) continue
-                val source = sourceRow.getOrNull(col - targetCol) ?: continue
-                val value = clipboardValue(source, block, applyFormatting) ?: continue
+                val cell = sourceRow.getOrNull(col - targetCol) ?: continue
                 val existing = sheet.cell(row, col)
-                val seed = if (applyFormatting) {
-                    CellModel(
-                        row = row,
-                        col = col,
-                        kind = source.kind,
-                        text = source.text,
-                        styleId = source.styleId,
-                        formatOverride = source.formatOverride,
-                        numericValue = source.numeric,
-                    )
-                } else {
-                    existing
+                val styleId = when (val style = cell.style) {
+                    null -> null
+                    is PasteStyle.Record -> style.index
+                    is PasteStyle.Portable -> style.id
                 }
-                val updated = buildCell(sheet, row, col, seed, value)
+                val value = cell.value(existing)
+                val updated = if (value != null) {
+                    val seed = styleId?.let { CellModel(row, col, CellKind.BLANK, "", it) } ?: existing
+                    buildCell(sheet, row, col, seed, value)
+                } else {
+                    restyleCell(sheet, row, col, existing, styleId)
+                }
                 if (existing == null && updated == null) continue
                 if (existing != null && updated != null && sameCell(existing, updated)) continue
-                if (applyFormatting) {
-                    edits += WorkbookEdit.SetCellFormat(sheetIndex, row, col, source.styleId)
+                if (styleId != null) {
+                    val portable = cell.style as? PasteStyle.Portable
+                    edits += if (portable != null) {
+                        WorkbookEdit.SetCellStyle(sheetIndex, row, col, portable.model)
+                    } else {
+                        WorkbookEdit.SetCellFormat(sheetIndex, row, col, styleId)
+                    }
                 }
-                edits += WorkbookEdit.SetCell(sheetIndex, row, col, value)
+                if (value != null) edits += WorkbookEdit.SetCell(sheetIndex, row, col, value)
                 changes += BlockChange(row, col, existing, updated)
             }
         }
         commitBlock(sheetIndex, sheet, changes, edits)
         return PasteResult(range, clipped, changes.size)
+    }
+
+    /** The value an already filled cell keeps when only its formatting is pasted. */
+    private fun formattedValue(existing: CellModel?): CellValue? = when {
+        existing == null -> CellValue.Blank
+        // A formula and an error value survive "paste formatting": only the style is rewritten.
+        existing.formula != null -> null
+        existing.kind == CellKind.ERROR -> null
+        existing.kind == CellKind.BLANK -> CellValue.Blank
+        existing.kind == CellKind.TEXT -> CellValue.Text(existing.text)
+        existing.kind == CellKind.BOOLEAN -> CellValue.BooleanValue(existing.text.equals("TRUE", ignoreCase = true))
+        else -> existing.numericValue?.let { CellValue.Number(it) }
+    }
+
+    /**
+     * Re-applies only the formatting of a cell whose value cannot be rewritten, i.e. a formula.
+     * The display text of a numeric result is recomputed with the new number format, so the grid
+     * does not wait for the next parse to show it.
+     */
+    private fun restyleCell(
+        sheet: SheetModel,
+        row: Int,
+        col: Int,
+        existing: CellModel?,
+        styleId: Int?,
+    ): CellModel? {
+        if (existing == null) return styleId?.let { CellModel(row, col, CellKind.BLANK, "", it) }
+        if (styleId == null) return existing
+        val style = sheet.styles[styleId]
+        val numeric = existing.numericValue
+        if (numeric == null) {
+            return CellModel(row, col, existing.kind, existing.text, styleId, formula = existing.formula)
+        }
+        val text = CellFormatting.formatNumber(
+            numeric,
+            style.dataFormatIndex,
+            style.dataFormat,
+            document.date1904,
+            locale,
+        )
+        val isDate = CellFormatting.isDateFormat(style.dataFormatIndex, style.dataFormat)
+        return CellModel(
+            row,
+            col,
+            if (isDate) CellKind.DATE else CellKind.NUMBER,
+            text,
+            styleId,
+            formula = existing.formula,
+            numericValue = numeric,
+        )
     }
 
     /** Pastes values as if they were typed into the cells: the target formatting is kept. */
@@ -333,7 +518,11 @@ class EditSession(
 
     fun commitSave(savedBytes: ByteArray, savedDocument: XlsDocument? = null) {
         baseline = savedBytes
-        if (savedDocument != null) assign(savedDocument)
+        if (savedDocument != null) {
+            // The saved workbook carries real XF records now, so the pasted styles are gone.
+            clearPortableStyles()
+            assign(savedDocument)
+        }
         baselineDocument = document
         journal.clear()
         undoStack.clear()
@@ -342,6 +531,7 @@ class EditSession(
 
     /** Drops all unsaved changes and returns the document that corresponds to the baseline bytes. */
     fun discardChanges(): XlsDocument {
+        clearPortableStyles()
         assign(baselineDocument)
         journal.clear()
         undoStack.clear()
@@ -411,7 +601,7 @@ class EditSession(
     private fun blockChanges(entry: AppliedEdit.Block, before: Boolean): Map<Long, CellModel?> =
         entry.cells.associate { CellRange.keyOf(it.row, it.col) to (if (before) it.before else it.after) }
 
-    private fun clipboardValue(cell: ClipboardCell, block: ClipboardBlock, sameWorkbook: Boolean): CellValue? {
+    private fun clipboardValue(cell: ClipboardCell, block: ClipboardBlock): CellValue? {
         return when (cell.kind) {
             CellKind.BLANK -> CellValue.Blank
             CellKind.TEXT -> CellValue.Text(cell.text)
@@ -423,19 +613,14 @@ class EditSession(
             CellKind.NUMBER -> CellValue.Number(cell.numeric ?: cell.text.toDoubleOrNull() ?: return null)
             CellKind.DATE -> {
                 val serial = cell.numeric ?: cell.text.toDoubleOrNull() ?: return null
-                if (sameWorkbook) {
-                    val override = cell.formatOverride
-                    if (override != null) {
-                        val date = runCatching { DateUtil.getLocalDateTime(serial, block.date1904).toLocalDate() }
-                            .getOrNull()
-                        if (date != null) CellValue.DateValue(date, override) else CellValue.Number(serial)
-                    } else {
-                        CellValue.Number(serial)
-                    }
+                val date = runCatching { DateUtil.getLocalDateTime(serial, block.date1904).toLocalDate() }
+                    .getOrNull() ?: return CellValue.Number(serial)
+                val override = cell.formatOverride
+                if (override != null) {
+                    // A date typed into a cell without a date format keeps its own format.
+                    CellValue.DateValue(date, override)
                 } else {
-                    // Different workbook: the serial may belong to the other date system.
-                    val date = runCatching { DateUtil.getLocalDateTime(serial, block.date1904).toLocalDate() }
-                        .getOrNull() ?: return CellValue.Number(serial)
+                    // The serial may belong to the other date system; the style pastes the format.
                     CellValue.Number(DateUtil.getExcelDate(date, document.date1904))
                 }
             }
@@ -579,7 +764,8 @@ class EditSession(
             is WorkbookEdit.InsertColumns -> sheet != null && edit.count > 0 && edit.col in 0..<maxCols &&
                 edit.col.toLong() + edit.count <= maxCols
             is WorkbookEdit.DeleteColumns -> sheet != null && edit.count > 0 && edit.col in 0..<maxCols
-            is WorkbookEdit.SetCellFormat, is WorkbookEdit.ClearFormat, is WorkbookEdit.ClearValues -> false
+            is WorkbookEdit.SetCellFormat, is WorkbookEdit.SetCellStyle,
+            is WorkbookEdit.ClearFormat, is WorkbookEdit.ClearValues -> false
             is WorkbookEdit.SetNumber -> false
             is WorkbookEdit.InsertSheet -> edit.sheetIndex in 0..document.sheets.size &&
                 SheetNames.problem(edit.name, document.sheets.map { it.name }) == null
@@ -661,3 +847,27 @@ class EditSession(
         data class Block(val entry: AppliedEdit.Block) : RedoPlan
     }
 }
+
+/** What a paste writes: values and formatting, values only, or formatting only. */
+enum class PasteMode { ALL, VALUES_ONLY, FORMAT_ONLY }
+
+/** Where the formatting of one pasted cell comes from. */
+private sealed interface PasteStyle {
+    /** An XF record of this workbook, reused as is. */
+    data class Record(val index: Int) : PasteStyle
+
+    /**
+     * Formatting copied from another workbook. [id] is the style id of the session (in the
+     * portable range), [model] is the description the writer has to turn into a record.
+     */
+    data class Portable(val id: Int, val model: CellStyleModel) : PasteStyle
+}
+
+/**
+ * One cell of a paste: its formatting and the value to write. [value] returns `null` when the
+ * cell keeps its current value, which is what "paste formatting only" does for formulas.
+ */
+private class PasteSource(
+    val style: PasteStyle?,
+    val value: (CellModel?) -> CellValue?,
+)

@@ -44,8 +44,9 @@ object WorkbookWriter {
         val workbook = openWorkbook(source, format)
         return workbook.use { book ->
             val styleCache = HashMap<StyleKey, CellStyle>()
+            val portableStyles = PortableStyles(book)
             for (edit in edits) {
-                applyEdit(book, edit, styleCache)
+                applyEdit(book, edit, styleCache, portableStyles)
             }
             recalculateFormulas(book)
             ByteArrayOutputStream().use { output ->
@@ -64,7 +65,12 @@ object WorkbookWriter {
         throw EditException("Cannot open the workbook for editing: ${throwable.message ?: throwable.javaClass.simpleName}", throwable)
     }
 
-    private fun applyEdit(workbook: Workbook, edit: WorkbookEdit, styleCache: MutableMap<StyleKey, CellStyle>) {
+    private fun applyEdit(
+        workbook: Workbook,
+        edit: WorkbookEdit,
+        styleCache: MutableMap<StyleKey, CellStyle>,
+        portableStyles: PortableStyles,
+    ) {
         try {
             when (edit) {
                 is WorkbookEdit.InsertSheet -> insertSheet(workbook, edit)
@@ -73,6 +79,7 @@ object WorkbookWriter {
                 is WorkbookEdit.SetCell,
                 is WorkbookEdit.SetNumber,
                 is WorkbookEdit.SetCellFormat,
+                is WorkbookEdit.SetCellStyle,
                 is WorkbookEdit.ClearFormat,
                 is WorkbookEdit.ClearValues,
                 is WorkbookEdit.InsertRows,
@@ -82,7 +89,7 @@ object WorkbookWriter {
                 -> {
                     val sheet = runCatching { workbook.getSheetAt(edit.sheetIndex) }.getOrNull()
                         ?: throw EditException("Sheet #${edit.sheetIndex + 1} does not exist")
-                    applySheetEdit(sheet, edit, styleCache)
+                    applySheetEdit(sheet, edit, styleCache, portableStyles)
                 }
             }
         } catch (editFailure: EditException) {
@@ -92,11 +99,17 @@ object WorkbookWriter {
         }
     }
 
-    private fun applySheetEdit(sheet: Sheet, edit: WorkbookEdit, styleCache: MutableMap<StyleKey, CellStyle>) {
+    private fun applySheetEdit(
+        sheet: Sheet,
+        edit: WorkbookEdit,
+        styleCache: MutableMap<StyleKey, CellStyle>,
+        portableStyles: PortableStyles,
+    ) {
         when (edit) {
             is WorkbookEdit.SetCell -> applySetCell(sheet, edit, styleCache)
             is WorkbookEdit.SetNumber -> applySetNumber(sheet, edit, styleCache)
             is WorkbookEdit.SetCellFormat -> applyCellFormat(sheet, edit)
+            is WorkbookEdit.SetCellStyle -> applyCellStyle(sheet, edit, portableStyles)
             is WorkbookEdit.ClearFormat -> clearFormat(sheet, edit)
             is WorkbookEdit.ClearValues -> clearValues(sheet, edit)
             is WorkbookEdit.InsertRows -> insertRows(sheet, edit.row, edit.count)
@@ -220,6 +233,22 @@ object WorkbookWriter {
         val row = sheet.getRow(edit.row) ?: sheet.createRow(edit.row)
         val cell = row.getCell(edit.col) ?: row.createCell(edit.col)
         cell.cellStyle = cellStyleAt(sheet.workbook, edit.xfIndex)
+    }
+
+    /**
+     * Applies formatting that was copied from another workbook. The style has no XF record here,
+     * so one is created from the description - once per distinct appearance, because
+     * [PortableStyles] caches what it built.
+     */
+    private fun applyCellStyle(sheet: Sheet, edit: WorkbookEdit.SetCellStyle, portableStyles: PortableStyles) {
+        val maxRows = sheet.workbook.spreadsheetVersion.lastRowIndex
+        val maxCols = sheet.workbook.spreadsheetVersion.lastColumnIndex
+        if (edit.row !in 0..maxRows || edit.col !in 0..maxCols) {
+            throw EditException("Cell ${edit.row + 1}:${edit.col + 1} is outside the sheet")
+        }
+        val row = sheet.getRow(edit.row) ?: sheet.createRow(edit.row)
+        val cell = row.getCell(edit.col) ?: row.createCell(edit.col)
+        cell.cellStyle = portableStyles.cellStyle(edit.style)
     }
 
     private fun clearFormat(sheet: Sheet, edit: WorkbookEdit.ClearFormat) {

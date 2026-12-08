@@ -23,6 +23,23 @@ class XlsViewerSettingsTest {
     }
 
     @Test
+    fun `rich text on the clipboard is opt-in`() {
+        assertFalse(XlsViewerSettings.State().rtfClipboard, "RTF costs number formats, so it is off by default")
+    }
+
+    @Test
+    fun `the rtf clipboard flag survives serialization`() {
+        val state = XlsViewerSettings.State().apply { rtfClipboard = true }
+
+        val restored = XmlSerializer.deserialize(
+            XmlSerializer.serialize(state),
+            XlsViewerSettings.State::class.java,
+        )
+
+        assertTrue(restored.rtfClipboard)
+    }
+
+    @Test
     fun `close action survives serialization`() {
         val state = XlsViewerSettings.State().apply { closeAction = CloseAction.DISCARD }
 

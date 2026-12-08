@@ -65,9 +65,10 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
 
 **User interface**
 - range selection with the mouse and with `Shift`+arrows;
-- `Ctrl+C` copies the selection as TSV and `Ctrl+V` pastes it back with cell
-  formatting (`⌘C` / `⌘V` on macOS); the text also pastes into Excel/LibreOffice
-  and vice versa;
+- `Ctrl+C` copies the selection as TSV, as an HTML table and as a rich block, and
+  `Ctrl+V` pastes it back with cell formatting (`⌘C` / `⌘V` on macOS); the HTML
+  table also pastes into Excel, LibreOffice and Google Sheets with its
+  formatting, and copying there pastes into the viewer the same way;
 - zoom 50–300 %, grid toggle, "Excel colors" mode;
 - the background of unfilled cells comes from the IDE theme; near-black text on
   a dark theme is automatically replaced with a contrasting color;
@@ -91,10 +92,25 @@ Writable workbooks open with editing enabled:
   text (for example `'=1+1`), and a value starting with `=` is rejected because
   formula editing is not supported yet;
 - `Ctrl+C` / `Ctrl+V` (`⌘C` / `⌘V` on macOS) copy and paste a block of cells.
-  Inside one workbook the paste keeps the full cell formatting (font, fill,
-  borders, alignment, number format); a block copied from another workbook or
-  from Excel is pasted as values into the existing formatting. Formulas are
-  pasted as their computed values, and the block is limited to 100 000 cells;
+  Formatting (font, fill, borders, alignment, number format) travels inside one
+  workbook and between workbooks, and through Excel, LibreOffice and Google
+  Sheets, which read and write the same HTML table the clipboard carries. A
+  workbook that is written by those applications can express a little less than
+  the viewer: pattern fills other than a solid one, protection, diagonal borders
+  and rich text are kept only inside one workbook. LibreOffice receives fonts as
+  the seven HTML sizes (7/10/12/14/18/24/36 pt) and does not import cell borders
+  from HTML at all;
+- "Also put Rich Text Format on the clipboard" in Settings | Tools | XLS Viewer
+  (off by default) adds an RTF table next to HTML. LibreOffice and Excel prefer RTF
+  over HTML, so this is the only way to carry cell borders and exact font sizes
+  into them - at the price of number formats, which RTF cannot describe: those
+  applications guess them from the displayed text, so the format may differ and an
+  unusual currency notation may be pasted as text;
+- `Ctrl+Shift+V` (`⌘⇧V`) pastes values only and keeps the target formatting;
+  `Ctrl+Alt+V` (`⌘⌥V`) pastes formatting only and keeps the target values, the
+  same commands as "Paste values only" and "Paste formatting only" in the
+  context menu. Formulas are pasted as their computed values, and a block is
+  limited to 100 000 cells;
 - right-click a cell, a row or a column header for "Copy", "Paste", "Clear
   contents" and "Clear formatting". "Clear formatting" resets the cell to the
   default style and keeps the value (a date then shows its serial number, exactly
@@ -262,11 +278,17 @@ git lfs pull
 
 - formats: `.xls` (BIFF8) and `.xlsx`; `.xlsm`, `.xltx`, `.xlsb` and `.ods` are
   not claimed by the editor or the diff tool;
-- editing covers cell values, copy/paste (values and formatting inside one
-  workbook), row/column insertion/deletion and worksheet creation, renaming and
-  deletion. Cell and sheet formatting cannot be changed (no font/fill/border
-  editors) and formulas cannot be entered. Copy/paste does not copy merged ranges,
-  row heights or column widths;
+- editing covers cell values, copy/paste (values, values only or formatting only,
+  inside one workbook and between workbooks), row/column insertion/deletion and
+  worksheet creation, renaming and deletion. Cell and sheet formatting cannot be
+  changed (no font/fill/border editors) and formulas cannot be entered.
+  Copy/paste does not copy merged ranges, row heights or column widths;
+- formatting that goes through the HTML clipboard of Excel, LibreOffice or Google
+  Sheets is limited to what those applications understand: a solid fill, four
+  borders, the font, alignment, wrapping and the number format. LibreOffice takes
+  fonts as seven HTML sizes and ignores cell borders in HTML, so borders reach it
+  only through the optional Rich Text Format flavor (Settings | Tools | XLS
+  Viewer), which in turn cannot describe number formats;
 - a worksheet restored by a diff revert keeps its values only: formats, widths,
   merged regions and formulas are lost, and worksheets with more than 100 000
   cells are not recreated at all;
@@ -343,8 +365,8 @@ gradlew test
 The offscreen renderer puts PNGs into `build/reports/render/`:
 `formatting.png`, `formatting-xlsx.png`, `formatting-scrolled.png`, `large.png`,
 `diff.png`, `diff-xlsx.png`, `diff-selection.png`, `diff-collapsed.png`,
-`diff-collapsed-gaps.png`, `diff-150.png` — handy for checking the rendering
-without launching the IDE.
+`diff-collapsed-gaps.png`, `diff-150.png`, `paste-cross-workbook.png` — handy for
+checking the rendering without launching the IDE.
 
 ## Architecture
 
@@ -365,6 +387,10 @@ ui/      GridGeometry       prefix sums of heights/widths, binary search for a c
          XlsTheme           colors matching the IDE theme, "Excel colors", diff colors
 editor/  XlsFileEditorProvider / XlsFileEditor / XlsEditorPanel
 edit/    WorkbookWriter / WorkbookFileWriter   POI journal replay + guarded file write
+         PortableStyles                     cell style description -> POI style record
+         ClipboardBlock                     copied cells + portable styles, clipboard codec
+         HtmlClipboard                      HTML table export/import (Excel, LibreOffice,
+                                            Google Sheets) and the Windows CF_HTML wrapper
          FileContentWatcher                 reload after a write made outside the IDE
 diff/    XlsDiffTool / XlsDiffToolRegistrar   integration with the platform DiffTool API
          XlsDiffViewer / XlsDiffPanel       two panes, synchronized scrolling, tabs
