@@ -316,7 +316,12 @@ object DiffRevert {
         return edits
     }
 
-    private fun appendValue(
+    /**
+     * Appends the journal edit that writes [source] into one cell. Shared with the merge writer,
+     * which transfers theirs values (plus the number format and the date-system conversion) the
+     * same way a diff revert does.
+     */
+    internal fun appendValue(
         out: MutableList<WorkbookEdit>,
         sheetIndex: Int,
         sourceSheet: SheetModel,
@@ -375,7 +380,7 @@ object DiffRevert {
         }
     }
 
-    private fun numberFormat(sheet: SheetModel, cell: CellModel): String? {
+    internal fun numberFormat(sheet: SheetModel, cell: CellModel): String? {
         val format = cell.formatOverride ?: runCatching { sheet.styles[cell.styleId].dataFormat }.getOrNull()
         return format?.takeIf { it.isNotBlank() && !it.equals("General", ignoreCase = true) }
     }
@@ -384,7 +389,7 @@ object DiffRevert {
      * Serial dates are stored in the workbook's own date system; writing a 1904 serial into a
      * 1900 workbook would shift the date by four years. Shifting the serial keeps the time part.
      */
-    private fun convertDateSerial(serial: Double, source1904: Boolean, target1904: Boolean): Double =
+    internal fun convertDateSerial(serial: Double, source1904: Boolean, target1904: Boolean): Double =
         if (source1904 == target1904) serial else serial + if (target1904) -DATE_SYSTEM_OFFSET else DATE_SYSTEM_OFFSET
 
     private fun isFormattingOnly(left: CellModel?, right: CellModel?): Boolean =

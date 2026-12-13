@@ -4,6 +4,7 @@ import com.intellij.ui.JBColor
 import com.intellij.util.ui.UIUtil
 import org.cprime.xlsviewer.model.CellStyleModel
 import org.cprime.xlsviewer.model.DiffMark
+import org.cprime.xlsviewer.model.MergeMark
 import java.awt.Color
 import javax.swing.UIManager
 
@@ -32,6 +33,8 @@ class XlsTheme private constructor(
     val diffChanged: Color,
     val diffAdded: Color,
     val diffDeleted: Color,
+    val mergeConflict: Color,
+    val mergeResolved: Color,
     val placeholderBackground: Color,
     val placeholderStripe: Color,
     val gapLine: Color,
@@ -59,9 +62,23 @@ class XlsTheme private constructor(
         return Color(base.red, base.green, base.blue, DIFF_TINT_ALPHA)
     }
 
+    fun mergeColor(mark: MergeMark): Color = when (mark) {
+        MergeMark.CONFLICT -> mergeConflict
+        MergeMark.RESOLVED -> mergeResolved
+    }
+
+    fun mergeTint(mark: MergeMark): Color {
+        val base = mergeColor(mark)
+        val alpha = if (mark == MergeMark.CONFLICT) MERGE_TINT_ALPHA else 0
+        return Color(base.red, base.green, base.blue, alpha)
+    }
+
     companion object {
         private const val SELECTION_ALPHA = 60
         private const val DIFF_TINT_ALPHA = 34
+
+        /** Stronger than [DIFF_TINT_ALPHA]: an unresolved conflict has to stand out from the diff marks. */
+        private const val MERGE_TINT_ALPHA = 68
 
         fun current(originalColors: Boolean): XlsTheme {
             val dark = !JBColor.isBright()
@@ -93,6 +110,8 @@ class XlsTheme private constructor(
                 diffChanged = if (dark) Color(0xF2C14E) else Color(0xD89E00),
                 diffAdded = if (dark) Color(0x4CC26A) else Color(0x2C9A48),
                 diffDeleted = if (dark) Color(0xF06A6A) else Color(0xC93B3B),
+                mergeConflict = if (dark) Color(0xE8833A) else Color(0xC25E00),
+                mergeResolved = if (dark) Color(0x7AA8E0) else Color(0x3A6EB0),
                 placeholderBackground = if (originalColors) Color(0xEF, 0xEF, 0xEF) else blend(sheetBackground, defaultText, 0.06),
                 placeholderStripe = if (originalColors) Color(0xD8, 0xD8, 0xD8) else blend(sheetBackground, defaultText, 0.13),
                 gapLine = if (originalColors) Color(0x90, 0x90, 0x90) else blend(sheetBackground, defaultText, 0.38),

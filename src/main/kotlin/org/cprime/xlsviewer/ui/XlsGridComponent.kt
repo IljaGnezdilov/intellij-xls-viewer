@@ -15,6 +15,7 @@ import org.cprime.xlsviewer.model.CellStyleModel
 import org.cprime.xlsviewer.model.DiffMark
 import org.cprime.xlsviewer.model.FontModel
 import org.cprime.xlsviewer.model.HAlign
+import org.cprime.xlsviewer.model.MergeMark
 import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.model.VAlign
 import java.awt.BasicStroke
@@ -931,6 +932,14 @@ class XlsGridComponent : JComponent(), Scrollable {
             g2.fillRect(rect.x, rect.y, rect.width, rect.height)
         }
 
+        // Merge view: an unresolved conflict gets a stronger tint than a diff mark; a resolved
+        // one stays tint-free (only its outline below) so handled spots do not shout.
+        val mergeMark = diff?.mergeCellMark(row, col)
+        if (mergeMark == MergeMark.CONFLICT) {
+            g2.color = theme.mergeTint(mergeMark)
+            g2.fillRect(rect.x, rect.y, rect.width, rect.height)
+        }
+
         if (isSelected(row, col, region)) {
             g2.color = theme.selectionFill
             g2.fillRect(rect.x, rect.y, rect.width, rect.height)
@@ -956,6 +965,13 @@ class XlsGridComponent : JComponent(), Scrollable {
         if (outlineMark != null) {
             g2.color = theme.markColor(outlineMark)
             g2.stroke = BasicStroke(MARK_OUTLINE_WIDTH)
+            g2.drawRect(rect.x + 1, rect.y + 1, max(rect.width - 3, 0), max(rect.height - 3, 0))
+            g2.stroke = BasicStroke(1f)
+        }
+
+        if (mergeMark != null) {
+            g2.color = theme.mergeColor(mergeMark)
+            g2.stroke = BasicStroke(if (mergeMark == MergeMark.CONFLICT) MARK_OUTLINE_WIDTH else 1f)
             g2.drawRect(rect.x + 1, rect.y + 1, max(rect.width - 3, 0), max(rect.height - 3, 0))
             g2.stroke = BasicStroke(1f)
         }
