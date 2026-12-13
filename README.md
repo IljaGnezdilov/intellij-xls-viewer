@@ -8,8 +8,10 @@
 Plugin for IntelliJ IDEA **2025.2+ (build 252)**: views Excel workbooks —
 legacy `.xls` (BIFF8) and modern `.xlsx` — renders the formatting the way Excel
 shows it, provides lightweight editing of cell values, copy/paste with cell
-formatting and row/column editing, and compares two workbooks in a diff view
-(including from Git) in the same grid, markers and "Only changes" mode.
+formatting and row/column editing, compares two workbooks in a diff view
+(including from Git) in the same grid, markers and "Only changes" mode, and
+merges three workbooks cell by cell (as the Git conflict resolver and from
+**Tools | Merge Workbooks…**).
 
 Saving an edited workbook rewrites it with Apache POI, so keep important files
 in version control or make a backup before saving.
@@ -274,10 +276,45 @@ git lfs fetch origin
 git lfs pull
 ```
 
+## Merging workbooks
+
+A Git conflict in an `.xls`/`.xlsx` file opens in the plugin's merge window instead of
+the binary viewer, and the same panel works without version control:
+**Tools | Merge Workbooks…** picks your file, the common ancestor (optional) and the
+incoming file.
+
+- The grid shows the merged result, with one-sided changes already applied. A cell both
+  sides changed differently is a **conflict** — an orange tint plus a thick outline; a
+  resolved conflict keeps a thin outline until the merge is applied.
+- Right-click a cell or a block for "Take our value" / "Take their value". "All ours" /
+  "All theirs" in the toolbar resolve every conflict of the whole workbook at once, and
+  the `‹` `›` buttons walk the conflicts of the current sheet, wrapping at the ends.
+- Sheet tabs mark inserted (green), deleted (red) and changed (yellow) worksheets; a
+  renamed worksheet is labelled `old → new`.
+- **Apply** is enabled once no conflict is left. It asks for confirmation and writes the
+  result: the VCS merge then completes as resolved, while **Merge Workbooks…** writes in
+  place into your file. There is no "save as" and no undo — restore the file from version
+  control or `Local History` if the result is not wanted.
+- The merge transfers **values and number formats** only. Fonts, fills, borders, row heights,
+  column widths, merged regions and formulas of your file stay as they are (a formula is
+  written as its cached value), and a value taken from the other side brings its number format
+  along. A worksheet that exists only in the incoming file is added with its values and number
+  formats; one that the incoming file deleted is removed when your side did not edit it. A
+  worksheet with more than 100 000 cells is not added at all.
+- Without a common ancestor — a two-way merge — a cell conflicts only when both files hold
+  different values. Workbooks above 50 MiB and Git LFS stubs are left to the built-in
+  merge tools.
+- Unsaved edits are never lost to a merge: a pending cell edit of an open viewer is
+  committed first, and the merge is refused while that viewer still has unsaved changes or
+  the file changed on disk after the merge was opened.
+- "Enable the workbook merge tool" in Settings | Tools | XLS Viewer (on by default) is the
+  single switch for both entry points: with it off, workbook conflicts open in the binary
+  viewer and the **Merge Workbooks** action is disabled.
+
 ## Limitations
 
 - formats: `.xls` (BIFF8) and `.xlsx`; `.xlsm`, `.xltx`, `.xlsb` and `.ods` are
-  not claimed by the editor or the diff tool;
+  not claimed by the editor, the diff or the merge tool;
 - editing covers cell values, copy/paste (values, values only or formatting only,
   inside one workbook and between workbooks), row/column insertion/deletion and
   worksheet creation, renaming and deletion. Cell and sheet formatting cannot be
@@ -292,6 +329,10 @@ git lfs pull
 - a worksheet restored by a diff revert keeps its values only: formats, widths,
   merged regions and formulas are lost, and worksheets with more than 100 000
   cells are not recreated at all;
+- merging workbooks transfers values and number formats only: the font, fill and borders
+  of your cell stay as they are, a worksheet added by the merge gets its values and number
+  formats only, formatting is never merged, and conflicts must all be resolved before the
+  result can be written;
 - saving rewrites the whole workbook with Apache POI. Unsupported Excel features
   may be lost; keep the file in version control or make a backup;
 - data validation ranges, table ranges, named ranges and some other advanced
@@ -344,9 +385,9 @@ Local installation without a dialog (the IDE must be closed):
 .\install-plugin.ps1 -IdeConfigName IntelliJIdea2026.2  # 2026.2
 ```
 
-After installation, `.xls` and `.xlsx` files open in the XLS Viewer editor, and
+After installation, `.xls` and `.xlsx` files open in the XLS Viewer editor,
 a comparison of two workbooks (or of an `.xls` with an `.xlsx`) opens in the
-plugin's diff viewer.
+plugin's diff viewer, and a Git conflict in a workbook opens in the merge window.
 
 ## Development
 
@@ -358,15 +399,16 @@ gradlew runIde -Psample=build/samples/formatting.xlsx
 # regenerate the demo workbooks (build/samples)
 gradlew generateSamples
 
-# parser, diff and offscreen rendering tests
+# parser, diff, merge and offscreen rendering tests
 gradlew test
 ```
 
 The offscreen renderer puts PNGs into `build/reports/render/`:
 `formatting.png`, `formatting-xlsx.png`, `formatting-scrolled.png`, `large.png`,
 `diff.png`, `diff-xlsx.png`, `diff-selection.png`, `diff-collapsed.png`,
-`diff-collapsed-gaps.png`, `diff-150.png`, `paste-cross-workbook.png` — handy for
-checking the rendering without launching the IDE.
+`diff-collapsed-gaps.png`, `diff-150.png`, `merge.png`, `merge-resolved.png`,
+`paste-cross-workbook.png` — handy for checking the rendering without launching
+the IDE.
 
 ## Architecture
 
@@ -398,6 +440,15 @@ diff/    XlsDiffTool / XlsDiffToolRegistrar   integration with the platform Diff
          DiffSides                          synthetic SheetModels for the panes
          DiffRevert                         revert journals for the context menus
          XlsDiffContents                    reading the diff sides and validating content
+merge/   MergeEngine        three-way cell merge, SAME / AUTO_OURS / AUTO_THEIRS / CONFLICT
+         MergeWriter        journal plan and POI render: values + number formats from the
+                            other side, formatting from your workbook
+         MergeSides         synthetic preview model with conflict anchors
+         MergeInput         the three sides, the output file and its modification stamp
+         XlsMergePanel      merge preview, conflict resolution and the single Apply
+         XlsMergeTool       VCS conflict resolver (diff.merge.MergeTool, order="first")
+         XlsMergeAction / XlsMergeFilesDialog / XlsMergeResultDialog
+                            Tools | Merge Workbooks… and its two dialogs
 ```
 
 Why a custom grid instead of `JTable`: merged cells, freeze panes and exact
@@ -412,6 +463,11 @@ built-in binary viewer is registered by the platform before plugins and would
 otherwise win the selection, and the `diff.DiffTool` extension has no `order`
 attribute. Registering through the public extension API lets the plugin avoid
 internal platform classes.
+
+Merge integration: `com.intellij.diff.merge.MergeTool` *does* have an `order`
+attribute and the platform appends its built-in text and binary merge tools after
+the plugins, so a declarative extension with `order="first"` is enough to win a
+workbook conflict — no programmatic registration is involved.
 
 ## Dependencies
 

@@ -1,10 +1,16 @@
 package org.cprime.xlsviewer.diff
 
+import org.cprime.xlsviewer.model.CellRange
+import org.cprime.xlsviewer.model.DiffMark
+import org.cprime.xlsviewer.model.MergeMark
+import org.cprime.xlsviewer.model.SheetDiffMarks
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createCellChangePair
 import org.cprime.xlsviewer.tools.createColumnAddedPair
 import org.cprime.xlsviewer.tools.createRowAddedPair
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.util.Locale
@@ -75,5 +81,37 @@ class DiffSidesTest {
         assertFalse(model.isHidden(0))
         assertFalse(model.isHidden(1))
         assertFalse(model.isHidden(2))
+    }
+
+    @Test
+    fun `marks without merge conflicts report no merge mark`() {
+        val sheet = diffOf(createCellChangePair()).sheets.single()
+        val left = DiffSides.build(sheet, leftSide = true, collapsed = true, context = 0)
+
+        assertNull(left.diff!!.mergeCellMark(0, 0))
+        assertNull(left.diff!!.mergeCellMark(30, 2))
+    }
+
+    @Test
+    fun `merge conflicts map to conflict and resolved marks`() {
+        val marks = SheetDiffMarks(
+            rowMarks = arrayOf<DiffMark?>(null),
+            colMarks = arrayOf<DiffMark?>(null),
+            changedCells = emptyMap(),
+            placeholderRows = BooleanArray(1),
+            placeholderCols = BooleanArray(1),
+            displayRows = IntArray(1) { 1 },
+            displayCols = IntArray(1) { 0 },
+            collapsedRows = BooleanArray(1),
+            collapsedCols = BooleanArray(1),
+            mergeConflicts = mapOf(
+                CellRange.keyOf(0, 0) to true,
+                CellRange.keyOf(0, 1) to false,
+            ),
+        )
+
+        assertEquals(MergeMark.CONFLICT, marks.mergeCellMark(0, 0))
+        assertEquals(MergeMark.RESOLVED, marks.mergeCellMark(0, 1))
+        assertNull(marks.mergeCellMark(0, 2))
     }
 }

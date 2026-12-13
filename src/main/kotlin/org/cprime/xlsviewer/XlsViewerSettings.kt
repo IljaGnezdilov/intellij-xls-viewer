@@ -42,6 +42,12 @@ class XlsViewerSettings : PersistentStateComponent<XlsViewerSettings.State> {
          * as text). Off by default.
          */
         var rtfClipboard: Boolean = false
+        /**
+         * Whether .xls/.xlsx conflicts are offered the workbook merge tool. When off they open in
+         * the binary viewer and the Merge Workbooks action is disabled. Defaults to on; older
+         * config files without the flag read back as true.
+         */
+        var mergeToolEnabled: Boolean = true
         var files: MutableList<FileState> = mutableListOf()
     }
 

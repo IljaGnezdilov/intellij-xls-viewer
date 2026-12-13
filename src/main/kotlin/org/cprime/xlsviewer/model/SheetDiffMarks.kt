@@ -3,6 +3,9 @@ package org.cprime.xlsviewer.model
 /** How a sheet, row, column or cell differs between two workbooks. */
 enum class DiffMark { CHANGED, ADDED, DELETED }
 
+/** Merge state of a cell in a merge view: unresolved [CONFLICT] or already [RESOLVED]. */
+enum class MergeMark { CONFLICT, RESOLVED }
+
 /**
  * Diff metadata attached to a synthetic "aligned" sheet model shown in one pane of the
  * diff viewer. All arrays are indexed by aligned row/column positions, not by the
@@ -24,12 +27,21 @@ class SheetDiffMarks(
     /** Rows/columns hidden by the "only changes" mode (not by the workbook itself). */
     private val collapsedRows: BooleanArray,
     private val collapsedCols: BooleanArray,
+    /**
+     * Merge conflicts of a merge view, keyed by [CellRange.keyOf]; `true` means the conflict is
+     * still unresolved. Empty for every diff and viewer model.
+     */
+    private val mergeConflicts: Map<Long, Boolean> = emptyMap(),
 ) {
     fun rowMark(row: Int): DiffMark? = rowMarks.getOrNull(row)
 
     fun colMark(col: Int): DiffMark? = colMarks.getOrNull(col)
 
     fun cellMark(row: Int, col: Int): DiffMark? = changedCells[CellRange.keyOf(row, col)]
+
+    /** Merge state of a cell, `null` when the cell carries no merge information. */
+    fun mergeCellMark(row: Int, col: Int): MergeMark? =
+        mergeConflicts[CellRange.keyOf(row, col)]?.let { if (it) MergeMark.CONFLICT else MergeMark.RESOLVED }
 
     fun isPlaceholderRow(row: Int): Boolean = placeholderRows.getOrNull(row) == true
 

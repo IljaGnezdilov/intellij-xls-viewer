@@ -6,17 +6,20 @@ class XlsViewerConfigurableTest : BasePlatformTestCase() {
 
     private var closeAction = CloseAction.SAVE
     private var rtfClipboard = false
+    private var mergeToolEnabled = true
 
     override fun setUp() {
         super.setUp()
         closeAction = XlsViewerSettings.getInstance().state.closeAction
         rtfClipboard = XlsViewerSettings.getInstance().state.rtfClipboard
+        mergeToolEnabled = XlsViewerSettings.getInstance().state.mergeToolEnabled
     }
 
     override fun tearDown() {
         try {
             XlsViewerSettings.getInstance().state.closeAction = closeAction
             XlsViewerSettings.getInstance().state.rtfClipboard = rtfClipboard
+            XlsViewerSettings.getInstance().state.mergeToolEnabled = mergeToolEnabled
         } finally {
             super.tearDown()
         }
@@ -55,6 +58,25 @@ class XlsViewerConfigurableTest : BasePlatformTestCase() {
             assertTrue(configurable.isModified())
             configurable.apply()
             assertFalse(XlsViewerSettings.getInstance().state.rtfClipboard)
+            assertFalse(configurable.isModified())
+        } finally {
+            configurable.disposeUIResources()
+        }
+    }
+
+    fun testMergeToolCheckboxFollowsTheStoredValue() {
+        XlsViewerSettings.getInstance().state.mergeToolEnabled = false
+        val configurable = XlsViewerConfigurable()
+        try {
+            configurable.createComponent()
+            configurable.reset()
+            assertFalse(configurable.mergeToolForTests())
+            assertFalse(configurable.isModified())
+
+            configurable.setMergeToolForTests(true)
+            assertTrue(configurable.isModified())
+            configurable.apply()
+            assertTrue(XlsViewerSettings.getInstance().state.mergeToolEnabled)
             assertFalse(configurable.isModified())
         } finally {
             configurable.disposeUIResources()

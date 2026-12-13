@@ -29,6 +29,21 @@
                                  instance="org.cprime.xlsviewer.XlsViewerConfigurable"/>
         <virtualFilePreCloseCheck implementation="org.cprime.xlsviewer.editor.XlsFilePreCloseCheck"/>
         <vcs.fileStatusProvider implementation="org.cprime.xlsviewer.editor.XlsFileStatusProvider"/>
+        <!-- VCS conflict resolver for workbooks. `order="first"` puts it in front of the patch
+             merge tool; the built-in BinaryMergeTool always comes last (DiffManagerImpl). -->
+        <diff.merge.MergeTool implementation="org.cprime.xlsviewer.merge.XlsMergeTool" order="first"/>
     </extensions>
+
+    <!-- Standalone merge: Tools | Merge Workbooks… merges three workbook files outside VCS.
+         The text and the description come from the action constructor (the bundle), not from
+         the `text`/`description` attributes: the platform resolves those attributes through the
+         key `action.<id>.text`, not through the attribute value, so a bundle key would need
+         that awkward name; with no `text` attribute the constructor text is kept. -->
+    <actions>
+        <action id="org.cprime.xlsviewer.merge.MergeWorkbooks"
+                class="org.cprime.xlsviewer.merge.XlsMergeAction">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </action>
+    </actions>
 </idea-plugin>
 

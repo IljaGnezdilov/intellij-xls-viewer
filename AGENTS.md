@@ -8,9 +8,10 @@ build, change and ship the plugin without breaking it.
 
 IntelliJ IDEA plugin **XLS Viewer** (`org.cprime.xlsviewer`, group `org.cprime`): a viewer for
 Excel workbooks - legacy `.xls` (BIFF8) and modern `.xlsx` (OOXML) - with lightweight editing of
-cell values, rows/columns and worksheets, plus a two-workbook diff that is picked up by the
-platform diff view for Git and file comparisons. One artifact serves IntelliJ IDEA 2025.2+
-(`since-build=252`), i.e. 2025.2 through 2026.3 and newer.
+cell values, rows/columns and worksheets, a two-workbook diff that is picked up by the
+platform diff view for Git and file comparisons, and a three-way cell merge of workbooks that
+serves as the VCS conflict resolver and as a standalone `Tools | Merge Workbooks…` command. One
+artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2026.3 and newer.
 
 ## Non-negotiable constraints
 
@@ -73,11 +74,29 @@ platform diff view for Git and file comparisons. One artifact serves IntelliJ ID
   for the duration of `setBinaryContent`, because the VFS publishes that event synchronously from
   inside the write action, before `fire` runs; without the mark every neighbour would parse the
   same bytes twice (the diff would re-read both sides).
+- **The merge writes through the same guarded path - and only through it.** `merge.XlsMergePanel`
+  is the single merge writer, and it refuses in three cases before anything touches the file: an
+  unresolved conflict (`canApply`), an open editor of the target file with unsaved changes
+  (`openEditorHasUnsavedChanges` commits the pending edits of `WorkbookEditors.all(file)` and
+  refuses when one stays modified or keeps a pending edit, the same test `XlsDiffPanel` makes
+  before a revert), and a changed `modificationStamp` - compared before and after the render, so a
+  write made outside the IDE is caught. The write itself runs confirm → `MergeWriter.render` →
+  `WorkbookParser.open` validation → `WorkbookFileWriter.write` with the panel as `origin`. In the
+  VCS window the panel does not hand its bytes to the platform: `XlsMergeViewer.getResolveAction`
+  returns an action for `MergeResult.RESOLVED` only, and after its own write the panel calls
+  `context.finishMerge(MergeResult.RESOLVED)` - `applyResult(RESOLVED)` writes nothing, while
+  `applyResult(LEFT/RIGHT/CANCEL)` rewrites the output with a raw `setBinaryContent` and would
+  bypass every guard, so those results have no action and stay the window's discard path. The
+  standalone `Tools | Merge Workbooks…` dialog writes the merged result in place into the "ours"
+  file and has no second write path either (`XlsMergeResultDialog` offers Close alone).
 - **A workbook is written only on an explicit save.** Ctrl+S / the main toolbar "Save All" / File |
   Save All reach `editor.XlsSaveAllAction`, a delegating wrapper around the platform `SaveAll`
   action installed from `XlsEditorStartup`; the panel's Save button and the close prompts write
-  too. Nothing else may write. `FileDocumentManagerListener.beforeAllDocumentsSaving` also fires
-  for background saves: `SaveAndSyncHandlerImpl` calls `saveAllDocuments(false)` when the IDE frame
+  too. Nothing else may write. The two deliberate exceptions are user commands on a diff or merge
+  window - the diff revert and the merge Apply - and both go through `WorkbookFileWriter` and
+  refuse while an open editor of that file holds unsaved changes.
+  `FileDocumentManagerListener.beforeAllDocumentsSaving` also fires for background saves:
+  `SaveAndSyncHandlerImpl` calls `saveAllDocuments(false)` when the IDE frame
   is deactivated ("Save files on frame deactivation" is on by default) and when the IDE is idle,
   and VCS operations and run configurations call it as well; `saveAllDocuments` never tells its
   listeners whether the save was explicit. Writing from that callback (the removed
@@ -115,6 +134,11 @@ platform diff view for Git and file comparisons. One artifact serves IntelliJ ID
   - the `▲▼◀▶` navigation pad is one 2×2 block without gaps (50×50, four 25×25 cells);
   - diff markers: yellow = changed, green = added, red = deleted;
   - outlines only on changed cells; added/deleted rows and columns get hatched fill, not outlines;
+  - merge markers in the merge preview: an unresolved conflict is a tint plus a thick outline, a
+    resolved one a thin outline without tint (`MergeMark.CONFLICT`/`RESOLVED` from
+    `SheetDiffMarks.mergeCellMark`, colors `XlsTheme.mergeConflict`/`mergeResolved` through
+    `mergeColor`/`mergeTint`). The marks are additive: `SheetDiffMarks.mergeConflicts` defaults to
+    an empty map, so a diff or read-only sheet renders exactly as before;
   - "Only changes" is on by default with context 1 and is persisted between sessions;
   - empty changes (both cells empty: formatting-only, empty formula result, whitespace-only
     text) are hidden by default - not marked, not counted, not kept visible in "Only
@@ -247,6 +271,19 @@ diff/    XlsDiffTool, XlsDiffToolRegistrar, XlsDiffViewer, XlsDiffPanel
          XlsDiffContents       reading diff sides, OLE2/ZIP/LFS validation
          DiffNavigation        change blocks (4-connected cells) + next/previous navigation
          XlsDiffNavigationActions  wrappers for the platform NextDiff/PreviousDiff actions
+merge/   MergeEngine           three-way cell merge against a common base (two-way without one):
+                               SAME / AUTO_OURS / AUTO_THEIRS / CONFLICT per cell, sheet and
+                               line alignment reused from the differ
+         MergeWriter           journal plan + POI render of the merged workbook: values and
+                               number format from theirs, formatting from ours
+         MergeSides            synthetic preview SheetModel per sheet + unresolved conflict anchors
+         MergeInput            panel input: [ours, base, theirs] bytes, titles, output file, stamp
+         XlsMergePanel         merge preview grid: conflict marks, per-cell and bulk resolution,
+                               conflict navigation, the single guarded Apply
+         XlsMergeTool          VCS conflict resolver (`diff.merge.MergeTool`, `order="first"`)
+         XlsMergeAction        `Tools | Merge Workbooks…`, the standalone entry point
+         XlsMergeFilesDialog   ours/base/theirs file picker with inline validation
+         XlsMergeResultDialog  dialog host for the panel (Close only; Apply is the panel's)
 XlsViewerSettings, XlsViewerConfigurable (Settings | Tools | XLS Viewer), XlsViewerBundle (messages + _ru bundle)
 ```
 
@@ -289,6 +326,62 @@ up to `MAX_SHEET_REVERT_STEPS` — so coordinates never have to be shifted by ha
 written once. Renamed sheets are paired by position plus content similarity in `WorkbookDiffer`,
 which keeps the existing "added + deleted sheet" case apart from a real rename.
 
+## How the merge integration works
+
+`XlsMergeTool` is registered **declaratively** in `plugin.xml` as
+`<diff.merge.MergeTool implementation="org.cprime.xlsviewer.merge.XlsMergeTool" order="first"/>`;
+that is enough here, unlike the diff tool: the platform reads the XML extensions in EP order and
+appends the built-in `TextMergeTool` and `BinaryMergeTool` *after* the plugins
+(`DiffManagerImpl.getMergeTools`), so `order="first"` puts our tool in front of the patch merge
+tool. A programmatic registrar would only add another moving part. `XlsMergeToolTest` asserts the
+resulting order; a regression there disables the resolver for every `.xls`/`.xlsx` conflict, so
+treat it as a release blocker.
+
+`canShow` claims a conflict only when all of the following hold: `mergeToolEnabled` is on, the
+request is a `BinaryMergeRequest`, the output side looks like a workbook (extension or content
+type), there are exactly three sides, none of them is a Git LFS pointer, the output file is at
+most `WorkbookFileWriter.MAX_EDITABLE_BYTES`, and at least one non-empty side parses as a
+workbook. Anything else - a text conflict, an LFS stub, a huge file - falls through to the
+built-in tools.
+
+VCS flow: `MergeInput.fromRequest` turns the request into `[ours, base, theirs]` bytes (an empty
+or non-workbook base turns the merge two-way), titles from the bundle and a `modificationStamp`
+snapshot → `XlsMergePanel` loads in a background task, parses both sides and runs
+`MergeEngine.merge(base, ours, theirs)` → `MergeSides` builds the preview model of one sheet at a
+time → the user resolves conflicts in the grid (context menu per cell or block, `All ours` /
+`All theirs` over the whole workbook, `‹`/`›` navigation with wrap-around) → Apply confirms the
+overwrite, renders the journal, validates the bytes and writes them through
+`WorkbookFileWriter` → `context.finishMerge(MergeResult.RESOLVED)`. `RESOLVED` writes nothing
+itself in `BinaryMergeRequestImpl`; it only runs the VCS callback, which is why the panel's write
+is the only one. `LEFT`/`RIGHT`/`CANCEL` have no resolve action for the opposite reason: their
+`applyResult` rewrites the output file with a raw `setBinaryContent`.
+
+Standalone flow (`Tools | Merge Workbooks…`): `XlsMergeAction` (DumbAware, disabled rather than
+hidden while the setting is off) → `XlsMergeFilesDialog` collects ours, an optional base and
+theirs, validates them in `doValidate` (each path must resolve to a readable workbook, ours must
+fit the editable limit; the base may stay empty) and builds the same `MergeInput` through
+`ofFiles` → `XlsMergeResultDialog` hosts `XlsMergePanel` and offers Close alone, because Apply is
+the panel toolbar action. The result is written **in place into the "ours" file**, like git writes
+the working copy; there is no "save as".
+
+Merge contract: the result is based on ours. Only cell values cross over - a value taken from
+theirs borrows its number format and date system through `DiffRevert.appendValue`, exactly as a
+diff revert does - and every other part (fonts, fills, borders, widths, merged regions, formulas
+as their cached value) stays that of the ours workbook. A worksheet that exists only in theirs is
+recreated with values and number formats only, the same rule a deleted sheet follows on revert,
+and is refused above `DiffRevert.MAX_RESTORED_CELLS`. Formatting is never merged. Alignment
+reuses `WorkbookDiffer`; a structural difference that cannot be reconciled (a delete against an
+edit, two different renames of one sheet) is resolved to ours and counted as a structural
+conflict. `MergeEngine.MAX_MERGE_EDITS` caps the journal, and `MergeWriter` emits it in three
+blocks - in-sheet edits and renames on the original ours indexes, dropped sheets by descending
+index, inserted sheets by ascending position - so every coordinate is valid when POI replays it.
+The preview is intentionally not pixel-exact: an inserted *sheet* is painted with theirs'
+formatting so the addition is visible, while the writer recreates it values-only.
+
+`mergeToolEnabled` (Settings | Tools | XLS Viewer, on by default) is the single emergency switch
+for both entry points: with it off, `.xls`/`.xlsx` conflicts open in the binary viewer and the
+`Merge Workbooks` action is disabled.
+
 ## Version and metadata
 
 `version = "1.2.0"` in `build.gradle.kts` is the **only** place with the version. Everything
@@ -307,11 +400,12 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 319 tests. Plain logic tests use JUnit 5; platform tests extend `BasePlatformTestCase`
-  (JUnit 4 + `testFramework(TestFrameworkType.Platform)`). `WorkbookParserTest` and
-  `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff tests cover both
-  containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a fixture one
-  context-menu action at a time (render, re-parse, re-diff) and asserts the workbooks converge;
+- 419 tests, 97 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+  `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
+  `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
+  tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
+  fixture one context-menu action at a time (render, re-parse, re-diff) and asserts the workbooks
+  converge;
   `SheetEditTest` covers sheet create/rename/delete in both containers and their undo/redo;
   `XlsSheetTabsTest` drives the tab strip with synthetic mouse events;
   `WorkbookFileWriterTest` checks the lock, the notification between two editors, the conflict
@@ -329,11 +423,19 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   fallback); `EditSessionTest` covers cross-workbook paste, values-only, formatting-only and HTML
   paste, and `XlsEditorPanelTest` the whole paste -> save -> re-parse path, HTML paste from another
   application (including the real LibreOffice clipboard fixture in `src/test/resources/clipboard`)
-  and the system-clipboard fallback.
+  and the system-clipboard fallback. Merge tests: `MergeEngineTest` (the cell rules, sheet and
+  line alignment, inserted/dropped sheets, structural conflicts), `MergeWriterTest` (journal plan
+  and render in both containers, values and number formats from theirs, formatting kept from
+  ours), `MergeSidesTest` (the preview model and the conflict anchors), `XlsMergeApplyTest`
+  (loading, per-cell and bulk resolution, conflict navigation and every Apply guard),
+  `XlsMergeToolTest` (the registration order, the `canShow` gate and one apply through a real
+  `MergeContext`), `XlsMergeActionTest` (the Tools action gate, the files-dialog validation and
+  the result dialog without a second write path) and `MergeRenderTest` (offscreen conflict
+  markers).
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
-  `diff-empty-shown`, `sheet-tabs`, `spare-tail`, `toolbar-states`,
+  `diff-empty-shown`, `sheet-tabs`, `spare-tail`, `toolbar-states`, `merge`, `merge-resolved`,
   `paste-cross-workbook`). These are generated offscreen and are the fastest way to check
   visuals without launching the IDE.
 - Public screenshots for the README are `docs/viewer.png` and `docs/diff.png` and are tracked.
@@ -403,6 +505,24 @@ Only when explicitly asked to release:
   width (`RowModel` trims to the last filled column) and keep the 5M-cell budget in
   `WorkbookParser` intact. Encrypted `.xlsx` is an OLE2 container with `EncryptedPackage`,
   not a ZIP; detect it before reporting "not an Excel file".
+- Merge pitfalls:
+  - the merge transfers **values and number formats only**: a cell taken from theirs keeps the
+    formatting of the ours cell at that position, an inserted worksheet is recreated values-only,
+    and a `MergeDecision.EDITED` value takes its format from `formatOverride` or from the ours
+    cell - never from the theirs style table, whose ids mean nothing in the ours workbook;
+  - never write the merge result outside `XlsMergePanel.apply`: it is the only place that runs the
+    unresolved-conflict check, the open-editor check and the two `modificationStamp` checks before
+    `WorkbookFileWriter.write`. In the VCS window `MergeResult.RESOLVED` must stay the
+    `finishMerge` that *follows* that write - offering LEFT/RIGHT/CANCEL actions would make the
+    platform rewrite the file with a raw `setBinaryContent`;
+  - conflicts are keyed by aligned positions (`CellRange.keyOf`), so resolving one never
+    recomputes indexes - but `MergeSides.build` has to run again after every resolution
+    (`grid.updateSheet`), otherwise the preview keeps the old value while the journal would write
+    the new one;
+  - a merge is refused with `merge.error.limit` / `merge.error.journal` instead of being planned
+    when a theirs-only sheet exceeds `DiffRevert.MAX_RESTORED_CELLS`, when the merged geometry
+    does not fit the ours container, or when the journal would pass
+    `MergeEngine.MAX_MERGE_EDITS`.
 - Editing pitfalls:
   - the editor model keeps one empty spare row and column beyond the parsed extent and the
     content (`EditSession(spareTail = true)` -> `XlsDocument.padded()`): writing into them is an

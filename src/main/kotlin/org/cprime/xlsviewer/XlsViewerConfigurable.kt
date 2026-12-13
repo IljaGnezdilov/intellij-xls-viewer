@@ -33,6 +33,12 @@ class XlsViewerConfigurable : SearchableConfigurable {
         foreground = UIUtil.getContextHelpForeground()
     }
 
+    private val mergeTool = JCheckBox(XlsViewerBundle.message("settings.mergeTool"))
+
+    private val mergeToolComment = JBLabel(XlsViewerBundle.message("settings.mergeTool.comment")).apply {
+        foreground = UIUtil.getContextHelpForeground()
+    }
+
     private val panel = FormBuilder.createFormBuilder()
         // The label is long, so it takes the whole row and the combo goes below it.
         .addLabeledComponent(JBLabel(XlsViewerBundle.message("settings.closeAction")), closeAction, true)
@@ -40,6 +46,8 @@ class XlsViewerConfigurable : SearchableConfigurable {
         .addSeparator()
         .addComponent(rtf)
         .addComponent(rtfComment)
+        .addComponent(mergeTool)
+        .addComponent(mergeToolComment)
         .addComponentFillVertically(JPanel(), 0)
         .panel
 
@@ -59,7 +67,9 @@ class XlsViewerConfigurable : SearchableConfigurable {
 
     override fun isModified(): Boolean {
         val state = XlsViewerSettings.getInstance().state
-        return closeAction.selectedItem != state.closeAction || rtf.isSelected != state.rtfClipboard
+        return closeAction.selectedItem != state.closeAction ||
+            rtf.isSelected != state.rtfClipboard ||
+            mergeTool.isSelected != state.mergeToolEnabled
     }
 
     override fun apply() {
@@ -67,12 +77,14 @@ class XlsViewerConfigurable : SearchableConfigurable {
         val state = XlsViewerSettings.getInstance().state
         state.closeAction = action
         state.rtfClipboard = rtf.isSelected
+        state.mergeToolEnabled = mergeTool.isSelected
     }
 
     override fun reset() {
         val state = XlsViewerSettings.getInstance().state
         closeAction.selectedItem = state.closeAction
         rtf.isSelected = state.rtfClipboard
+        mergeTool.isSelected = state.mergeToolEnabled
     }
 
     internal fun selectForTests(action: CloseAction) {
@@ -86,6 +98,12 @@ class XlsViewerConfigurable : SearchableConfigurable {
     }
 
     internal fun rtfForTests(): Boolean = rtf.isSelected
+
+    internal fun setMergeToolForTests(enabled: Boolean) {
+        mergeTool.isSelected = enabled
+    }
+
+    internal fun mergeToolForTests(): Boolean = mergeTool.isSelected
 
     companion object {
         const val ID: String = "org.cprime.xlsviewer.settings"
