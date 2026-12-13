@@ -20,6 +20,8 @@ in version control or make a backup before saving.
 
 ![Two workbooks side by side](docs/diff.png)
 
+![Three-way workbook merge](docs/merge.png)
+
 ## Installation
 
 **From the IDE:** **Settings → Plugins → Marketplace** → search for "XLS Viewer" →

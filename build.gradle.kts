@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "org.cprime"
-version = "1.2.0"
+version = "1.3.0"
 
 /**
  * IDE used to compile against. The release artifact is built against the oldest supported
@@ -103,7 +103,7 @@ intellijPlatform {
         // The first sentence is what the Marketplace search card shows (about 40 characters),
         // so it must stay short and start with the value proposition.
         description = """
-            <p>XLS/XLSX viewer, lightweight editor and workbook diff.</p>
+            <p>XLS/XLSX viewer, editor, diff and merge.</p>
             <p>Open Excel workbooks (<code>.xls</code>, Excel 97-2003, and <code>.xlsx</code>) right in the IDE and see
             them the way Excel draws them: fonts, fills, borders, alignment, text wrapping, merged cells, frozen panes,
             row heights, column widths, number formats, theme colors and colored sheet tabs.</p>
@@ -137,6 +137,23 @@ intellijPlatform {
               <li><code>Alt+Arrow</code> and <code>F7</code> / <code>Shift+F7</code> navigation between changes</li>
               <li>an <code>.xls</code> revision can be compared with an <code>.xlsx</code> one</li>
             </ul>
+            <p><b>Workbook merge</b> resolves a Git conflict in an <code>.xls</code> or <code>.xlsx</code>
+            file cell by cell; the same window works without version control:</p>
+            <ul>
+              <li>the common ancestor, your changes and their changes side by side above the merged
+              result, with a shared selection and scroll position; a merge without an ancestor shows
+              two source panes</li>
+              <li>a cell both sides changed differently is a conflict - one tint and a thick outline -
+              resolved per cell or block, or with "All ours" / "All theirs"; <code>&#8249;</code> /
+              <code>&#8250;</code> walk the conflicts, and the sheet tabs mark inserted, deleted,
+              changed and renamed worksheets</li>
+              <li><b>Tools | Merge Workbooks&#8230;</b> merges three files outside version control and
+              writes the result in place</li>
+              <li>your file stays the base: values and number formats cross over, while fonts, fills,
+              borders, widths and merged regions stay yours; nothing is written before Apply and
+              unsaved edits are never lost</li>
+              <li>one switch in Settings | Tools | XLS Viewer turns the merge off</li>
+            </ul>
             <p>Requires IntelliJ IDEA 2025.2 or newer.
             Source code and issue tracker: <a href="https://github.com/IljaGnezdilov/intellij-xls-viewer">GitHub</a>.
             Licensed under MIT.</p>
@@ -144,21 +161,20 @@ intellijPlatform {
 
         changeNotes = """
             <ul>
-              <li><b>Formatting now travels between workbooks</b>: a copied block keeps its font,
-              fill, borders, alignment and number format wherever it is pasted - into another
-              workbook open in the IDE, from the diff, or through Excel, LibreOffice and Google
-              Sheets and back.</li>
-              <li><b>Paste values only</b> (<code>Ctrl+Shift+V</code>, <code>&#8984;&#8679;V</code> on
-              macOS) keeps the target formatting; <b>paste formatting only</b>
-              (<code>Ctrl+Alt+V</code>, <code>&#8984;&#8997;V</code>) keeps the target values. Both are
-              in the context menu and follow the paste shortcut of the active keymap.</li>
-              <li><b>Optional RTF on the clipboard</b> (Settings | Tools | XLS Viewer, off by
-              default) adds a Rich Text Format table, the only way to carry cell borders and exact
-              font sizes into LibreOffice and Excel - those applications guess number formats from
-              the displayed text, so a currency may arrive as text.</li>
-              <li>LibreOffice's HTML dialect is written and read, its style block is honoured even
-              when Google Sheets puts it into the body, and a value with a decimal comma or a date
-              keeps its type and format.</li>
+              <li><b>A Git conflict in a workbook now opens in a merge window</b> instead of the
+              binary viewer: the common ancestor, your changes and their changes side by side above
+              the merged result, with the selection and the scroll position shared across the panes.</li>
+              <li><b>Cell-by-cell resolution</b>: a cell both sides changed differently is marked and
+              resolved by choosing a side - per cell or block, or "All ours" / "All theirs" for the
+              whole workbook; <code>&#8249;</code> / <code>&#8250;</code> walk the conflicts. Inserted,
+              deleted, changed and renamed worksheets are marked on the sheet tabs.</li>
+              <li><b>Tools | Merge Workbooks&#8230;</b> merges three workbook files outside version
+              control and writes the result in place; without a common ancestor the merge is two-way.</li>
+              <li><b>Your file stays the base</b>: values and number formats transfer, while fonts,
+              fills, borders, column widths, merged regions and formulas of your file stay as they
+              are. Nothing is written before Apply, unsaved edits are never lost, and a worksheet
+              above 100 000 cells is not added.</li>
+              <li>The merge tool is one switch in Settings | Tools | XLS Viewer.</li>
               <li>Requires IntelliJ IDEA 2025.2 or newer.</li>
             </ul>
         """.trimIndent()

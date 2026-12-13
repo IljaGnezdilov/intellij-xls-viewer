@@ -5,12 +5,14 @@
     <vendor url="https://c-prime.org" email="ilja_gnezdilov@mail.ru">c-prime</vendor>
 
     <description><![CDATA[
-        <p>XLS/XLSX viewer, lightweight editor and workbook diff.</p>
+        <p>XLS/XLSX viewer, editor, diff and merge.</p>
         <p>Opens Excel workbooks (<code>.xls</code>, Excel 97-2003, and <code>.xlsx</code>) and renders them the way
         Excel does: fonts, fills, borders, alignment, text wrapping, merged cells, frozen panes, row heights,
         column widths, number formats, theme colors and colored sheet tabs. Cell values can be edited, rows and
         columns can be inserted or deleted, and changes are saved to the same file. Two workbooks can be compared
-        side by side with change markers, and unchanged rows and columns can be collapsed.</p>
+        side by side with change markers, and unchanged rows and columns can be collapsed. A Git conflict in a
+        workbook is resolved in a three-way merge window, and <b>Tools | Merge Workbooks&#8230;</b> merges three
+        workbook files outside version control.</p>
     ]]></description>
 
     <idea-version since-build="252"/>

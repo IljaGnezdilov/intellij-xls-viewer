@@ -4,6 +4,10 @@ import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.ui.components.JBScrollPane
 import org.apache.poi.hssf.usermodel.HSSFWorkbook
+import org.apache.poi.ss.usermodel.BorderStyle
+import org.apache.poi.ss.usermodel.FillPatternType
+import org.apache.poi.ss.usermodel.IndexedColors
+import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.model.DiffMark
 import org.cprime.xlsviewer.model.MergeMark
 import org.cprime.xlsviewer.model.SheetModel
@@ -279,12 +283,59 @@ class MergePanelRenderTest : BasePlatformTestCase() {
         }
     }
 
+    /**
+     * The product shot: the same panel on a styled three-way fixture - a sales report with a bold
+     * header row, borders and number formats - rendered at the Marketplace aspect ratio. The marks
+     * are asserted the way the small fixture asserts them, so the shot is checked against the merge
+     * result and not merely painted.
+     */
+    fun testRendersTheMergePanelForTheMarketplace() {
+        val oursDoc = parse(shopOurs)
+        val theirsDoc = parse(shopTheirs)
+        val merged = MergeEngine.merge(parse(shopBase), oursDoc, theirsDoc)
+        val sheet = merged.sheets.first { it.kind == MergedSheet.Kind.MERGED }
+
+        assertTrue("the fixture must hold a conflict", MergeSides.unresolvedConflictAnchors(sheet).isNotEmpty())
+        assertTrue(
+            "the fixture must keep an auto-merge value",
+            sheet.cells.values.any { it.state == CellState.AUTO_OURS || it.state == CellState.AUTO_THEIRS },
+        )
+        assertTrue("the fixture must insert a row", sheet.rows.any { it is InsertedLine })
+        assertTrue("the fixture must drop a row", sheet.rows.any { it is DroppedLine })
+
+        val panel = XlsMergePanel(
+            project,
+            MergeInput(
+                shopOurs,
+                shopBase,
+                shopTheirs,
+                XlsViewerBundle.message("merge.ours"),
+                XlsViewerBundle.message("merge.base"),
+                XlsViewerBundle.message("merge.theirs"),
+                null,
+                0L,
+            ),
+        ) {}
+        try {
+            PlatformTestUtil.waitWithEventsDispatching(
+                { "the merge panel was not loaded" },
+                { panel.isLoadedForTests() },
+                10,
+                null,
+            )
+            assertTrue(panel.isLoadedForTests())
+            renderPanel(panel, "merge-marketplace", 1600, 800)
+        } finally {
+            panel.dispose()
+        }
+    }
+
     // ------------------------------------------------------------ render
 
-    private fun renderPanel(panel: XlsMergePanel, name: String) {
-        panel.size = Dimension(PANEL_WIDTH, PANEL_HEIGHT)
+    private fun renderPanel(panel: XlsMergePanel, name: String, width: Int = PANEL_WIDTH, height: Int = PANEL_HEIGHT) {
+        panel.size = Dimension(width, height)
         layoutTree(panel)
-        val image = BufferedImage(PANEL_WIDTH, PANEL_HEIGHT, BufferedImage.TYPE_INT_RGB)
+        val image = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
         val graphics = image.createGraphics()
         try {
             panel.paint(graphics)
@@ -387,6 +438,105 @@ class MergePanelRenderTest : BasePlatformTestCase() {
         } finally {
             workbook.close()
         }
+    }
+
+    // ------------------------------------------------------------ marketplace fixture
+
+    /**
+     * A styled sales report for the product shot. Ours edits the sum of the first row (an
+     * auto-merge value) and the quantity and the price of rows two and three (the conflicts);
+     * theirs edits the same two cells differently, deletes the "Мышь" row and appends a row of its
+     * own. The deleted and the appended rows sit between rows both sides keep verbatim, so the
+     * positional pairing between the anchors leaves the deletion as a dropped row and the appended
+     * one as an inserted row.
+     */
+    private val shopBase: ByteArray = shop(
+        listOf(
+            listOf("Товар", "Кол-во", "Цена", "Сумма"),
+            listOf("Ноутбук ThinkPad X1", "3", "129900", "389700"),
+            listOf("Монитор Dell U2724D", "6", "17490", "104940"),
+            listOf("Клавиатура Logitech", "9", "21990", "197910"),
+            listOf("Мышь Logitech MX3S", "12", "25490", "305880"),
+            listOf("Наушники Sony WH", "18", "35490", "638820"),
+            listOf("Кабель USB-C 2 м", "24", "44490", "1067760"),
+        ),
+    )
+
+    private val shopOurs: ByteArray = shop(
+        listOf(
+            listOf("Товар", "Кол-во", "Цена", "Сумма"),
+            listOf("Ноутбук ThinkPad X1", "3", "129900", "399700"),
+            listOf("Монитор Dell U2724D", "5", "17490", "104940"),
+            listOf("Клавиатура Logitech", "9", "22990", "197910"),
+            listOf("Мышь Logitech MX3S", "12", "25490", "305880"),
+            listOf("Наушники Sony WH", "18", "35490", "638820"),
+            listOf("Кабель USB-C 2 м", "24", "44490", "1067760"),
+        ),
+    )
+
+    private val shopTheirs: ByteArray = shop(
+        listOf(
+            listOf("Товар", "Кол-во", "Цена", "Сумма"),
+            listOf("Ноутбук ThinkPad X1", "3", "129900", "389700"),
+            listOf("Монитор Dell U2724D", "7", "17490", "104940"),
+            listOf("Клавиатура Logitech", "9", "20990", "197910"),
+            listOf("Наушники Sony WH", "18", "35490", "638820"),
+            listOf("Кабель USB-C 2 м", "24", "44490", "1067760"),
+            listOf("Камера Logitech Brio", "10", "39990", "399900"),
+        ),
+    )
+
+    private fun shop(rows: List<List<String>>): ByteArray {
+        val workbook = HSSFWorkbook()
+        try {
+            val sheet = workbook.createSheet("Продажи")
+            val formats = workbook.createDataFormat()
+            val header = workbook.createCellStyle().apply {
+                setFont(workbook.createFont().apply { bold = true })
+                setFillForegroundColor(IndexedColors.GREY_25_PERCENT.index)
+                fillPattern = FillPatternType.SOLID_FOREGROUND
+                border()
+            }
+            val plain = workbook.createCellStyle().apply { border() }
+            val quantity = workbook.createCellStyle().apply {
+                border()
+                dataFormat = formats.getFormat("0")
+            }
+            val money = workbook.createCellStyle().apply {
+                border()
+                dataFormat = formats.getFormat("#,##0.00")
+            }
+            sheet.setColumnWidth(0, 24 * 256)
+            sheet.setColumnWidth(1, 9 * 256)
+            sheet.setColumnWidth(2, 13 * 256)
+            sheet.setColumnWidth(3, 14 * 256)
+            rows.forEachIndexed { rowIndex, cells ->
+                val row = sheet.createRow(rowIndex)
+                cells.forEachIndexed { colIndex, text ->
+                    val cell = row.createCell(colIndex)
+                    val number = text.toDoubleOrNull()
+                    if (number != null) cell.setCellValue(number) else cell.setCellValue(text)
+                    cell.cellStyle = when {
+                        rowIndex == 0 -> header
+                        colIndex == 1 -> quantity
+                        colIndex == 2 || colIndex == 3 -> money
+                        else -> plain
+                    }
+                }
+            }
+            val out = ByteArrayOutputStream()
+            workbook.write(out)
+            return out.toByteArray()
+        } finally {
+            workbook.close()
+        }
+    }
+
+    private fun org.apache.poi.ss.usermodel.CellStyle.border() {
+        setBorderTop(BorderStyle.THIN)
+        setBorderBottom(BorderStyle.THIN)
+        setBorderLeft(BorderStyle.THIN)
+        setBorderRight(BorderStyle.THIN)
     }
 
     private fun parse(bytes: ByteArray) = WorkbookParser.open(bytes, Locale.US)

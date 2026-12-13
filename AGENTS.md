@@ -412,7 +412,7 @@ for both entry points: with it off, `.xls`/`.xlsx` conflicts open in the binary 
 
 ## Version and metadata
 
-`version = "1.2.0"` in `build.gradle.kts` is the **only** place with the version. Everything
+The `version` line in `build.gradle.kts` is the **only** place with the version. Everything
 else derives from it:
 
 - `patchPluginXml` injects `<version>`, `<description>`, `<change-notes>`, vendor and
@@ -462,19 +462,20 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   through a real `MergeContext`), `XlsMergeActionTest` (the Tools action gate, the files-dialog
   validation and the result dialog without a second write path), `MergeRenderTest` (offscreen
   conflict markers of a single grid, JUnit 5) and `MergePanelRenderTest` (offscreen render of the
-  whole panel with the three sources above the result; a platform test, because the panel loads
-  through a background task).
+  whole panel with the three sources above the result, plus the product shot at the Marketplace
+  aspect ratio; a platform test, because the panel loads through a background task).
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
   `diff-empty-shown`, `sheet-tabs`, `spare-tail`, `toolbar-states`, `merge`, `merge-resolved`,
-  `merge-three-way`, `paste-cross-workbook`). These are generated offscreen and are the fastest way
-  to check visuals without launching the IDE. `merge-three-way` is the whole merge panel - the three
-  sources above the result, placeholders and conflict tints included - while `merge` and
-  `merge-resolved` render the result grid alone.
-- Public screenshots for the README are `docs/viewer.png` and `docs/diff.png` and are tracked.
-  `docs/marketplace/` (raw shots and normalized 1600×800 Marketplace images) is gitignored and
-  lives only locally.
+  `merge-three-way`, `merge-marketplace`, `paste-cross-workbook`). These are generated offscreen
+  and are the fastest way to check visuals without launching the IDE. `merge-three-way` is the
+  whole merge panel - the three sources above the result, placeholders and conflict tints included -
+  while `merge` and `merge-resolved` render the result grid alone. `merge-marketplace` is the same
+  panel on a styled sales-report fixture at 1600×800, the shot the README and the Marketplace use.
+- Public screenshots for the README are `docs/viewer.png`, `docs/diff.png` and `docs/merge.png`
+  and are tracked. `docs/marketplace/` (raw shots and normalized 1600×800 Marketplace images) is
+  gitignored and lives only locally.
 
 ## Release checklist
 

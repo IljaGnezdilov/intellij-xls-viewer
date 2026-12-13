@@ -22,6 +22,8 @@
 
 ![Сравнение двух книг](docs/diff.png)
 
+![Слияние трёх книг](docs/merge.png)
+
 ## Установка
 
 **Из IDE:** **Settings → Plugins → Marketplace** → найти «XLS Viewer» → Install →
