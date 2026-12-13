@@ -139,6 +139,14 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     `SheetDiffMarks.mergeCellMark`, colors `XlsTheme.mergeConflict`/`mergeResolved` through
     `mergeColor`/`mergeTint`). The marks are additive: `SheetDiffMarks.mergeConflicts` defaults to
     an empty map, so a diff or read-only sheet renders exactly as before;
+  - the merge window is four grids in one vertical split: the read-only sources (Base | Ours |
+    Theirs, or Ours | Theirs when the merge is two-way - no base pane is created at all) form one
+    `GridLayout` row above the result, and the divider is draggable (`JSplitPane`, 0.45). The
+    sources show their own side at the aligned positions with their own styles and merged regions
+    and placeholders where that side has no line, but carry no merge or diff marks; the active cell
+    and the scroll position are mirrored across every pane, the status bar always describes the
+    result cell, and the result grid is the only interactive pane (`onPopup` is set there alone,
+    there is no click-to-resolve);
   - "Only changes" is on by default with context 1 and is persisted between sessions;
   - empty changes (both cells empty: formatting-only, empty formula result, whitespace-only
     text) are hidden by default - not marked, not counted, not kept visible in "Only
@@ -273,13 +281,17 @@ diff/    XlsDiffTool, XlsDiffToolRegistrar, XlsDiffViewer, XlsDiffPanel
          XlsDiffNavigationActions  wrappers for the platform NextDiff/PreviousDiff actions
 merge/   MergeEngine           three-way cell merge against a common base (two-way without one):
                                SAME / AUTO_OURS / AUTO_THEIRS / CONFLICT per cell, sheet and
-                               line alignment reused from the differ
+                               line alignment reused from the differ; MergedSheet.baseIndex
+                               anchors a sheet in the base workbook for the base pane
          MergeWriter           journal plan + POI render of the merged workbook: values and
                                number format from theirs, formatting from ours
-         MergeSides            synthetic preview SheetModel per sheet + unresolved conflict anchors
+         MergeSides            aligned preview models: build() for the result, buildSide() for a
+                               source pane of MergeSide (BASE/OURS/THEIRS), one geometry for all
+                               panes (geometryOf), unresolved conflict anchors
          MergeInput            panel input: [ours, base, theirs] bytes, titles, output file, stamp
-         XlsMergePanel         merge preview grid: conflict marks, per-cell and bulk resolution,
-                               conflict navigation, the single guarded Apply
+         XlsMergePanel         four-pane merge view (Base | Ours | Theirs above the result):
+                               synchronous selection and scroll, conflict marks, per-cell and
+                               bulk resolution, conflict navigation, the single guarded Apply
          XlsMergeTool          VCS conflict resolver (`diff.merge.MergeTool`, `order="first"`)
          XlsMergeAction        `Tools | Merge Workbooks…`, the standalone entry point
          XlsMergeFilesDialog   ours/base/theirs file picker with inline validation
@@ -347,14 +359,15 @@ built-in tools.
 VCS flow: `MergeInput.fromRequest` turns the request into `[ours, base, theirs]` bytes (an empty
 or non-workbook base turns the merge two-way), titles from the bundle and a `modificationStamp`
 snapshot → `XlsMergePanel` loads in a background task, parses both sides and runs
-`MergeEngine.merge(base, ours, theirs)` → `MergeSides` builds the preview model of one sheet at a
-time → the user resolves conflicts in the grid (context menu per cell or block, `All ours` /
-`All theirs` over the whole workbook, `‹`/`›` navigation with wrap-around) → Apply confirms the
-overwrite, renders the journal, validates the bytes and writes them through
-`WorkbookFileWriter` → `context.finishMerge(MergeResult.RESOLVED)`. `RESOLVED` writes nothing
-itself in `BinaryMergeRequestImpl`; it only runs the VCS callback, which is why the panel's write
-is the only one. `LEFT`/`RIGHT`/`CANCEL` have no resolve action for the opposite reason: their
-`applyResult` rewrites the output file with a raw `setBinaryContent`.
+`MergeEngine.merge(base, ours, theirs)` → `MergeSides` builds the models of one sheet at a time -
+the result via `build`, one per source pane via `buildSide` → the user resolves conflicts in the
+result grid (context menu per cell or block, `All ours` / `All theirs` over the whole workbook,
+`‹`/`›` navigation with wrap-around) → Apply confirms the overwrite, renders the journal, validates
+the bytes and writes them through `WorkbookFileWriter` →
+`context.finishMerge(MergeResult.RESOLVED)`. `RESOLVED` writes nothing itself in
+`BinaryMergeRequestImpl`; it only runs the VCS callback, which is why the panel's write is the only
+one. `LEFT`/`RIGHT`/`CANCEL` have no resolve action for the opposite reason: their `applyResult`
+rewrites the output file with a raw `setBinaryContent`.
 
 Standalone flow (`Tools | Merge Workbooks…`): `XlsMergeAction` (DumbAware, disabled rather than
 hidden while the setting is off) → `XlsMergeFilesDialog` collects ours, an optional base and
@@ -378,6 +391,21 @@ index, inserted sheets by ascending position - so every coordinate is valid when
 The preview is intentionally not pixel-exact: an inserted *sheet* is painted with theirs'
 formatting so the addition is visible, while the writer recreates it values-only.
 
+The preview is a four-pane view. One `GridLayout` row of read-only sources - Base | Ours | Theirs,
+or Ours | Theirs when the merge is two-way and no base pane is created - sits above the result grid
+in a draggable `JSplitPane` (0.45, zero minimum sizes so the divider still moves on a narrow
+window). A source is `MergeSides.buildSide(sheet, side, ours, theirs, base)` for a `MergeSide`: the
+aligned positions of the result, the same row/column geometry (`geometryOf`), its own style table
+and merged regions, a hatched placeholder wherever that side has no line - and no merge or diff
+marks, because every conflict judgement belongs to the result. The pane titles are
+`MergeInput.oursTitle`/`baseTitle`/`theirsTitle` (the bundle's "Your changes" / "Common ancestor" /
+"Their changes" in a VCS request) and `merge.result` for the result. Selection and scroll are
+mirrored across all panes through `syncingSelection`/`syncingScroll`, so a click or one `‹`/`›`
+step moves every pane, while the status bar keeps reporting the result cell. Only the result is
+interactive: its context menu, `All ours`/`All theirs`, `‹`/`›` and Apply are unchanged, the
+sources have no popup and no cell editing, and there is no click-to-resolve - a conflict is still
+resolved by choosing a side, never by typing a value.
+
 `mergeToolEnabled` (Settings | Tools | XLS Viewer, on by default) is the single emergency switch
 for both entry points: with it off, `.xls`/`.xlsx` conflicts open in the binary viewer and the
 `Merge Workbooks` action is disabled.
@@ -400,7 +428,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 419 tests, 97 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 450 tests, 128 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
@@ -424,20 +452,26 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   paste, and `XlsEditorPanelTest` the whole paste -> save -> re-parse path, HTML paste from another
   application (including the real LibreOffice clipboard fixture in `src/test/resources/clipboard`)
   and the system-clipboard fallback. Merge tests: `MergeEngineTest` (the cell rules, sheet and
-  line alignment, inserted/dropped sheets, structural conflicts), `MergeWriterTest` (journal plan
-  and render in both containers, values and number formats from theirs, formatting kept from
-  ours), `MergeSidesTest` (the preview model and the conflict anchors), `XlsMergeApplyTest`
-  (loading, per-cell and bulk resolution, conflict navigation and every Apply guard),
-  `XlsMergeToolTest` (the registration order, the `canShow` gate and one apply through a real
-  `MergeContext`), `XlsMergeActionTest` (the Tools action gate, the files-dialog validation and
-  the result dialog without a second write path) and `MergeRenderTest` (offscreen conflict
-  markers).
+  line alignment, inserted/dropped sheets, structural conflicts, the base index of every sheet
+  kind), `MergeWriterTest` (journal plan and render in both containers, values and number formats
+  from theirs, formatting kept from ours), `MergeSidesTest` (the result preview model, the
+  source-pane models of `buildSide` and the conflict anchors), `XlsMergeApplyTest` (loading,
+  per-cell and bulk resolution, conflict navigation, the source panes with their synchronous
+  selection and scroll - including a two-way merge and the recursion guard - the narrow layout and
+  every Apply guard), `XlsMergeToolTest` (the registration order, the `canShow` gate and one apply
+  through a real `MergeContext`), `XlsMergeActionTest` (the Tools action gate, the files-dialog
+  validation and the result dialog without a second write path), `MergeRenderTest` (offscreen
+  conflict markers of a single grid, JUnit 5) and `MergePanelRenderTest` (offscreen render of the
+  whole panel with the three sources above the result; a platform test, because the panel loads
+  through a background task).
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
   `diff-empty-shown`, `sheet-tabs`, `spare-tail`, `toolbar-states`, `merge`, `merge-resolved`,
-  `paste-cross-workbook`). These are generated offscreen and are the fastest way to check
-  visuals without launching the IDE.
+  `merge-three-way`, `paste-cross-workbook`). These are generated offscreen and are the fastest way
+  to check visuals without launching the IDE. `merge-three-way` is the whole merge panel - the three
+  sources above the result, placeholders and conflict tints included - while `merge` and
+  `merge-resolved` render the result grid alone.
 - Public screenshots for the README are `docs/viewer.png` and `docs/diff.png` and are tracked.
   `docs/marketplace/` (raw shots and normalized 1600×800 Marketplace images) is gitignored and
   lives only locally.
@@ -517,12 +551,42 @@ Only when explicitly asked to release:
     platform rewrite the file with a raw `setBinaryContent`;
   - conflicts are keyed by aligned positions (`CellRange.keyOf`), so resolving one never
     recomputes indexes - but `MergeSides.build` has to run again after every resolution
-    (`grid.updateSheet`), otherwise the preview keeps the old value while the journal would write
-    the new one;
+    (`refreshSheet` → `resultPane.updateModel`, i.e. `grid.updateSheet`), otherwise the preview
+    keeps the old value while the journal would write the new one. The source panes are *not*
+    rebuilt: a resolution changes the result only, and their content comes from the sides;
   - a merge is refused with `merge.error.limit` / `merge.error.journal` instead of being planned
     when a theirs-only sheet exceeds `DiffRevert.MAX_RESTORED_CELLS`, when the merged geometry
     does not fit the ours container, or when the journal would pass
-    `MergeEngine.MAX_MERGE_EDITS`.
+    `MergeEngine.MAX_MERGE_EDITS`;
+  - the four merge panes share one geometry by design (`MergeSides.geometryOf`): the aligned
+    row/column positions are the same everywhere, which is what lets `syncFrom`/`copyViewPosition`
+    copy a cell and a scroll offset 1:1. The two guards `syncingSelection`/`syncingScroll` break
+    the A→B→A loop: a nested `onSelectionChanged` caused by the mirrored `selectCell` sees the
+    first flag, and the viewport events of the copied selection and of the mirrored scroll see the
+    second. Without them the panes bounce the selection back and forth. `buildSide` emits no merge
+    marks (and no diff marks) on purpose - a conflict tint on a source would suggest that a source
+    can be resolved;
+  - a sheet whose lines the engine did not anchor in the base keeps the base pane empty (every row
+    a placeholder) even when `MergedSheet.baseIndex` is set: `MergeEngine.droppedSheet` (theirs
+    deleted a sheet ours left alone) and the structural-conflict `oursOnlySheet` (ours had edited
+    it) build their lines through `ownLines` as `KeptLine(ours = it)` with `base == null`, so
+    `MergeSides.buildSide` for `MergeSide.BASE` resolves no base line and paints placeholders.
+    Filling that pane means anchoring its lines in the engine's alignment, which is out of scope:
+    never "repair" an empty base pane from `baseIndex != null` - the dropped-sheet case is pinned
+    by `MergeSidesTest`;
+  - the mirrored selection snaps to the merged anchor of the *target* pane
+    (`XlsGridComponent.selectCell` -> `anchorOf`), while the merged regions differ per pane: a
+    source maps its own regions (`MergeSides.buildSide`), the result maps only those whose every
+    line exists on both sides. Where a region exists on one side only, the active cells of the
+    panes can therefore end up on different corners of their own region after a click. The result
+    pane stays the source of truth for the status bar and the resolution, so a slightly offset
+    highlight in a source pane is an accepted invariant, not a defect;
+  - a merge pane is one `MergePane` holder (grid, owner-drawn headers, scroller, optional title);
+    `title != null` wraps the scroller into a panel with a bold `JBLabel`, a pane without a title
+    is the bare scroller. Only the result pane gets `onPopup`; the status bar is always derived
+    from the result pane's active cell (the sources feed it through the sync), and
+    `XlsMergePanel.dispose` has to remove the per-pane viewport listeners it registered -
+    `MergePane.dispose` only drops the header sync listener.
 - Editing pitfalls:
   - the editor model keeps one empty spare row and column beyond the parsed extent and the
     content (`EditSession(spareTail = true)` -> `XlsDocument.padded()`): writing into them is an

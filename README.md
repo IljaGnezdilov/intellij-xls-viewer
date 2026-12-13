@@ -283,11 +283,16 @@ the binary viewer, and the same panel works without version control:
 **Tools | Merge Workbooks…** picks your file, the common ancestor (optional) and the
 incoming file.
 
-- The grid shows the merged result, with one-sided changes already applied. A cell both
-  sides changed differently is a **conflict** — an orange tint plus a thick outline; a
-  resolved conflict keeps a thin outline until the merge is applied.
-- Right-click a cell or a block for "Take our value" / "Take their value". "All ours" /
-  "All theirs" in the toolbar resolve every conflict of the whole workbook at once, and
+- The window shows the three source workbooks — the common ancestor, your changes and their
+  changes — side by side, above the merged result. The selection and the scroll position are
+  shared, so clicking a cell in any pane shows the same cell everywhere; the sources are
+  read-only and show their own values in their own formatting. A merge without a common
+  ancestor shows two source panes, not three.
+- The result grid has one-sided changes already applied. A cell both sides changed differently is
+  a **conflict** — an orange tint plus a thick outline; a resolved conflict keeps a thin outline
+  until the merge is applied.
+- Right-click a cell or a block in the result for "Take our value" / "Take their value". "All
+  ours" / "All theirs" in the toolbar resolve every conflict of the whole workbook at once, and
   the `‹` `›` buttons walk the conflicts of the current sheet, wrapping at the ends.
 - Sheet tabs mark inserted (green), deleted (red) and changed (yellow) worksheets; a
   renamed worksheet is labelled `old → new`.
@@ -407,8 +412,8 @@ The offscreen renderer puts PNGs into `build/reports/render/`:
 `formatting.png`, `formatting-xlsx.png`, `formatting-scrolled.png`, `large.png`,
 `diff.png`, `diff-xlsx.png`, `diff-selection.png`, `diff-collapsed.png`,
 `diff-collapsed-gaps.png`, `diff-150.png`, `merge.png`, `merge-resolved.png`,
-`paste-cross-workbook.png` — handy for checking the rendering without launching
-the IDE.
+`merge-three-way.png`, `paste-cross-workbook.png` — handy for checking the rendering without
+launching the IDE.
 
 ## Architecture
 
@@ -443,9 +448,11 @@ diff/    XlsDiffTool / XlsDiffToolRegistrar   integration with the platform Diff
 merge/   MergeEngine        three-way cell merge, SAME / AUTO_OURS / AUTO_THEIRS / CONFLICT
          MergeWriter        journal plan and POI render: values + number formats from the
                             other side, formatting from your workbook
-         MergeSides         synthetic preview model with conflict anchors
+         MergeSides         synthetic preview models of the result and of each source pane,
+                            conflict anchors
          MergeInput         the three sides, the output file and its modification stamp
-         XlsMergePanel      merge preview, conflict resolution and the single Apply
+         XlsMergePanel      four-pane merge view (three sources above the result), conflict
+                            resolution and the single Apply
          XlsMergeTool       VCS conflict resolver (diff.merge.MergeTool, order="first")
          XlsMergeAction / XlsMergeFilesDialog / XlsMergeResultDialog
                             Tools | Merge Workbooks… and its two dialogs

@@ -20,6 +20,7 @@ import org.cprime.xlsviewer.edit.WorkbookFileWriter
 import org.cprime.xlsviewer.editor.WorkbookEditors
 import org.cprime.xlsviewer.model.CellRange
 import org.cprime.xlsviewer.model.DiffMark
+import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.model.SheetTab
 import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.NotAnExcelFileException
@@ -40,9 +41,12 @@ import org.cprime.xlsviewer.ui.cellAddress
 import java.awt.BorderLayout
 import java.awt.CardLayout
 import java.awt.Component
+import java.awt.Container
 import java.awt.Dimension
 import java.awt.Font
+import java.awt.GridLayout
 import java.awt.Point
+import java.awt.Rectangle
 import java.awt.event.ActionEvent
 import java.awt.event.MouseEvent
 import java.util.Locale
@@ -56,16 +60,18 @@ import javax.swing.JMenuItem
 import javax.swing.JPanel
 import javax.swing.JPopupMenu
 import javax.swing.JScrollPane
+import javax.swing.JSplitPane
 import javax.swing.JTextArea
 import javax.swing.UIManager
 import javax.swing.event.ChangeListener
 
 /**
- * Merge preview: one read-only grid with the merged result, Excel-like sheet tabs with markers
- * for inserted, dropped and changed worksheets, and a conflict counter. It mirrors
- * [org.cprime.xlsviewer.diff.XlsDiffPanel] - loading/error/result cards, a background
- * [Task.Backgroundable], the shared grid/tabs components and the `*ForTests` hooks - but shows
- * a single result grid instead of two aligned sides.
+ * Merge preview: three read-only source grids - Base | Ours | Theirs - above the merged result
+ * grid, Excel-like sheet tabs with markers for inserted, dropped and changed worksheets, and a
+ * conflict counter. It mirrors [org.cprime.xlsviewer.diff.XlsDiffPanel] - loading/error/result
+ * cards, a background [Task.Backgroundable], the shared grid/tabs components and the `*ForTests`
+ * hooks - but the result is the single interactive pane; the sources only show what each side
+ * holds at the aligned positions, so the user can see which value is ours and which is theirs.
  *
  * Conflict resolution (per selection, bulk decisions and conflict navigation) works on the merged
  * model in place; Apply writes the result through [org.cprime.xlsviewer.edit.WorkbookFileWriter]
@@ -79,15 +85,21 @@ class XlsMergePanel(
 
     private val cards = JPanel(CardLayout())
 
-    private val grid = XlsGridComponent()
-    private val rowHeader = XlsRowHeader(grid)
-    private val columnHeader = XlsColumnHeader(grid)
-    private val corner = XlsCorner(grid)
-    private val scroll = JBScrollPane(grid)
+    /** The single interactive pane: the merged result grid with its headers. */
+    private val resultPane = MergePane(XlsViewerBundle.message("merge.result"))
+
+    /**
+     * The read-only source panes in layout order: base (three-way only), ours, theirs, result.
+     * The base pane exists only when [MergeInput.baseBytes] is set; a two-way merge shows the
+     * two sides that actually take part in it.
+     */
+    private val basePane: MergePane? = input.baseBytes?.let { MergePane(input.baseTitle) }
+    private val oursPane = MergePane(input.oursTitle)
+    private val theirsPane = MergePane(input.theirsTitle)
+    private val allPanes: List<MergePane> = listOfNotNull(basePane, oursPane, theirsPane, resultPane)
 
     private val tabs = XlsSheetTabs()
     private val sheetCombo = JComboBox<SheetItem>()
-    private val headerSync = ChangeListener { syncHeaders() }
     private val conflictsLabel = JBLabel("")
     private val statusLabel = JBLabel("")
     private val totalConflictsLabel = JBLabel("")
@@ -110,12 +122,25 @@ class XlsMergePanel(
 
     private var oursDocument: XlsDocument? = null
     private var theirsDocument: XlsDocument? = null
+    private var baseDocument: XlsDocument? = null
     private var merged: MergedWorkbook? = null
     private var failure: Throwable? = null
     private val locale = Locale.getDefault()
     private var sheetIndex = 0
     private var updatingUi = false
     private var disposed = false
+
+    /**
+     * Recursion guards for the cross-pane sync, as in the diff panel: [syncingSelection] stops a
+     * nested `onSelectionChanged` from bouncing the selection back, [syncingScroll] stops the
+     * viewport events of a synced selection or scroll copy from re-mirroring the scroll.
+     */
+    private var syncingSelection = false
+    private var syncingScroll = false
+
+    /** The cross-pane viewport listeners, one per pane, removed again in [dispose]. */
+    private val viewportListeners = HashMap<MergePane, ChangeListener>()
+
     private val LOG = Logger.getInstance(XlsMergePanel::class.java)
 
     init {
@@ -125,7 +150,7 @@ class XlsMergePanel(
         load()
     }
 
-    val preferredFocus: JComponent get() = grid
+    val preferredFocus: JComponent get() = resultPane.grid
 
     internal fun isLoadedForTests(): Boolean = merged != null
 
@@ -140,7 +165,7 @@ class XlsMergePanel(
     internal fun failureForTests(): Throwable? = failure
 
     /** Selects a cell as a user click would, for resolution tests. */
-    internal fun selectCellForTests(row: Int, col: Int) = grid.selectCell(row, col)
+    internal fun selectCellForTests(row: Int, col: Int) = resultPane.selectCell(row, col)
 
     /** Resolves the unresolved conflicts of the current selection, like the context menu. */
     internal fun resolveSelectionForTests(resolution: MergeDecision) = resolveSelection(resolution)
@@ -152,7 +177,89 @@ class XlsMergePanel(
     internal fun navigateConflictForTests(direction: Int) = navigateConflict(direction)
 
     /** Displayed text of one grid cell, for resolution tests; null while nothing is shown. */
-    internal fun cellTextForTests(row: Int, col: Int): String? = grid.sheet?.cell(row, col)?.text
+    internal fun cellTextForTests(row: Int, col: Int): String? = resultPane.grid.sheet?.cell(row, col)?.text
+
+    /** The status bar text as [updateStatus] renders it, for the status-invariant test. */
+    internal fun statusTextForTests(): String = statusLabel.text
+
+    /** True only for a three-way merge ([MergeInput.baseBytes] is set). */
+    internal fun hasBasePaneForTests(): Boolean = basePane != null
+
+    /**
+     * Displayed text of one cell of a pane, for source-pane tests; `null` selects the result
+     * pane, and a [MergeSide.BASE] lookup on a two-way merge (no base pane) is null too.
+     */
+    internal fun paneCellTextForTests(side: MergeSide?, row: Int, col: Int): String? {
+        val pane = when (side) {
+            null -> resultPane
+            MergeSide.BASE -> basePane
+            MergeSide.OURS -> oursPane
+            MergeSide.THEIRS -> theirsPane
+        } ?: return null
+        return pane.grid.sheet?.cell(row, col)?.text
+    }
+
+    /** Active cell of one pane; `null` selects the result pane; null when the merge is not loaded. */
+    internal fun paneActiveCellForTests(side: MergeSide?): Pair<Int, Int>? {
+        if (merged == null) return null
+        return paneOf(side)?.activeCell()
+    }
+
+    /** Selects a cell in one pane, like a user click (triggers the cross-pane sync). */
+    internal fun selectPaneCellForTests(side: MergeSide?, row: Int, col: Int) {
+        paneOf(side)?.selectCell(row, col)
+    }
+
+    /** Viewport view position of one pane, for the scroll-sync test. */
+    internal fun paneViewPositionForTests(side: MergeSide?): Point? =
+        paneOf(side)?.let { Point(it.scroll.viewport.viewPosition) }
+
+    /** The grid of one pane, for the sync-loop test; null only for a BASE lookup on two-way. */
+    internal fun paneGridForTests(side: MergeSide?): XlsGridComponent? = paneOf(side)?.grid
+
+    /**
+     * Pane bounds after laying the panel out at [width] x [height], for the narrow-layout test.
+     * The bounds are relative to this panel (the ancestors' offsets summed), so panes nested at
+     * different levels - the sources row inside the split's top component, the result inside the
+     * split's bottom one - compare in one coordinate system. The key [MergeSide.BASE] is absent
+     * on a two-way merge; the null key is the result pane.
+     */
+    internal fun paneBoundsForTests(width: Int, height: Int): Map<MergeSide?, Rectangle> {
+        size = Dimension(width, height)
+        fun layoutTree(component: Component) {
+            if (component is Container) {
+                component.doLayout()
+                for (child in component.components) layoutTree(child)
+            }
+        }
+        layoutTree(this)
+        val bounds = LinkedHashMap<MergeSide?, Rectangle>()
+        bounds[null] = boundsRelativeToPanel(resultPane.component)
+        basePane?.let { bounds[MergeSide.BASE] = boundsRelativeToPanel(it.component) }
+        bounds[MergeSide.OURS] = boundsRelativeToPanel(oursPane.component)
+        bounds[MergeSide.THEIRS] = boundsRelativeToPanel(theirsPane.component)
+        return bounds
+    }
+
+    /** Bounds of [component] relative to this panel: the x/y offsets of all its ancestors summed. */
+    private fun boundsRelativeToPanel(component: JComponent): Rectangle {
+        var x = 0
+        var y = 0
+        var current: Container? = component
+        while (current != null && current !== this) {
+            x += current.x
+            y += current.y
+            current = current.parent
+        }
+        return Rectangle(x, y, component.width, component.height)
+    }
+
+    private fun paneOf(side: MergeSide?): MergePane? = when (side) {
+        null -> resultPane
+        MergeSide.BASE -> basePane
+        MergeSide.OURS -> oursPane
+        MergeSide.THEIRS -> theirsPane
+    }
 
     // ------------------------------------------------------------------ UI
 
@@ -196,14 +303,25 @@ class XlsMergePanel(
     }
 
     private fun createCenter(): JComponent {
-        scroll.setRowHeaderView(rowHeader)
-        scroll.setColumnHeaderView(columnHeader)
-        scroll.setCorner(JScrollPane.UPPER_LEFT_CORNER, corner)
-        scroll.border = JBUI.Borders.empty()
-        scroll.viewport.addChangeListener(headerSync)
+        // The sources sit above the result in one row: Base | Ours | Theirs for a three-way
+        // merge, Ours | Theirs for a two-way one (no base pane is created at all).
+        val sourcesRow = JPanel(GridLayout(1, if (basePane == null) 2 else 3))
+        basePane?.let { sourcesRow.add(it.component) }
+        sourcesRow.add(oursPane.component)
+        sourcesRow.add(theirsPane.component)
+
+        val split = JSplitPane(JSplitPane.VERTICAL_SPLIT, sourcesRow, resultPane.component)
+        split.resizeWeight = 0.45
+        split.dividerSize = JBUI.scale(6)
+        split.border = JBUI.Borders.empty()
+        split.setDividerLocation(0.45)
+        // Zero minimums so the divider stays draggable on narrow windows.
+        split.minimumSize = Dimension(0, 0)
+        sourcesRow.minimumSize = Dimension(0, 0)
+        resultPane.component.minimumSize = Dimension(0, 0)
 
         val mergeCard = JPanel(BorderLayout())
-        mergeCard.add(scroll, BorderLayout.CENTER)
+        mergeCard.add(split, BorderLayout.CENTER)
         mergeCard.add(createStatusBar(), BorderLayout.SOUTH)
 
         cards.add(createLoadingCard(), CARD_LOADING)
@@ -212,9 +330,27 @@ class XlsMergePanel(
         showCard(CARD_LOADING)
 
         // The merge preview is read-only, like the diff: no cell editing and no spare tail.
-        grid.editingEnabled = false
-        grid.onSelectionChanged = { updateStatus() }
-        grid.onPopup = { _, _, event -> showMergeMenu(event) }
+        for (pane in allPanes) {
+            pane.grid.editingEnabled = false
+            // Every pane feeds its active cell to the others and refreshes the status line; the
+            // status always shows the result's selection, which a source click reaches through
+            // the sync below. Only the outer event refreshes the status (a nested callback runs
+            // while the sync guard is up and would read a half-synced result), once the sync
+            // has landed.
+            pane.grid.onSelectionChanged = { syncFrom(pane); if (!syncingSelection) updateStatus() }
+        }
+        resultPane.grid.onPopup = { _, _, event -> showMergeMenu(event) }
+        // The sources answer to no context menu; mouse selection stays available on them.
+        for (pane in listOfNotNull(basePane, oursPane, theirsPane)) {
+            pane.grid.onPopup = null
+        }
+        // Free scrolling mirrors across the panes: each viewport copies its position to the
+        // others unless a sync is already running (the headers stay in step per pane).
+        for (pane in allPanes) {
+            val listener = viewportListener(pane)
+            viewportListeners[pane] = listener
+            pane.scroll.viewport.addChangeListener(listener)
+        }
         return cards
     }
 
@@ -268,19 +404,13 @@ class XlsMergePanel(
         (cards.layout as CardLayout).show(cards, name)
     }
 
-    /** Keeps the owner-drawn row/column headers in step with the grid viewport. */
-    private fun syncHeaders() {
-        val position = scroll.viewport.viewPosition
-        scroll.rowHeader?.viewPosition = Point(0, position.y)
-        scroll.columnHeader?.viewPosition = Point(position.x, 0)
-    }
-
     // ------------------------------------------------------------------ loading
 
     private fun load() {
         object : Task.Backgroundable(project, XlsViewerBundle.message("merge.loading"), true) {
             private var ours: XlsDocument? = null
             private var theirs: XlsDocument? = null
+            private var base: XlsDocument? = null
             private var result: MergedWorkbook? = null
             private var error: Throwable? = null
 
@@ -293,6 +423,7 @@ class XlsMergePanel(
                     result = MergeEngine.merge(baseDoc, oursDoc, theirsDoc)
                     ours = oursDoc
                     theirs = theirsDoc
+                    base = baseDoc
                 } catch (throwable: Throwable) {
                     error = throwable
                 }
@@ -305,12 +436,17 @@ class XlsMergePanel(
                     showError(error)
                     return
                 }
-                onLoaded(ours!!, theirs!!, result!!)
+                onLoaded(ours!!, theirs!!, base, result!!)
             }
         }.queue()
     }
 
-    private fun onLoaded(ours: XlsDocument, theirs: XlsDocument, merged: MergedWorkbook) {
+    private fun onLoaded(
+        ours: XlsDocument,
+        theirs: XlsDocument,
+        base: XlsDocument?,
+        merged: MergedWorkbook,
+    ) {
         // A workbook without a single sheet is readable but has nothing to preview: show the same
         // error the editor shows instead of coercing a sheet index into an empty range.
         if (merged.sheets.isEmpty()) {
@@ -319,6 +455,7 @@ class XlsMergePanel(
         }
         oursDocument = ours
         theirsDocument = theirs
+        baseDocument = base
         this.merged = merged
         failure = null
         populateTabs(merged)
@@ -392,12 +529,31 @@ class XlsMergePanel(
         val ours = oursDocument ?: return
         val theirs = theirsDocument ?: return
         sheetIndex = index
-        grid.setSheet(MergeSides.build(sheet, ours, theirs), ZOOM)
-        grid.date1904 = ours.date1904
         val theme = XlsTheme.current(originalColors = false)
-        grid.setTheme(theme)
+        resultPane.setModel(MergeSides.build(sheet, ours, theirs), ours.date1904, theme)
+        // Each source shows its own side at the aligned positions, in its own date system.
+        basePane?.let { pane ->
+            val base = baseDocument
+            pane.setModel(
+                MergeSides.buildSide(sheet, MergeSide.BASE, ours, theirs, base),
+                base?.date1904 ?: false,
+                theme,
+            )
+        }
+        oursPane.setModel(
+            MergeSides.buildSide(sheet, MergeSide.OURS, ours, theirs, baseDocument),
+            ours.date1904,
+            theme,
+        )
+        theirsPane.setModel(
+            MergeSides.buildSide(sheet, MergeSide.THEIRS, ours, theirs, baseDocument),
+            theirs.date1904,
+            theme,
+        )
         tabs.theme = theme
         refreshViews()
+        // Defensive: a (re)shown sheet starts every pane at the result's scroll position.
+        copyViewPosition(resultPane)
         tabs.selectedIndex = index
         updatingUi = true
         for (itemIndex in 0 until sheetCombo.itemCount) {
@@ -417,18 +573,65 @@ class XlsMergePanel(
      * preferred size follows the grid) and repainted explicitly, as in the diff panel.
      */
     private fun refreshViews() {
-        scroll.revalidate()
-        for (component in listOf(rowHeader, columnHeader, corner)) {
-            component.revalidate()
-            component.repaint()
-        }
+        for (pane in allPanes) pane.refreshView()
         tabs.repaint()
     }
 
+    // ------------------------------------------------------------------ selection/scroll sync
+
+    /**
+     * Mirrors [origin]'s active cell to every other pane and copies its view position, the way
+     * the diff panel keeps its two sides in step. The two flags break the recursion: a nested
+     * `onSelectionChanged` from a [MergePane.selectCell] sees [syncingSelection] and returns, and
+     * the viewport events of the synced selection and of the scroll copies see [syncingScroll].
+     * All panes share one geometry, so the coordinates are valid everywhere.
+     */
+    private fun syncFrom(origin: MergePane) {
+        if (syncingSelection || merged == null) return
+        val (row, col) = origin.activeCell()
+        val previousSelection = syncingSelection
+        val previousScroll = syncingScroll
+        syncingSelection = true
+        syncingScroll = true
+        try {
+            for (pane in allPanes) {
+                if (pane !== origin) pane.selectCell(row, col)
+            }
+            copyViewPosition(origin)
+        } finally {
+            syncingSelection = previousSelection
+            syncingScroll = previousScroll
+        }
+    }
+
+    /**
+     * Copies [origin]'s viewport view position to every other pane under [syncingScroll], so the
+     * copies do not bounce back through the viewport listeners.
+     */
+    private fun copyViewPosition(origin: MergePane) {
+        val position = Point(origin.scroll.viewport.viewPosition)
+        // Restore the previous flag instead of clearing it: a sync in progress ([syncFrom] keeps
+        // [syncingScroll] up) must survive this copy.
+        val previousScroll = syncingScroll
+        syncingScroll = true
+        try {
+            for (pane in allPanes) {
+                if (pane !== origin) pane.scroll.viewport.viewPosition = position
+            }
+        } finally {
+            syncingScroll = previousScroll
+        }
+    }
+
+    /** A user scroll of [pane] mirrors to the others; a sync in progress is left alone. */
+    private fun viewportListener(pane: MergePane): ChangeListener = ChangeListener {
+        if (syncingScroll) return@ChangeListener
+        copyViewPosition(pane)
+    }
+
     private fun updateStatus() {
-        val row = grid.activeRow
-        val col = grid.activeCol
-        val value = shorten(grid.activeCellModel()?.text)
+        val (row, col) = resultPane.activeCell()
+        val value = shorten(resultPane.grid.activeCellModel()?.text)
         statusLabel.text = "${cellAddress(row, col)}   ${XlsViewerBundle.message("merge.result")}: $value"
     }
 
@@ -483,7 +686,7 @@ class XlsMergePanel(
 
     /** True when the current grid selection covers at least one unresolved conflict. */
     private fun selectionHasUnresolved(sheet: MergedSheet): Boolean {
-        val selection = grid.selection
+        val selection = resultPane.grid.selection
         for ((key, decision) in sheet.cells) {
             if (!decision.isConflict || decision.isResolved) continue
             val rowPos = (key ushr 32).toInt()
@@ -501,7 +704,7 @@ class XlsMergePanel(
     private fun resolveSelection(resolution: MergeDecision) {
         val merged = merged ?: return
         val sheet = merged.sheets.getOrNull(sheetIndex) ?: return
-        val selection = grid.selection
+        val selection = resultPane.grid.selection
         var changed = false
         for ((key, decision) in sheet.cells) {
             if (!decision.isConflict || decision.isResolved) continue
@@ -548,7 +751,7 @@ class XlsMergePanel(
         val sheet = merged.sheets.getOrNull(sheetIndex) ?: return
         val ours = oursDocument ?: return
         val theirs = theirsDocument ?: return
-        grid.updateSheet(MergeSides.build(sheet, ours, theirs))
+        resultPane.updateModel(MergeSides.build(sheet, ours, theirs))
     }
 
     /** Moves the selection to the next (or previous) unresolved conflict of the current sheet. */
@@ -557,13 +760,14 @@ class XlsMergePanel(
         val sheet = merged.sheets.getOrNull(sheetIndex) ?: return
         val anchors = MergeSides.unresolvedConflictAnchors(sheet)
         if (anchors.isEmpty()) return
-        val current = CellRange.keyOf(grid.activeRow, grid.activeCol)
+        val (row, col) = resultPane.activeCell()
+        val current = CellRange.keyOf(row, col)
         val target = if (direction >= 0) {
             anchors.firstOrNull { it > current } ?: anchors.first()
         } else {
             anchors.lastOrNull { it < current } ?: anchors.last()
         }
-        grid.selectCell((target ushr 32).toInt(), (target and 0xFFFF_FFFFL).toInt())
+        resultPane.selectCell((target ushr 32).toInt(), (target and 0xFFFF_FFFFL).toInt())
     }
 
     /** The navigation buttons are enabled only while the current sheet holds a conflict. */
@@ -720,10 +924,88 @@ class XlsMergePanel(
 
     override fun dispose() {
         disposed = true
-        grid.onSelectionChanged = null
-        grid.onPopup = null
+        for (pane in allPanes) {
+            pane.grid.onSelectionChanged = null
+            pane.grid.onPopup = null
+            pane.dispose()
+        }
+        for ((pane, listener) in viewportListeners) {
+            pane.scroll.viewport.removeChangeListener(listener)
+        }
+        viewportListeners.clear()
         tabs.onSelect = null
-        scroll.viewport.removeChangeListener(headerSync)
+    }
+
+    /**
+     * One grid with its owner-drawn headers: the whole wiring of a single pane, so the three-way
+     * layout can hold several of them the way [org.cprime.xlsviewer.diff.XlsDiffPanel] holds its
+     * two sides. [title] is the bold heading above the grid, as in the diff; a pane without one
+     * shows the bare grid.
+     */
+    private inner class MergePane(val title: String? = null) {
+        val grid = XlsGridComponent()
+        private val rowHeader = XlsRowHeader(grid)
+        private val columnHeader = XlsColumnHeader(grid)
+        private val corner = XlsCorner(grid)
+        val scroll = JBScrollPane(grid)
+        private val headerSync = ChangeListener { syncHeaders() }
+
+        init {
+            scroll.setRowHeaderView(rowHeader)
+            scroll.setColumnHeaderView(columnHeader)
+            scroll.setCorner(JScrollPane.UPPER_LEFT_CORNER, corner)
+            scroll.border = JBUI.Borders.empty()
+            scroll.viewport.addChangeListener(headerSync)
+        }
+
+        /** What goes into the card: the bold title with the grid below it, or the bare grid. */
+        val component: JComponent = title?.let { heading ->
+            val label = JBLabel(heading)
+            label.border = JBUI.Borders.empty(3, 8)
+            label.font = label.font.deriveFont(Font.BOLD)
+            JPanel(BorderLayout()).apply {
+                add(label, BorderLayout.NORTH)
+                add(scroll, BorderLayout.CENTER)
+            }
+        } ?: scroll
+
+        /** Replaces the sheet model, the date system and the theme, as `applySheet` does. */
+        fun setModel(model: SheetModel, date1904: Boolean, theme: XlsTheme) {
+            grid.setSheet(model, ZOOM)
+            grid.date1904 = date1904
+            grid.setTheme(theme)
+        }
+
+        /**
+         * Replaces the model in place after a resolution: [XlsGridComponent.updateSheet] keeps the
+         * active cell, the selection and the scroll position, so the user stays where they were.
+         */
+        fun updateModel(model: SheetModel) = grid.updateSheet(model)
+
+        fun selectCell(row: Int, col: Int) = grid.selectCell(row, col)
+
+        /** The active cell of the grid, for the status line and the conflict navigation. */
+        fun activeCell(): Pair<Int, Int> = grid.activeRow to grid.activeCol
+
+        /** Revalidates and repaints the headers and corner after a model replacement. */
+        fun refreshView() {
+            scroll.revalidate()
+            for (header in listOf(rowHeader, columnHeader, corner)) {
+                header.revalidate()
+                header.repaint()
+            }
+        }
+
+        /** Keeps the owner-drawn row/column headers in step with the grid viewport. */
+        private fun syncHeaders() {
+            val position = scroll.viewport.viewPosition
+            scroll.rowHeader?.viewPosition = Point(0, position.y)
+            scroll.columnHeader?.viewPosition = Point(position.x, 0)
+        }
+
+        fun dispose() {
+            scroll.viewport.removeChangeListener(headerSync)
+        }
     }
 
     private data class SheetItem(val index: Int, val name: String, val mark: DiffMark?) {

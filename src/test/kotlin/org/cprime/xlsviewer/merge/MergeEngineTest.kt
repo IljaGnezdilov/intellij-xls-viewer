@@ -333,6 +333,82 @@ class MergeEngineTest {
         assertEquals(0, merged.conflicts)
     }
 
+    // ------------------------------------------------------------ base index
+
+    @Test
+    fun `a three-way sheet carries the index of its base sheet`() {
+        val merged = merge(baseWorkbook(), baseWorkbook(), baseWorkbook())
+
+        assertEquals(0, merged.sheet("Data").baseIndex)
+        assertEquals(1, merged.sheet("Notes").baseIndex)
+    }
+
+    @Test
+    fun `a renamed sheet still points at its base sheet`() {
+        // Theirs renames "Data" to "Main": the differ pairs the two sheets, so the base anchor
+        // survives the rename (the pairing is the engine's, not a name lookup).
+        val theirs = xls("Main" to gridRows, "Notes" to notesRows)
+        val merged = merge(baseWorkbook(), baseWorkbook(), theirs)
+
+        val sheet = merged.sheet("Data")
+        assertEquals("Main", sheet.name)
+        assertEquals(0, sheet.baseIndex)
+    }
+
+    @Test
+    fun `an inserted sheet has no base index`() {
+        val theirs = xls("Data" to gridRows, "New" to listOf(listOf("n"), listOf("v1")))
+        val merged = merge(baseWorkbook(), baseWorkbook(), theirs)
+
+        val inserted = merged.sheets.single { it.isInserted }
+        assertEquals("New", inserted.key)
+        assertNull(inserted.baseIndex)
+        // The sheets anchored in the base keep theirs.
+        assertEquals(0, merged.sheet("Data").baseIndex)
+    }
+
+    @Test
+    fun `an ours-only leftover sheet has no base index`() {
+        // "Local" exists only in ours; the base does not know it, so there is no base anchor.
+        val ours = xls("Data" to gridRows, "Notes" to notesRows, "Local" to listOf(listOf("l")))
+        val merged = merge(baseWorkbook(), ours, baseWorkbook())
+
+        assertNull(merged.sheet("Local").baseIndex)
+        assertEquals(0, merged.sheet("Data").baseIndex)
+        assertEquals(1, merged.sheet("Notes").baseIndex)
+    }
+
+    @Test
+    fun `a sheet theirs deleted but ours edited keeps its base index`() {
+        val ours = xls("Data" to gridRows, "Notes" to listOf(listOf("N"), listOf("n1o")))
+        val theirs = xls("Data" to gridRows)
+        val merged = merge(baseWorkbook(), ours, theirs)
+
+        val notes = merged.sheets.single { it.key == "Notes" }
+        assertEquals(MergedSheet.Kind.MERGED, notes.kind)
+        assertEquals(1, notes.baseIndex)
+    }
+
+    @Test
+    fun `a dropped sheet carries the index of its base sheet`() {
+        val theirs = xls("Data" to gridRows)
+        val merged = merge(baseWorkbook(), baseWorkbook(), theirs)
+
+        val notes = merged.sheets.single { it.key == "Notes" }
+        assertEquals(MergedSheet.Kind.DROPPED, notes.kind)
+        assertEquals(1, notes.baseIndex)
+    }
+
+    @Test
+    fun `a two-way merge has no base index anywhere`() {
+        val ours = xls("Data" to gridRows, "Notes" to notesRows)
+        val theirs = xls("Data" to gridRows, "Notes" to notesRows, "Extra" to listOf(listOf("e")))
+        val merged = MergeEngine.merge(null, parse(ours), parse(theirs))
+
+        assertEquals(3, merged.sheets.size)
+        assertTrue(merged.sheets.all { it.baseIndex == null })
+    }
+
     // ------------------------------------------------------------ renames
 
     @Test

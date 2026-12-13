@@ -13,6 +13,11 @@ import org.cprime.xlsviewer.editor.XlsFileEditor
 import org.cprime.xlsviewer.editor.XlsFileEditorProvider
 import org.cprime.xlsviewer.parse.WorkbookParseException
 import org.cprime.xlsviewer.parse.WorkbookParser
+import org.cprime.xlsviewer.ui.cellAddress
+import java.awt.Component
+import java.awt.Container
+import java.awt.Dimension
+import java.awt.Rectangle
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 
@@ -187,6 +192,289 @@ class XlsMergeApplyTest : BasePlatformTestCase() {
         }
     }
 
+    // ------------------------------------------------------------ source panes
+
+    fun testThreeWaySourcePanesShowEachSide() {
+        // Ours edits (1,1) and theirs edits (2,2) away from the base: (1,1) is a real conflict -
+        // both sides moved it - and every source keeps its own value there.
+        val panel = openPanel(baseWorkbook(), sourcePaneOurs(), sourcePaneTheirs())
+        try {
+            awaitLoaded(panel)
+            assertTrue("a three-way merge must build the base pane", panel.hasBasePaneForTests())
+            assertEquals(1, panel.conflictCountForTests())
+            assertEquals("1", panel.paneCellTextForTests(MergeSide.BASE, 1, 1))
+            assertEquals("1o", panel.paneCellTextForTests(MergeSide.OURS, 1, 1))
+            assertEquals("1t", panel.paneCellTextForTests(MergeSide.THEIRS, 1, 1))
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testAutoTheirsSourceShowsItsOwnValue() {
+        // (2,2) only theirs edited, so the result takes their value while every source pane
+        // keeps showing what its own side holds at the aligned position.
+        val panel = openPanel(baseWorkbook(), sourcePaneOurs(), sourcePaneTheirs())
+        try {
+            awaitLoaded(panel)
+            assertEquals("q", panel.paneCellTextForTests(MergeSide.BASE, 2, 2))
+            assertEquals("q", panel.paneCellTextForTests(MergeSide.OURS, 2, 2))
+            assertEquals("q2", panel.paneCellTextForTests(MergeSide.THEIRS, 2, 2))
+            assertEquals("q2", panel.cellTextForTests(2, 2))
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testTwoWayMergeHasNoBasePane() {
+        val ours = baseWorkbook()
+        val theirs = xls("Data" to listOf(header, listOf("x", "1t", "p"), rowY, rowZ), "Notes" to notesRows)
+        val panel = openPanelWithoutBase(ours, theirs)
+        try {
+            awaitLoaded(panel)
+            assertFalse("a two-way merge must not build the base pane", panel.hasBasePaneForTests())
+            assertNull(
+                "a base lookup on a two-way merge must be null",
+                panel.paneCellTextForTests(MergeSide.BASE, 1, 1),
+            )
+            assertEquals("1", panel.paneCellTextForTests(MergeSide.OURS, 1, 1))
+            assertEquals("1t", panel.paneCellTextForTests(MergeSide.THEIRS, 1, 1))
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testResolutionChangesTheResultButNotTheSourcePanes() {
+        val panel = openPanel(baseWorkbook(), sourcePaneOurs(), sourcePaneTheirs())
+        try {
+            awaitLoaded(panel)
+            panel.selectCellForTests(1, 1)
+            panel.resolveSelectionForTests(MergeDecision.THEIRS)
+            assertEquals(0, panel.conflictCountForTests())
+            assertEquals("1t", panel.cellTextForTests(1, 1))
+            // The sources are read-only witnesses: resolving must not touch what they show.
+            assertEquals("1", panel.paneCellTextForTests(MergeSide.BASE, 1, 1))
+            assertEquals("1o", panel.paneCellTextForTests(MergeSide.OURS, 1, 1))
+            assertEquals("1t", panel.paneCellTextForTests(MergeSide.THEIRS, 1, 1))
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testStatusAlwaysDescribesTheResultCell() {
+        // (1,1) is the conflict cell of the fixture: ours "1o", theirs "1t", the unresolved
+        // result "1o". Clicking the theirs pane must leave the status bar on the RESULT cell -
+        // a status that read the clicked source would show its "1t" there.
+        val panel = openPanel(baseWorkbook(), conflictOurs(), conflictTheirs())
+        try {
+            awaitLoaded(panel)
+            panel.selectPaneCellForTests(MergeSide.THEIRS, 1, 1)
+            val status = panel.statusTextForTests()
+            assertTrue(
+                "the status must show the result cell ${cellAddress(1, 1)}, got: $status",
+                status.contains(cellAddress(1, 1)),
+            )
+            assertTrue("the status must show the result value `1o`, got: $status", status.contains("1o"))
+            assertFalse("the status must not show the clicked source value `1t`, got: $status", status.contains("1t"))
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testSourcePanesAreReadOnlyAndOnlyResultCarriesAMenu() {
+        val threeWay = openPanel(baseWorkbook(), sourcePaneOurs(), sourcePaneTheirs())
+        try {
+            awaitLoaded(threeWay)
+            assertPaneInteractivity(threeWay, withBase = true)
+        } finally {
+            threeWay.dispose()
+        }
+        // The same invariants on a two-way merge, which builds no base pane at all.
+        val theirs = xls("Data" to listOf(header, listOf("x", "1t", "p"), rowY, rowZ), "Notes" to notesRows)
+        val twoWay = openPanelWithoutBase(baseWorkbook(), theirs)
+        try {
+            awaitLoaded(twoWay)
+            assertPaneInteractivity(twoWay, withBase = false)
+        } finally {
+            twoWay.dispose()
+        }
+    }
+
+    // ------------------------------------------------------------ selection/scroll sync
+
+    fun testSelectionSyncsFromResultToSources() {
+        val panel = openPanel(baseWorkbook(), sourcePaneOurs(), sourcePaneTheirs())
+        try {
+            awaitLoaded(panel)
+            // The conflict cell (1,1): selecting it in the result must reach every source pane,
+            // because all four panes share one geometry.
+            panel.selectCellForTests(1, 1)
+            assertEquals(Pair(1, 1), panel.paneActiveCellForTests(null))
+            assertEquals(Pair(1, 1), panel.paneActiveCellForTests(MergeSide.BASE))
+            assertEquals(Pair(1, 1), panel.paneActiveCellForTests(MergeSide.OURS))
+            assertEquals(Pair(1, 1), panel.paneActiveCellForTests(MergeSide.THEIRS))
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testSourceClickMovesResult() {
+        val panel = openPanel(baseWorkbook(), sourcePaneOurs(), sourcePaneTheirs())
+        try {
+            awaitLoaded(panel)
+            // A click on a source pane (the auto-theirs cell) moves the result and the other
+            // sources to the same cell: the sync is two-way.
+            panel.selectPaneCellForTests(MergeSide.OURS, 2, 2)
+            assertEquals(Pair(2, 2), panel.paneActiveCellForTests(null))
+            assertEquals(Pair(2, 2), panel.paneActiveCellForTests(MergeSide.BASE))
+            assertEquals(Pair(2, 2), panel.paneActiveCellForTests(MergeSide.OURS))
+            assertEquals(Pair(2, 2), panel.paneActiveCellForTests(MergeSide.THEIRS))
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testScrollSyncsAcrossPanes() {
+        // A tall/wide sheet so the distant cell (30, 8) exists, and a small panel so every
+        // viewport is smaller than the grid: selecting it really scrolls and the scroll has to
+        // mirror to all four panes.
+        val large = largeWorkbook()
+        val panel = openPanel(large, large, large)
+        try {
+            awaitLoaded(panel)
+            layoutPanel(panel, Dimension(300, 220))
+            panel.selectCellForTests(30, 8)
+            val result = panel.paneViewPositionForTests(null)
+            assertNotNull("the result pane must report a view position", result)
+            assertTrue(
+                "selecting the distant cell must actually scroll, got $result",
+                result!!.x != 0 || result.y != 0,
+            )
+            assertEquals(result, panel.paneViewPositionForTests(MergeSide.BASE))
+            assertEquals(result, panel.paneViewPositionForTests(MergeSide.OURS))
+            assertEquals(result, panel.paneViewPositionForTests(MergeSide.THEIRS))
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testSyncDoesNotLoop() {
+        val panel = openPanel(baseWorkbook(), sourcePaneOurs(), sourcePaneTheirs())
+        try {
+            awaitLoaded(panel)
+            // Wrap every pane's selection callback with a counter, keeping the sync itself: one
+            // user click must fire each pane's callback exactly once. A missing guard would
+            // bounce A→B→A until the stack overflows; a broken guard shows up as a count above
+            // one.
+            val fired = linkedMapOf<String, Int>()
+            val sides = listOf(
+                "result" to null,
+                "base" to MergeSide.BASE,
+                "ours" to MergeSide.OURS,
+                "theirs" to MergeSide.THEIRS,
+            )
+            for ((label, side) in sides) {
+                val grid = panel.paneGridForTests(side)
+                assertNotNull("pane $label must exist", grid)
+                val original = grid!!.onSelectionChanged
+                fired[label] = 0
+                grid.onSelectionChanged = { range ->
+                    fired[label] = fired.getValue(label) + 1
+                    original?.invoke(range)
+                }
+            }
+            panel.selectCellForTests(1, 1)
+            for ((label, count) in fired) {
+                assertEquals("pane $label must fire its selection callback exactly once", 1, count)
+            }
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testSelectionAndScrollSyncWorkWithoutBasePane() {
+        // The same sync on a two-way merge: only the two sources and the result take part, and a
+        // BASE lookup stays null everywhere.
+        val ours = baseWorkbook()
+        val theirs = xls("Data" to listOf(header, listOf("x", "1t", "p"), rowY, rowZ), "Notes" to notesRows)
+        val panel = openPanelWithoutBase(ours, theirs)
+        try {
+            awaitLoaded(panel)
+            assertFalse(panel.hasBasePaneForTests())
+            panel.selectPaneCellForTests(MergeSide.THEIRS, 1, 1)
+            assertEquals(Pair(1, 1), panel.paneActiveCellForTests(null))
+            assertEquals(Pair(1, 1), panel.paneActiveCellForTests(MergeSide.OURS))
+            assertEquals(Pair(1, 1), panel.paneActiveCellForTests(MergeSide.THEIRS))
+            assertNull("a base lookup on a two-way merge must be null", panel.paneActiveCellForTests(MergeSide.BASE))
+            val result = panel.paneViewPositionForTests(null)
+            assertNotNull(result)
+            assertEquals(result, panel.paneViewPositionForTests(MergeSide.OURS))
+            assertEquals(result, panel.paneViewPositionForTests(MergeSide.THEIRS))
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    // ------------------------------------------------------------ narrow layout
+
+    fun testNarrowEditorKeepsEveryPaneVisibleWithoutOverlap() {
+        val panel = openPanel(baseWorkbook(), sourcePaneOurs(), sourcePaneTheirs())
+        try {
+            awaitLoaded(panel)
+            assertBoundsSane(panel.paneBoundsForTests(600, 400), "600x400", 4)
+            assertBoundsSane(panel.paneBoundsForTests(1200, 800), "1200x800", 4)
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testTwoWayNarrowLayoutStaysUsable() {
+        val ours = baseWorkbook()
+        val theirs = xls("Data" to listOf(header, listOf("x", "1t", "p"), rowY, rowZ), "Notes" to notesRows)
+        val panel = openPanelWithoutBase(ours, theirs)
+        try {
+            awaitLoaded(panel)
+            val bounds = panel.paneBoundsForTests(600, 400)
+            assertEquals("a two-way merge lays out the two sources and the result", 3, bounds.size)
+            assertFalse("a two-way merge must not have a BASE pane", bounds.containsKey(MergeSide.BASE))
+            assertBoundsSane(bounds, "600x400 two-way", 3)
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    /**
+     * Every pane keeps a positive width and height, no two panes overlap, and the result spans
+     * the sources row: the GridLayout cells add up to exactly the row width, so the sum of the
+     * source widths is the sourcesRow width; a couple of pixels of tolerance cover rounding.
+     */
+    private fun assertBoundsSane(bounds: Map<MergeSide?, Rectangle>, label: String, expectedPanes: Int) {
+        assertEquals("$label: unexpected pane count", expectedPanes, bounds.size)
+        val panes = bounds.entries.toList()
+        for ((side, rect) in panes) {
+            val name = side?.name ?: "result"
+            assertTrue("the $name pane must keep a width at $label, got $rect", rect.width > 0)
+            assertTrue("the $name pane must keep a height at $label, got $rect", rect.height > 0)
+        }
+        for (i in panes.indices) {
+            for (j in i + 1 until panes.size) {
+                val (sideA, rectA) = panes[i]
+                val (sideB, rectB) = panes[j]
+                val nameA = sideA?.name ?: "result"
+                val nameB = sideB?.name ?: "result"
+                assertFalse(
+                    "the $nameA and $nameB panes must not overlap at $label: $rectA vs $rectB",
+                    rectA.intersects(rectB),
+                )
+            }
+        }
+        val result = bounds.getValue(null)
+        val sourcesWidth = MergeSide.entries.sumOf { bounds[it]?.width ?: 0 }
+        assertTrue(
+            "the result pane must span the sources row at $label: result $result vs sources $sourcesWidth",
+            result.width + 2 >= sourcesWidth,
+        )
+    }
+
     // ------------------------------------------------------------ write path
 
     fun testCleanMergeWritesTheMergedResult() {
@@ -312,6 +600,21 @@ class XlsMergeApplyTest : BasePlatformTestCase() {
         return XlsMergePanel(project, input) {}
     }
 
+    /** A panel for a two-way merge: no base side at all, so no base pane is built. */
+    private fun openPanelWithoutBase(ours: ByteArray, theirs: ByteArray): XlsMergePanel {
+        val input = MergeInput(
+            oursBytes = ours,
+            baseBytes = null,
+            theirsBytes = theirs,
+            oursTitle = "ours",
+            baseTitle = "base",
+            theirsTitle = "theirs",
+            outputFile = null,
+            stamp = 0L,
+        )
+        return XlsMergePanel(project, input) {}
+    }
+
     /**
      * A panel whose merge writes back to a real temp file holding the ours bytes, with the input
      * stamp taken from the file right after it was written.
@@ -378,6 +681,44 @@ class XlsMergeApplyTest : BasePlatformTestCase() {
         )
     }
 
+    /**
+     * The interactivity invariants of a merge panel: every source pane is a read-only witness
+     * (no cell editing, no context menu), and only the result grid keeps the conflict menu.
+     * [withBase] picks the fixture: a two-way merge builds no base pane.
+     */
+    private fun assertPaneInteractivity(panel: XlsMergePanel, withBase: Boolean) {
+        val sources = if (withBase) {
+            listOf(MergeSide.BASE, MergeSide.OURS, MergeSide.THEIRS)
+        } else {
+            listOf(MergeSide.OURS, MergeSide.THEIRS)
+        }
+        for (side in sources) {
+            val grid = panel.paneGridForTests(side)
+            assertNotNull("the $side pane must exist", grid)
+            assertFalse("the $side pane must not allow cell editing", grid!!.editingEnabled)
+            assertNull("the $side pane must have no context menu", grid.onPopup)
+        }
+        val result = panel.paneGridForTests(null)
+        assertNotNull("the result pane must exist", result)
+        assertFalse("the result pane must not allow cell editing", result!!.editingEnabled)
+        assertNotNull("the result pane must keep its conflict context menu", result.onPopup)
+    }
+
+    /**
+     * Sizes [panel] and lays it out recursively so every scroll pane gets a real viewport and the
+     * grid its preferred size, which is what makes a selected distant cell actually scroll.
+     */
+    private fun layoutPanel(panel: XlsMergePanel, size: Dimension) {
+        panel.size = size
+        fun layoutTree(component: Component) {
+            if (component is Container) {
+                component.doLayout()
+                for (child in component.components) layoutTree(child)
+            }
+        }
+        layoutTree(panel)
+    }
+
     /** Bytes that start like no container at all, so the first parse fails. */
     private fun brokenBytes(): ByteArray = byteArrayOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08)
 
@@ -395,11 +736,34 @@ class XlsMergeApplyTest : BasePlatformTestCase() {
 
     private fun baseWorkbook(): ByteArray = xls("Data" to gridRows, "Notes" to notesRows)
 
+    /**
+     * A single tall/wide sheet (40 rows × 12 columns), so a distant cell like (30, 8) exists and
+     * the grid is larger than any test viewport: selecting it really scrolls.
+     */
+    private fun largeWorkbook(): ByteArray {
+        val rows = (0 until 40).map { row -> (0 until 12).map { col -> "$row,$col" } }
+        return xls("Data" to rows)
+    }
+
     private fun conflictOurs(): ByteArray =
         xls("Data" to listOf(header, listOf("x", "1o", "p"), rowY, rowZ), "Notes" to notesRows)
 
     private fun conflictTheirs(): ByteArray =
         xls("Data" to listOf(header, listOf("x", "1t", "p"), rowY, rowZ), "Notes" to notesRows)
+
+    /** Ours of the source-pane fixture: the conflict at (1,1), (2,2) untouched from the base. */
+    private fun sourcePaneOurs(): ByteArray =
+        xls(
+            "Data" to listOf(header, listOf("x", "1o", "p"), listOf("y", "2", "q"), rowZ),
+            "Notes" to notesRows,
+        )
+
+    /** Theirs of the source-pane fixture: the conflict at (1,1) plus an auto-theirs edit at (2,2). */
+    private fun sourcePaneTheirs(): ByteArray =
+        xls(
+            "Data" to listOf(header, listOf("x", "1t", "p"), listOf("y", "2", "q2"), rowZ),
+            "Notes" to notesRows,
+        )
 
     private fun twoConflictsOurs(): ByteArray =
         xls(

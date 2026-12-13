@@ -11,6 +11,9 @@ import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.model.StyleTable
 import org.cprime.xlsviewer.model.XlsDocument
 
+/** Which source pane of the three-way merge view a model is built for. */
+enum class MergeSide { BASE, OURS, THEIRS }
+
 /**
  * Builds the synthetic "merged" sheet model rendered by the merge preview, from a
  * [MergedSheet] produced by [MergeEngine]. Mirrors [org.cprime.xlsviewer.diff.DiffSides]: the
@@ -30,6 +33,11 @@ import org.cprime.xlsviewer.model.XlsDocument
  * over (the values-only rule a diff uses to restore a deleted sheet, and the "formatting comes from
  * ours" contract). That mismatch is a deliberate visual simplification of the preview, not a bug
  * in the writer.
+ *
+ * [buildSide] builds the model of one read-only source pane from the same [MergedSheet]: the
+ * aligned geometry, the side's own cells at the aligned positions and placeholders where that
+ * side has no line. A sheet whose lines are ours-only - a dropped sheet, an ours-only leftover -
+ * anchors no base line, so the base pane renders it as placeholders throughout.
  */
 object MergeSides {
     private const val DEFAULT_ROW_HEIGHT = 17f
@@ -47,34 +55,11 @@ object MergeSides {
         val colCount = sheet.cols.size
         if (rowCount == 0 || colCount == 0) return emptyModel(sheet)
 
-        val rowHeights = FloatArray(rowCount) { index ->
-            when (val line = sheet.rows[index]) {
-                is KeptLine -> oursSheet?.heightOf(line.ours) ?: DEFAULT_ROW_HEIGHT
-                is InsertedLine -> theirsSheet?.heightOf(line.theirs) ?: DEFAULT_ROW_HEIGHT
-                is DroppedLine -> DEFAULT_ROW_HEIGHT
-            }
-        }
-        val colWidths = FloatArray(colCount) { index ->
-            when (val line = sheet.cols[index]) {
-                is KeptLine -> oursSheet?.widthOf(line.ours) ?: DEFAULT_COL_WIDTH
-                is InsertedLine -> theirsSheet?.widthOf(line.theirs) ?: DEFAULT_COL_WIDTH
-                is DroppedLine -> DEFAULT_COL_WIDTH
-            }
-        }
-        val hiddenRows = BooleanArray(rowCount) { index ->
-            when (val line = sheet.rows[index]) {
-                is KeptLine -> oursSheet?.isHidden(line.ours) ?: false
-                is InsertedLine -> theirsSheet?.isHidden(line.theirs) ?: false
-                is DroppedLine -> false
-            }
-        }
-        val hiddenCols = BooleanArray(colCount) { index ->
-            when (val line = sheet.cols[index]) {
-                is KeptLine -> oursSheet?.isHiddenColumn(line.ours) ?: false
-                is InsertedLine -> theirsSheet?.isHiddenColumn(line.theirs) ?: false
-                is DroppedLine -> false
-            }
-        }
+        val geometry = geometryOf(sheet, oursSheet, theirsSheet)
+        val rowHeights = geometry.rowHeights
+        val colWidths = geometry.colWidths
+        val hiddenRows = geometry.hiddenRows
+        val hiddenCols = geometry.hiddenCols
 
         val rows = arrayOfNulls<RowModel>(rowCount)
         for (rowPos in 0 until rowCount) {
@@ -129,7 +114,13 @@ object MergeSides {
         }
 
         val merged = if (sheet.kind == MergedSheet.Kind.MERGED && oursSheet != null) {
-            mapMergedRegions(sheet, oursSheet)
+            // The result keeps a region only when every line it spans exists on both sides.
+            mapRegions(
+                oursSheet,
+                sheet,
+                rowIndex = { (it as? KeptLine)?.takeIf { kept -> kept.theirs != null }?.ours },
+                colIndex = { (it as? KeptLine)?.takeIf { kept -> kept.theirs != null }?.ours },
+            )
         } else {
             emptyList()
         }
@@ -202,6 +193,112 @@ object MergeSides {
         )
     }
 
+    /**
+     * Aligned model of one read-only source pane: the same aligned geometry as [build] (identical
+     * row heights, column widths and hidden flags, so all four grids line up), the cells of [side]
+     * at their aligned positions, placeholders where that side has no line, and the side's own
+     * style table and merged regions. No merge/diff marks: sources show their own content, every
+     * judgement lives in the result model only. A sheet whose lines are ours-only (a dropped
+     * sheet, an ours-only leftover) carries no base anchor, so the [MergeSide.BASE] pane renders
+     * it as placeholders throughout.
+     *
+     * @return a 1x1 empty model when [side] is [MergeSide.BASE] and [base] is null.
+     */
+    fun buildSide(
+        sheet: MergedSheet,
+        side: MergeSide,
+        ours: XlsDocument,
+        theirs: XlsDocument,
+        base: XlsDocument?,
+    ): SheetModel {
+        if (side == MergeSide.BASE && base == null) return emptyModel(sheet)
+        val rowCount = sheet.rows.size
+        val colCount = sheet.cols.size
+        if (rowCount == 0 || colCount == 0) return emptyModel(sheet)
+
+        // The physical line of [side] at an aligned position, null when the side has no line:
+        // such a position is a placeholder on this pane.
+        val sideIndex: (LineEntry) -> Int? = { line ->
+            when (side) {
+                MergeSide.BASE -> line.base
+                MergeSide.OURS -> line.ours
+                MergeSide.THEIRS -> line.theirs
+            }
+        }
+        val oursSheet = sheet.oursIndex?.let { ours.sheets.getOrNull(it) }
+        val theirsSheet = sheet.theirsIndex?.let { theirs.sheets.getOrNull(it) }
+        val sideSheet = when (side) {
+            MergeSide.BASE -> sheet.baseIndex?.let { base?.sheets?.getOrNull(it) }
+            MergeSide.OURS -> oursSheet
+            MergeSide.THEIRS -> theirsSheet
+        }
+
+        val geometry = geometryOf(sheet, oursSheet, theirsSheet)
+
+        val rows = arrayOfNulls<RowModel>(rowCount)
+        for (rowPos in 0 until rowCount) {
+            val srcRow = sideIndex(sheet.rows[rowPos]) ?: continue
+            val cells = arrayOfNulls<CellModel>(colCount)
+            var any = false
+            for (colPos in 0 until colCount) {
+                val srcCol = sideIndex(sheet.cols[colPos]) ?: continue
+                // The side's own cells with the side's own style ids: the pane shows the real
+                // formatting of that side against the side's style table.
+                val cell = lineCell(sideSheet, srcRow, srcCol) ?: continue
+                cells[colPos] = CellModel(
+                    row = rowPos,
+                    col = colPos,
+                    kind = cell.kind,
+                    text = cell.text,
+                    styleId = cell.styleId,
+                    formula = cell.formula,
+                )
+                any = true
+            }
+            if (any) {
+                rows[rowPos] = RowModel(rowPos, geometry.rowHeights[rowPos], geometry.hiddenRows[rowPos], cells)
+            }
+        }
+
+        val marks = SheetDiffMarks(
+            rowMarks = Array<DiffMark?>(rowCount) { null },
+            colMarks = Array<DiffMark?>(colCount) { null },
+            changedCells = emptyMap(),
+            placeholderRows = BooleanArray(rowCount) { sideIndex(sheet.rows[it]) == null },
+            placeholderCols = BooleanArray(colCount) { sideIndex(sheet.cols[it]) == null },
+            // The header numbers are the side's own: 1-based rows, 0-based columns, hidden
+            // (0/-1) for a placeholder - the same convention [build] follows.
+            displayRows = IntArray(rowCount) { sideIndex(sheet.rows[it])?.plus(1) ?: 0 },
+            displayCols = IntArray(colCount) { sideIndex(sheet.cols[it]) ?: -1 },
+            collapsedRows = BooleanArray(rowCount),
+            collapsedCols = BooleanArray(colCount),
+            mergeConflicts = emptyMap(),
+        )
+
+        return SheetModel(
+            index = sheet.oursIndex ?: sheet.theirsIndex ?: 0,
+            name = sheet.name,
+            hidden = false,
+            tabColor = null,
+            rowCount = rowCount,
+            colCount = colCount,
+            rows = rows,
+            rowHeights = geometry.rowHeights,
+            colWidths = geometry.colWidths,
+            hiddenRows = geometry.hiddenRows,
+            hiddenCols = geometry.hiddenCols,
+            merged = mapRegions(sideSheet, sheet, sideIndex, sideIndex),
+            freezeRows = 0,
+            freezeCols = 0,
+            showGridlines = sideSheet?.showGridlines ?: oursSheet?.showGridlines ?: true,
+            rtl = sideSheet?.rtl ?: oursSheet?.rtl ?: false,
+            styles = sideSheet?.styles ?: defaultStyles(),
+            usedRows = rowCount,
+            usedCols = colCount,
+            diff = marks,
+        )
+    }
+
     /** Sorted [CellRange.keyOf] anchors of every conflict on [sheet] the user has not resolved. */
     fun unresolvedConflictAnchors(sheet: MergedSheet): LongArray {
         val keys = sheet.cells.entries
@@ -219,20 +316,29 @@ object MergeSides {
         }
 
     /**
-     * Maps the ours merged regions onto aligned positions. A region survives only when every line
-     * it spans is a [KeptLine] present on both sides, so a region touching an inserted or a dropped
-     * line is left out (its geometry no longer matches the result).
+     * Maps the merged regions of [source] onto aligned positions. A region survives only when
+     * every line it spans is one [source] has: [rowIndex]/[colIndex] return the source's physical
+     * index for a line the side has and null for a line it does not (its geometry no longer
+     * matches the result).
      */
-    private fun mapMergedRegions(sheet: MergedSheet, oursSheet: SheetModel): List<CellRange> {
-        val rowMap = IntArray(oursSheet.rowCount) { -1 }
+    private fun mapRegions(
+        source: SheetModel?,
+        sheet: MergedSheet,
+        rowIndex: (LineEntry) -> Int?,
+        colIndex: (LineEntry) -> Int?,
+    ): List<CellRange> {
+        if (source == null) return emptyList()
+        val rowMap = IntArray(source.rowCount) { -1 }
         for ((pos, line) in sheet.rows.withIndex()) {
-            if (line is KeptLine && line.theirs != null) rowMap[line.ours] = pos
+            val index = rowIndex(line) ?: continue
+            if (index in rowMap.indices) rowMap[index] = pos
         }
-        val colMap = IntArray(oursSheet.colCount) { -1 }
+        val colMap = IntArray(source.colCount) { -1 }
         for ((pos, line) in sheet.cols.withIndex()) {
-            if (line is KeptLine && line.theirs != null) colMap[line.ours] = pos
+            val index = colIndex(line) ?: continue
+            if (index in colMap.indices) colMap[index] = pos
         }
-        return oursSheet.merged.mapNotNull { region ->
+        return source.merged.mapNotNull { region ->
             val startRow = rowMap.getOrNull(region.startRow) ?: return@mapNotNull null
             val endRow = rowMap.getOrNull(region.endRow) ?: return@mapNotNull null
             val startCol = colMap.getOrNull(region.startCol) ?: return@mapNotNull null
@@ -243,6 +349,52 @@ object MergeSides {
                 CellRange(startRow, startCol, endRow, endCol)
             }
         }
+    }
+
+    /** The aligned row heights, column widths and hidden flags every pane of the view shares. */
+    private class AlignedGeometry(
+        val rowHeights: FloatArray,
+        val colWidths: FloatArray,
+        val hiddenRows: BooleanArray,
+        val hiddenCols: BooleanArray,
+    )
+
+    private fun geometryOf(
+        sheet: MergedSheet,
+        oursSheet: SheetModel?,
+        theirsSheet: SheetModel?,
+    ): AlignedGeometry {
+        val rowCount = sheet.rows.size
+        val colCount = sheet.cols.size
+        val rowHeights = FloatArray(rowCount) { index ->
+            when (val line = sheet.rows[index]) {
+                is KeptLine -> oursSheet?.heightOf(line.ours) ?: DEFAULT_ROW_HEIGHT
+                is InsertedLine -> theirsSheet?.heightOf(line.theirs) ?: DEFAULT_ROW_HEIGHT
+                is DroppedLine -> DEFAULT_ROW_HEIGHT
+            }
+        }
+        val colWidths = FloatArray(colCount) { index ->
+            when (val line = sheet.cols[index]) {
+                is KeptLine -> oursSheet?.widthOf(line.ours) ?: DEFAULT_COL_WIDTH
+                is InsertedLine -> theirsSheet?.widthOf(line.theirs) ?: DEFAULT_COL_WIDTH
+                is DroppedLine -> DEFAULT_COL_WIDTH
+            }
+        }
+        val hiddenRows = BooleanArray(rowCount) { index ->
+            when (val line = sheet.rows[index]) {
+                is KeptLine -> oursSheet?.isHidden(line.ours) ?: false
+                is InsertedLine -> theirsSheet?.isHidden(line.theirs) ?: false
+                is DroppedLine -> false
+            }
+        }
+        val hiddenCols = BooleanArray(colCount) { index ->
+            when (val line = sheet.cols[index]) {
+                is KeptLine -> oursSheet?.isHiddenColumn(line.ours) ?: false
+                is InsertedLine -> theirsSheet?.isHiddenColumn(line.theirs) ?: false
+                is DroppedLine -> false
+            }
+        }
+        return AlignedGeometry(rowHeights, colWidths, hiddenRows, hiddenCols)
     }
 
     private fun lineCell(sheet: SheetModel?, row: Int?, col: Int?): CellModel? =

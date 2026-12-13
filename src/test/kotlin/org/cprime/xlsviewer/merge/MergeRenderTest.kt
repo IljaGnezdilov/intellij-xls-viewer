@@ -1,7 +1,10 @@
 package org.cprime.xlsviewer.merge
 
+import com.intellij.testFramework.PlatformTestUtil
+import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.ui.components.JBScrollPane
 import org.apache.poi.hssf.usermodel.HSSFWorkbook
+import org.cprime.xlsviewer.model.DiffMark
 import org.cprime.xlsviewer.model.MergeMark
 import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.model.XlsDocument
@@ -12,6 +15,7 @@ import org.cprime.xlsviewer.ui.XlsGridComponent
 import org.cprime.xlsviewer.ui.XlsRowHeader
 import org.cprime.xlsviewer.ui.XlsTheme
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.awt.BorderLayout
@@ -200,5 +204,195 @@ class MergeRenderTest {
     private companion object {
         const val WIDTH = 1400
         const val HEIGHT = 620
+    }
+}
+
+/**
+ * Offscreen render of the whole merge panel with a three-way fixture: the sources row
+ * (Base | Ours | Theirs) above the merged result, the conflict tint on the result grid, the
+ * auto-theirs value and the inserted/dropped row placeholders. Unlike [MergeRenderTest], which
+ * renders a single grid and needs no platform, the panel loads its sides through a background
+ * [com.intellij.openapi.progress.Task], so this test runs inside the platform test framework.
+ * The PNG artifact goes to build/reports/render/merge-three-way.png, like every render test.
+ */
+class MergePanelRenderTest : BasePlatformTestCase() {
+
+    fun testRendersTheThreeWayMergePanel() {
+        val oursDoc = parse(oursBytes)
+        val theirsDoc = parse(theirsBytes)
+        val merged = MergeEngine.merge(parse(baseBytes), oursDoc, theirsDoc)
+        val sheet = merged.sheets.first { it.kind == MergedSheet.Kind.MERGED }
+
+        // The fixture must really hold what the render shows: an unresolved conflict, an
+        // auto-theirs edit and an inserted plus a dropped row (the placeholder rows). The
+        // conflict coordinates are derived from the merge, not hardcoded, so a shifted
+        // alignment fails here instead of rendering the wrong cell.
+        val anchors = MergeSides.unresolvedConflictAnchors(sheet)
+        assertTrue("the fixture must hold a conflict", anchors.isNotEmpty())
+        val conflict = anchors.first()
+        val conflictRow = (conflict ushr 32).toInt()
+        val conflictCol = (conflict and 0xFFFF_FFFFL).toInt()
+        val insertedRow = sheet.rows.indexOfFirst { it is InsertedLine }
+        val droppedRow = sheet.rows.indexOfFirst { it is DroppedLine }
+        val lines = sheet.rows.joinToString(", ") { it::class.simpleName ?: "?" }
+        assertTrue("the fixture must insert a row, got [$lines]", insertedRow >= 0)
+        assertTrue("the fixture must drop a row, got [$lines]", droppedRow >= 0)
+        assertTrue(
+            "the fixture must keep an auto-theirs cell",
+            sheet.cells.values.any { it.state == CellState.AUTO_THEIRS },
+        )
+
+        val panel = XlsMergePanel(
+            project,
+            MergeInput(oursBytes, baseBytes, theirsBytes, "ours", "base", "theirs", null, 0L),
+        ) {}
+        try {
+            PlatformTestUtil.waitWithEventsDispatching(
+                { "the merge panel was not loaded" },
+                { panel.isLoadedForTests() },
+                10,
+                null,
+            )
+            assertTrue(panel.isLoadedForTests())
+            assertTrue("a three-way merge must build the base pane", panel.hasBasePaneForTests())
+
+            // The two sides hold different values at the conflict cell...
+            val oursText = panel.paneCellTextForTests(MergeSide.OURS, conflictRow, conflictCol)
+            val theirsText = panel.paneCellTextForTests(MergeSide.THEIRS, conflictRow, conflictCol)
+            assertNotNull("the ours pane must show the conflict cell", oursText)
+            assertNotNull("the theirs pane must show the conflict cell", theirsText)
+            assertTrue("the conflict sides must differ, got $oursText vs $theirsText", oursText != theirsText)
+
+            // ...the result model marks it as an unresolved conflict and carries the
+            // inserted/dropped row marks the placeholders are drawn from.
+            val resultSheet = panel.paneGridForTests(null)?.sheet
+            assertNotNull("the result pane must hold a sheet model", resultSheet)
+            val marks = resultSheet!!.diff
+            assertNotNull("the result model must carry diff marks", marks)
+            assertEquals(MergeMark.CONFLICT, marks!!.mergeCellMark(conflictRow, conflictCol))
+            assertEquals(DiffMark.ADDED, marks.rowMark(insertedRow))
+            assertTrue("the dropped row must render as a placeholder", marks.isPlaceholderRow(droppedRow))
+
+            renderPanel(panel, "merge-three-way")
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    // ------------------------------------------------------------ render
+
+    private fun renderPanel(panel: XlsMergePanel, name: String) {
+        panel.size = Dimension(PANEL_WIDTH, PANEL_HEIGHT)
+        layoutTree(panel)
+        val image = BufferedImage(PANEL_WIDTH, PANEL_HEIGHT, BufferedImage.TYPE_INT_RGB)
+        val graphics = image.createGraphics()
+        try {
+            panel.paint(graphics)
+        } finally {
+            graphics.dispose()
+        }
+        val dir = File("build/reports/render")
+        dir.mkdirs()
+        ImageIO.write(image, "png", File(dir, "$name.png"))
+        assertTrue(distinctColors(image) > 20)
+    }
+
+    private fun layoutTree(component: Component) {
+        if (component is Container) {
+            component.doLayout()
+            for (child in component.components) layoutTree(child)
+        }
+    }
+
+    private fun distinctColors(image: BufferedImage): Int {
+        val colors = HashSet<Int>()
+        var y = 0
+        while (y < image.height) {
+            var x = 0
+            while (x < image.width) {
+                colors.add(image.getRGB(x, y))
+                x += 3
+            }
+            y += 3
+        }
+        return colors.size
+    }
+
+    // ------------------------------------------------------------ fixtures
+
+    /**
+     * A three-way fixture over one sheet: a conflict at (1,1) and (3,2), an auto-ours edit at
+     * (1,0) and an auto-theirs edit at (6,1), plus a theirs-only deletion of the "w 4 v 5" row
+     * and a theirs-only appended row, so the panel render shows the conflict tint, the
+     * auto-theirs value and both row placeholders.
+     *
+     * The deleted and the appended row sit between rows theirs keeps verbatim ("y 2 q t" above
+     * and "k 5 n 6" below): the row alignment is a patience diff that pairs the lines between
+     * anchors positionally, so an edited anchor row would swallow the deletion. The conflict
+     * rows are edited on both sides and therefore never anchor - the alignment stays as drawn.
+     */
+    private val baseBytes: ByteArray = xls(
+        listOf(
+            listOf("A", "B", "C", "D"),
+            listOf("x", "1", "p", "s"),
+            listOf("y", "2", "q", "t"),
+            listOf("z", "3", "r", "u"),
+            listOf("w", "4", "v", "5"),
+            listOf("k", "5", "n", "6"),
+            listOf("m", "6", "o", "7"),
+        ),
+    )
+
+    /** Ours edits (1,0) only ("x-o": auto-ours) and the two conflict cells; every row stays. */
+    private val oursBytes: ByteArray = xls(
+        listOf(
+            listOf("A", "B", "C", "D"),
+            listOf("x-o", "1o", "p", "s"),
+            listOf("y", "2", "q", "t"),
+            listOf("z", "3", "ro", "u"),
+            listOf("w", "4", "v", "5"),
+            listOf("k", "5", "n", "6"),
+            listOf("m", "6", "o", "7"),
+        ),
+    )
+
+    /**
+     * Theirs edits the two conflict cells and the cell the base holds at (6,1) - "6x", an
+     * auto-theirs edit - deletes the "w 4 v 5" row and appends a row of its own. The "k 5 n 6"
+     * row stays verbatim so it anchors the alignment the deletion sits between.
+     */
+    private val theirsBytes: ByteArray = xls(
+        listOf(
+            listOf("A", "B", "C", "D"),
+            listOf("x", "1t", "p", "s"),
+            listOf("y", "2", "q", "t"),
+            listOf("z", "3", "rt", "u"),
+            listOf("k", "5", "n", "6"),
+            listOf("m", "6x", "o", "7"),
+            listOf("new", "7", "v", "8"),
+        ),
+    )
+
+    private fun xls(rows: List<List<String>>): ByteArray {
+        val workbook = HSSFWorkbook()
+        try {
+            val sheet = workbook.createSheet("Data")
+            rows.forEachIndexed { rowIndex, cells ->
+                val row = sheet.createRow(rowIndex)
+                cells.forEachIndexed { colIndex, text -> row.createCell(colIndex).setCellValue(text) }
+            }
+            val out = ByteArrayOutputStream()
+            workbook.write(out)
+            return out.toByteArray()
+        } finally {
+            workbook.close()
+        }
+    }
+
+    private fun parse(bytes: ByteArray) = WorkbookParser.open(bytes, Locale.US)
+
+    private companion object {
+        const val PANEL_WIDTH = 1200
+        const val PANEL_HEIGHT = 800
     }
 }

@@ -119,6 +119,15 @@ class MergedSheet(
     /** Physical theirs sheet index, null when theirs has no such sheet. */
     val theirsIndex: Int?,
     /**
+     * Physical index of the base worksheet the sheet is anchored in, null when the merge runs
+     * two-way or the sheet has no base anchor (a sheet theirs added, an ours-only leftover).
+     * It is the anchor sheet the lines refer to: the base pane of the three-way merge view shows
+     * content only where a line carries a base anchor ([LineEntry.base]), and a dropped or an
+     * ours-only sheet anchors none of its lines, so its base pane is placeholders throughout
+     * even when this index is set.
+     */
+    val baseIndex: Int?,
+    /**
      * Aligned rows of the merged sheet, in result order. Always filled, also for inserted and
      * dropped sheets: an [Kind.INSERTED] sheet lists an [InsertedLine] for every theirs row and
      * a [Kind.DROPPED] sheet a [KeptLine] for every ours row, so the UI can render any sheet
@@ -276,9 +285,9 @@ object MergeEngine {
                 // Theirs deleted the sheet, ours kept it. Remove it unless ours edited it.
                 return if (diffOurs?.hasChanges == true) {
                     // oursOnlySheet counts the conflict resolved to ours.
-                    oursOnlySheet(oursSheet, sheetConflict = true)
+                    oursOnlySheet(oursSheet, sheetConflict = true, baseIndex = baseSheet.index)
                 } else {
-                    droppedSheet(oursSheet)
+                    droppedSheet(oursSheet, baseSheet.index)
                 }
             }
             // The sheet survives on both sides. Two different renames of one base sheet cannot be
@@ -365,6 +374,7 @@ object MergeEngine {
                 kind = MergedSheet.Kind.MERGED,
                 oursIndex = oursSheet.index,
                 theirsIndex = theirsSheet.index,
+                baseIndex = baseSheet?.index,
                 rows = rows,
                 cols = cols,
                 cells = cells,
@@ -508,7 +518,11 @@ object MergeEngine {
         // ------------------------------------------------------------ sheet kinds
 
         /** A sheet ours keeps while theirs has none: shown with ours' full extent, nothing merged. */
-        private fun oursOnlySheet(oursSheet: SheetModel, sheetConflict: Boolean = false): MergedSheet {
+        private fun oursOnlySheet(
+            oursSheet: SheetModel,
+            sheetConflict: Boolean = false,
+            baseIndex: Int? = null,
+        ): MergedSheet {
             if (sheetConflict) structuralConflicts++
             return MergedSheet(
                 key = oursSheet.name,
@@ -516,6 +530,7 @@ object MergeEngine {
                 kind = MergedSheet.Kind.MERGED,
                 oursIndex = oursSheet.index,
                 theirsIndex = null,
+                baseIndex = baseIndex,
                 rows = ownLines(oursSheet, isRow = true),
                 cols = ownLines(oursSheet, isRow = false),
                 cells = emptyMap(),
@@ -524,12 +539,13 @@ object MergeEngine {
             )
         }
 
-        private fun droppedSheet(oursSheet: SheetModel): MergedSheet = MergedSheet(
+        private fun droppedSheet(oursSheet: SheetModel, baseIndex: Int?): MergedSheet = MergedSheet(
             key = oursSheet.name,
             name = oursSheet.name,
             kind = MergedSheet.Kind.DROPPED,
             oursIndex = oursSheet.index,
             theirsIndex = null,
+            baseIndex = baseIndex,
             rows = ownLines(oursSheet, isRow = true),
             cols = ownLines(oursSheet, isRow = false),
             cells = emptyMap(),
@@ -557,6 +573,7 @@ object MergeEngine {
                 kind = MergedSheet.Kind.INSERTED,
                 oursIndex = null,
                 theirsIndex = theirsSheet.index,
+                baseIndex = null,
                 rows = (0 until theirsSheet.usedRows).map { InsertedLine(it) },
                 cols = (0 until theirsSheet.usedCols).map { InsertedLine(it) },
                 cells = emptyMap(),
