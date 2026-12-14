@@ -59,9 +59,11 @@ import javax.swing.JComponent
 import javax.swing.JMenuItem
 import javax.swing.JPanel
 import javax.swing.JPopupMenu
+import javax.swing.JScrollBar
 import javax.swing.JScrollPane
 import javax.swing.JSplitPane
 import javax.swing.JTextArea
+import javax.swing.JViewport
 import javax.swing.UIManager
 import javax.swing.event.ChangeListener
 
@@ -213,6 +215,13 @@ class XlsMergePanel(
     /** Viewport view position of one pane, for the scroll-sync test. */
     internal fun paneViewPositionForTests(side: MergeSide?): Point? =
         paneOf(side)?.let { Point(it.scroll.viewport.viewPosition) }
+
+    /**
+     * One scroll bar of one pane ([vertical] picks the orientation), for the end-of-sheet test:
+     * dragging it to its maximum is what the user does to reach the last row or column.
+     */
+    internal fun paneScrollBarForTests(side: MergeSide?, vertical: Boolean): JScrollBar? =
+        paneOf(side)?.scroll?.let { if (vertical) it.verticalScrollBar else it.horizontalScrollBar }
 
     /** The grid of one pane, for the sync-loop test; null only for a BASE lookup on two-way. */
     internal fun paneGridForTests(side: MergeSide?): XlsGridComponent? = paneOf(side)?.grid
@@ -607,21 +616,54 @@ class XlsMergePanel(
     /**
      * Copies [origin]'s viewport view position to every other pane under [syncingScroll], so the
      * copies do not bounce back through the viewport listeners.
+     *
+     * The panes share one sheet geometry but not one viewport size: the sources row takes about
+     * 45 % of the split height and a third of its width, so its scrollable range is longer than
+     * the result's. Copying raw pixels left the sources short of their end - the result sat at its
+     * own bottom while a source still had a few rows (and most of its width) of empty space under
+     * the last cell, and the wheel could go no further because the result was already at its
+     * maximum. So the middle of the sheet keeps the offset pixel by pixel, while the ends line up
+     * with the ends of each pane.
      */
     private fun copyViewPosition(origin: MergePane) {
-        val position = Point(origin.scroll.viewport.viewPosition)
+        val originViewport = origin.scroll.viewport
+        val position = originViewport.viewPosition
+        val originMax = maxViewPosition(originViewport)
         // Restore the previous flag instead of clearing it: a sync in progress ([syncFrom] keeps
         // [syncingScroll] up) must survive this copy.
         val previousScroll = syncingScroll
         syncingScroll = true
         try {
             for (pane in allPanes) {
-                if (pane !== origin) pane.scroll.viewport.viewPosition = position
+                if (pane === origin) continue
+                val viewport = pane.scroll.viewport
+                val max = maxViewPosition(viewport)
+                viewport.viewPosition = Point(
+                    syncedAxis(position.x, originMax.x, max.x),
+                    syncedAxis(position.y, originMax.y, max.y),
+                )
             }
         } finally {
             syncingScroll = previousScroll
         }
     }
+
+    /**
+     * One axis of the shared scroll offset: the origin's pixels in the middle of the sheet, the
+     * follower's own end when the origin sits at its end, and 0 at the start. A pane whose view
+     * does not scroll at all on this axis stays at 0.
+     */
+    private fun syncedAxis(origin: Int, originMax: Int, targetMax: Int): Int = when {
+        origin <= 0 -> 0
+        origin >= originMax -> targetMax
+        else -> minOf(origin, targetMax)
+    }
+
+    /** The furthest view position of [viewport]: the view size beyond the visible extent. */
+    private fun maxViewPosition(viewport: JViewport): Point = Point(
+        maxOf(0, viewport.viewSize.width - viewport.extentSize.width),
+        maxOf(0, viewport.viewSize.height - viewport.extentSize.height),
+    )
 
     /** A user scroll of [pane] mirrors to the others; a sync in progress is left alone. */
     private fun viewportListener(pane: MergePane): ChangeListener = ChangeListener {

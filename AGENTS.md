@@ -428,7 +428,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 451 tests, 129 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 452 tests, 130 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
@@ -457,13 +457,14 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   from theirs, formatting kept from ours), `MergeSidesTest` (the result preview model, the
   source-pane models of `buildSide` and the conflict anchors), `XlsMergeApplyTest` (loading,
   per-cell and bulk resolution, conflict navigation, the source panes with their synchronous
-  selection and scroll - including a two-way merge and the recursion guard - the narrow layout and
-  every Apply guard), `XlsMergeToolTest` (the registration order, the `canShow` gate and one apply
-  through a real `MergeContext`), `XlsMergeActionTest` (the Tools action gate, the files-dialog
-  validation and the result dialog without a second write path), `MergeRenderTest` (offscreen
-  conflict markers of a single grid, JUnit 5) and `MergePanelRenderTest` (offscreen render of the
-  whole panel with the three sources above the result, plus the product shot at the Marketplace
-  aspect ratio; a platform test, because the panel loads through a background task).
+  selection and scroll - including a two-way merge, the recursion guard and the bottom-right corner
+  of a 313-row sheet in every pane - the narrow layout and every Apply guard), `XlsMergeToolTest`
+  (the registration order, the `canShow` gate and one apply through a real `MergeContext`),
+  `XlsMergeActionTest` (the Tools action gate, the files-dialog validation and the result dialog
+  without a second write path), `MergeRenderTest` (offscreen conflict markers of a single grid,
+  JUnit 5) and `MergePanelRenderTest` (offscreen render of the whole panel with the three sources
+  above the result, plus the product shot at the Marketplace aspect ratio; a platform test,
+  because the panel loads through a background task).
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
@@ -567,6 +568,14 @@ Only when explicitly asked to release:
     second. Without them the panes bounce the selection back and forth. `buildSide` emits no merge
     marks (and no diff marks) on purpose - a conflict tint on a source would suggest that a source
     can be resolved;
+  - the copied scroll offset is pixels only in the *middle* of the sheet: `copyViewPosition` sends
+    a follower to its own end when the origin sits at its end (`maxViewPosition` + `syncedAxis`)
+    and to 0 at the start. The panes share one geometry but not one viewport size - the sources row
+    is about 45 % of the split height and a third of its width - so a raw pixel copy left a source
+    a few rows and most of its width short of its own bottom-right corner while the result bar sat
+    at its end and the wheel could go no further; dragging the divider to an extreme only "fixed"
+    it by making the extents comparable. `XlsMergeApplyTest.testScrollToTheEndReachesTheLastRowAndColumnInEveryPane`
+    pins the 313-row case in every pane and from both scroll directions;
   - a sheet whose lines the engine did not anchor in the base keeps the base pane empty (every row
     a placeholder) even when `MergedSheet.baseIndex` is set: `MergeEngine.droppedSheet` (theirs
     deleted a sheet ours left alone) and the structural-conflict `oursOnlySheet` (ours had edited

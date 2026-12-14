@@ -357,6 +357,31 @@ class XlsMergeApplyTest : BasePlatformTestCase() {
         }
     }
 
+    fun testScrollToTheEndReachesTheLastRowAndColumnInEveryPane() {
+        // A 313-row sheet in the merge window: the result bar can reach its end while the sources
+        // still keep a few rows - and most of their width - of empty space under the last cell,
+        // because the panes share one offset but not one viewport size (the sources row is about
+        // 45 % of the split height and a third of its width). At the ends the edges must line up.
+        val large = tallWideWorkbook()
+        val panel = openPanel(large, large, large)
+        try {
+            awaitLoaded(panel)
+            layoutPanel(panel, Dimension(1200, 800))
+            val sheet = panel.paneGridForTests(null)?.sheet
+            assertNotNull("the result grid must show the merged sheet", sheet)
+            assertEquals("the fixture must span the reported 313 rows", 313, sheet!!.rowCount)
+            val sides = listOf(null, MergeSide.BASE, MergeSide.OURS, MergeSide.THEIRS)
+            // A drag of the result's scroll bars to the very end, as a user reaches the last cell.
+            scrollToEnd(panel, null)
+            for (side in sides) assertShowsTheSheetEnd(panel, side)
+            // The same from a source pane: its own end must bring the other panes to theirs.
+            scrollToEnd(panel, MergeSide.OURS)
+            for (side in sides) assertShowsTheSheetEnd(panel, side)
+        } finally {
+            panel.dispose()
+        }
+    }
+
     fun testSyncDoesNotLoop() {
         val panel = openPanel(baseWorkbook(), sourcePaneOurs(), sourcePaneTheirs())
         try {
@@ -719,6 +744,37 @@ class XlsMergeApplyTest : BasePlatformTestCase() {
         layoutTree(panel)
     }
 
+    /** Drags both scroll bars of one pane to their maximum, as a user reaches the last cell. */
+    private fun scrollToEnd(panel: XlsMergePanel, side: MergeSide?) {
+        val name = side?.name ?: "result"
+        for (vertical in listOf(true, false)) {
+            val bar = panel.paneScrollBarForTests(side, vertical)
+            assertNotNull("the $name pane must have a scroll bar", bar)
+            bar!!.value = bar.maximum
+        }
+    }
+
+    /**
+     * The pane shows the bottom-right corner of its grid: no unscrolled tail is left after the
+     * last row and column, whatever the viewport size of that pane is.
+     */
+    private fun assertShowsTheSheetEnd(panel: XlsMergePanel, side: MergeSide?) {
+        val name = side?.name ?: "result"
+        val grid = panel.paneGridForTests(side)
+        assertNotNull("the $name pane must exist", grid)
+        val visible = grid!!.visibleRect
+        val height = grid.height
+        val width = grid.width
+        assertTrue(
+            "the $name pane must reach the last row, visible $visible in a ${width}x$height grid",
+            visible.y + visible.height >= height - 1,
+        )
+        assertTrue(
+            "the $name pane must reach the last column, visible $visible in a ${width}x$height grid",
+            visible.x + visible.width >= width - 1,
+        )
+    }
+
     /** Bytes that start like no container at all, so the first parse fails. */
     private fun brokenBytes(): ByteArray = byteArrayOf(0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08)
 
@@ -742,6 +798,15 @@ class XlsMergeApplyTest : BasePlatformTestCase() {
      */
     private fun largeWorkbook(): ByteArray {
         val rows = (0 until 40).map { row -> (0 until 12).map { col -> "$row,$col" } }
+        return xls("Data" to rows)
+    }
+
+    /**
+     * A tall, wide sheet (313 rows × 30 columns): neither the vertical nor the horizontal end is
+     * reachable without real scrolling in every pane.
+     */
+    private fun tallWideWorkbook(): ByteArray {
+        val rows = (0 until 313).map { row -> (0 until 30).map { col -> "$row,$col" } }
         return xls("Data" to rows)
     }
 
