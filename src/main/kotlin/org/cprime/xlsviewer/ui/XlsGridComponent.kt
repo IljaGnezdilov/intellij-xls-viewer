@@ -35,6 +35,7 @@ import java.awt.event.KeyEvent
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import java.awt.event.MouseMotionAdapter
+import java.util.Arrays
 import javax.swing.AbstractAction
 import javax.swing.BorderFactory
 import javax.swing.JComponent
@@ -99,6 +100,44 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     /** Called when the selection is larger than the clipboard limit, so read-only grids stay silent. */
     var onClipboardWarning: (() -> Unit)? = null
+
+    /**
+     * Sorted [CellRange.keyOf] keys of the search hits on the shown sheet. Empty (the default)
+     * means no search is active and the grid paints exactly as before.
+     */
+    var searchMatches: LongArray = LongArray(0)
+        set(value) {
+            field = value
+            repaint()
+        }
+
+    /** Key of the active search hit: a stronger tint plus an outline; `null` when there is none. */
+    var currentSearchMatch: Long? = null
+        set(value) {
+            field = value
+            repaint()
+        }
+
+    /**
+     * Find requested by the IDE find shortcut; the owner shows the search bar. Assigning or
+     * clearing the listener (un)binds the stroke: a grid without an owner - the diff and merge
+     * grids - keeps its find stroke free instead of swallowing it with an empty action.
+     */
+    var onFind: (() -> Unit)? = null
+        set(value) {
+            field = value
+            unbindFind()
+            if (value != null) {
+                findStrokes = XlsKeyBindings.fromPlatform().find
+                bindStrokes("xls-find", findStrokes) { if (!isEditing) value.invoke() }
+            }
+        }
+
+    /** Drops the search marks; their coordinates belong to the previous sheet or model. */
+    fun clearSearchMarks() {
+        searchMatches = LongArray(0)
+        currentSearchMatch = null
+    }
 
     /**
      * Identity of the workbook shown in this grid, supplied by the editor. Copied cells carry it
@@ -205,6 +244,9 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     /** Keystrokes currently bound from [XlsKeyBindings], removed when the keymap changes. */
     private val shortcutStrokes = ArrayList<KeyStroke>()
+
+    /** Strokes the find binding currently occupies; empty while no owner listens. */
+    private var findStrokes: List<KeyStroke> = emptyList()
 
     val isEditing: Boolean get() = cellEditor.isVisible
 
@@ -345,6 +387,7 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     fun setSheet(sheet: SheetModel, zoom: Float) {
         cancelEdit()
+        clearSearchMarks()
         this.sheet = sheet
         this.zoom = zoom
         fontCache.clear()
@@ -361,6 +404,7 @@ class XlsGridComponent : JComponent(), Scrollable {
     /** Replaces the sheet after an edit while keeping the active cell and scroll position. */
     fun updateSheet(newSheet: SheetModel) {
         cancelEdit()
+        clearSearchMarks()
         this.sheet = newSheet
         fontCache.clear()
         rebuildGeometry()
@@ -382,6 +426,7 @@ class XlsGridComponent : JComponent(), Scrollable {
      * change row/column counts, widths, heights, hidden flags or freeze panes.
      */
     fun updateCellValues(newSheet: SheetModel) {
+        clearSearchMarks()
         this.sheet = newSheet
         // A value typed into the spare trailing row/column grows the sheet; rebuilding the
         // geometry here keeps the scroll extent and hit testing correct even if the caller
@@ -732,8 +777,9 @@ class XlsGridComponent : JComponent(), Scrollable {
     }
 
     /**
-     * (Re)binds undo, redo, copy, paste and the two paste variants from the IDE keymap. Called on
-     * construction and on focus, because the active keymap can be changed while the editor is open.
+     * (Re)binds undo, redo, copy, paste, the two paste variants and find from the IDE keymap.
+     * Called on construction and on focus, because the active keymap can be changed while the
+     * editor is open.
      */
     internal fun installKeyBindings(bindings: XlsKeyBindings) {
         val inputMap = getInputMap(WHEN_FOCUSED)
@@ -752,6 +798,12 @@ class XlsGridComponent : JComponent(), Scrollable {
         bindStrokes("xls-paste-format", bindings.pasteFormat) {
             if (editingEnabled && !isEditing) onPasteFormat?.invoke()
         }
+        // Find is bound only while an owner listens: the diff and merge grids have no search,
+        // and an unbound stroke is not swallowed there. The onFind setter rebinds on change.
+        if (onFind != null) {
+            findStrokes = bindings.find
+            bindStrokes("xls-find", bindings.find) { if (!isEditing) onFind?.invoke() }
+        }
     }
 
     /** Binds every stroke of one command; the action key stays stable across reinstalls. */
@@ -765,6 +817,20 @@ class XlsGridComponent : JComponent(), Scrollable {
             })
             shortcutStrokes += stroke
         }
+    }
+
+    /**
+     * Removes the find strokes from every place [bindStrokes] touched - the input and action
+     * maps and [shortcutStrokes] - so repeated (un)bind cycles leave no dead strokes behind.
+     */
+    private fun unbindFind() {
+        val inputMap = getInputMap(WHEN_FOCUSED)
+        for ((index, stroke) in findStrokes.withIndex()) {
+            inputMap.remove(stroke)
+            actionMap.remove("xls-find-$index")
+        }
+        shortcutStrokes.removeAll(findStrokes)
+        findStrokes = emptyList()
     }
 
     private fun bindKey(keyCode: Int, modifiers: Int, action: () -> Unit) {
@@ -940,6 +1006,16 @@ class XlsGridComponent : JComponent(), Scrollable {
             g2.fillRect(rect.x, rect.y, rect.width, rect.height)
         }
 
+        // Search hits get a light tint under the selection; the active hit a stronger one and an
+        // outline below. The key is computed only while a search is active, so the plain render
+        // path pays nothing for it.
+        val hasSearch = searchMatches.isNotEmpty()
+        val searchKey = if (hasSearch) CellRange.keyOf(row, col) else 0L
+        if (hasSearch && Arrays.binarySearch(searchMatches, searchKey) >= 0) {
+            g2.color = theme.searchTint(searchKey == currentSearchMatch)
+            g2.fillRect(rect.x, rect.y, rect.width, rect.height)
+        }
+
         if (isSelected(row, col, region)) {
             g2.color = theme.selectionFill
             g2.fillRect(rect.x, rect.y, rect.width, rect.height)
@@ -1019,12 +1095,21 @@ class XlsGridComponent : JComponent(), Scrollable {
             }
         }
 
-        // Bold adaptive outline of the active cell, drawn last so it stays visible on top of
-        // selection tint, diff outlines and gap markers.
+        // Bold adaptive outline of the active cell, on top of selection tint, diff outlines
+        // and gap markers.
         if (row == activeRow && col == activeCol) {
             g2.color = theme.activeCellOutline
             g2.stroke = BasicStroke(3f)
             g2.drawRect(rect.x + 2, rect.y + 2, max(rect.width - 4, 0), max(rect.height - 4, 0))
+            g2.stroke = BasicStroke(1f)
+        }
+
+        // The outline of the current search hit comes last of all: a hit that is also the
+        // active cell would otherwise lose its search outline to the bold active one.
+        if (hasSearch && searchKey == currentSearchMatch) {
+            g2.color = theme.searchCurrent
+            g2.stroke = BasicStroke(MARK_OUTLINE_WIDTH)
+            g2.drawRect(rect.x + 1, rect.y + 1, max(rect.width - 3, 0), max(rect.height - 3, 0))
             g2.stroke = BasicStroke(1f)
         }
     }

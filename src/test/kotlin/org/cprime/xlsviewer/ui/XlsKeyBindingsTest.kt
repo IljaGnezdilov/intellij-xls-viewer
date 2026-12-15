@@ -146,4 +146,58 @@ class XlsKeyBindingsTest {
         assertEquals(listOf(stroke(KeyEvent.VK_V, ctrl or InputEvent.SHIFT_DOWN_MASK)), bindings.paste)
         assertTrue(bindings.pasteValues.isEmpty())
     }
+
+    @Test
+    fun `find falls back to the platform modifier shortcut`() {
+        assertEquals(listOf(stroke(KeyEvent.VK_F, ctrl)), XlsKeyBindings.forMenuMask(ctrl).find)
+        assertEquals(listOf(stroke(KeyEvent.VK_F, meta)), XlsKeyBindings.forMenuMask(meta).find)
+    }
+
+    @Test
+    fun `a rebound find shortcut is honoured`() {
+        val bindings = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId == IdeActions.ACTION_FIND) listOf(shortcut(KeyEvent.VK_G, ctrl)) else emptyList()
+        }
+
+        assertEquals(listOf(stroke(KeyEvent.VK_G, ctrl)), bindings.find)
+    }
+
+    @Test
+    fun `alt based and two stroke find shortcuts fall back to the platform shortcut`() {
+        val bindings = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId != IdeActions.ACTION_FIND) {
+                emptyList()
+            } else {
+                listOf(
+                    shortcut(KeyEvent.VK_F, InputEvent.ALT_DOWN_MASK),
+                    KeyboardShortcut(stroke(KeyEvent.VK_F, ctrl), stroke(KeyEvent.VK_G, ctrl)),
+                )
+            }
+        }
+
+        assertEquals(listOf(stroke(KeyEvent.VK_F, ctrl)), bindings.find)
+    }
+
+    @Test
+    fun `find drops a stroke another grid command already uses`() {
+        // the user bound Find to the copy stroke
+        val collideCopy = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId == IdeActions.ACTION_FIND) listOf(shortcut(KeyEvent.VK_C, ctrl)) else emptyList()
+        }
+        assertTrue(collideCopy.find.isEmpty(), "find must not shadow the grid copy")
+
+        // the derived "paste values" stroke (Ctrl+Shift+V) is taken too
+        val collidePaste = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId == IdeActions.ACTION_FIND) {
+                listOf(shortcut(KeyEvent.VK_V, ctrl or InputEvent.SHIFT_DOWN_MASK))
+            } else {
+                emptyList()
+            }
+        }
+        assertTrue(collidePaste.find.isEmpty(), "find must not shadow the paste variants")
+        assertEquals(
+            listOf(stroke(KeyEvent.VK_V, ctrl or InputEvent.SHIFT_DOWN_MASK)),
+            collidePaste.pasteValues,
+        )
+    }
 }

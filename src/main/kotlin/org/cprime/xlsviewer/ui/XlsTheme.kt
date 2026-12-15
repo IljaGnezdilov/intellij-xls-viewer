@@ -35,6 +35,8 @@ class XlsTheme private constructor(
     val diffDeleted: Color,
     val mergeConflict: Color,
     val mergeResolved: Color,
+    val searchMatch: Color,
+    val searchCurrent: Color,
     val placeholderBackground: Color,
     val placeholderStripe: Color,
     val gapLine: Color,
@@ -73,12 +75,28 @@ class XlsTheme private constructor(
         return Color(base.red, base.green, base.blue, alpha)
     }
 
+    /**
+     * Translucent fill of a search hit. The active hit gets [SEARCH_CURRENT_TINT_ALPHA] and the
+     * warmer [searchCurrent] base, so "where am I" reads on top of the plain match tints.
+     */
+    fun searchTint(current: Boolean): Color {
+        val base = if (current) searchCurrent else searchMatch
+        val alpha = if (current) SEARCH_CURRENT_TINT_ALPHA else SEARCH_TINT_ALPHA
+        return Color(base.red, base.green, base.blue, alpha)
+    }
+
     companion object {
         private const val SELECTION_ALPHA = 60
         private const val DIFF_TINT_ALPHA = 34
 
         /** Stronger than [DIFF_TINT_ALPHA]: an unresolved conflict has to stand out from the diff marks. */
         private const val MERGE_TINT_ALPHA = 68
+
+        /** Search tints sit above the cell fill but stay below text and outlines. */
+        private const val SEARCH_TINT_ALPHA = 64
+
+        /** Stronger than [SEARCH_TINT_ALPHA]: the active hit has to stand out from the other matches. */
+        private const val SEARCH_CURRENT_TINT_ALPHA = 110
 
         fun current(originalColors: Boolean): XlsTheme {
             val dark = !JBColor.isBright()
@@ -112,6 +130,8 @@ class XlsTheme private constructor(
                 diffDeleted = if (dark) Color(0xF06A6A) else Color(0xC93B3B),
                 mergeConflict = if (dark) Color(0xE8833A) else Color(0xC25E00),
                 mergeResolved = if (dark) Color(0x7AA8E0) else Color(0x3A6EB0),
+                searchMatch = if (dark) Color(0xE8, 0xC4, 0x5A) else Color(0xFF, 0xC1, 0x07),
+                searchCurrent = if (dark) Color(0xFF, 0x9F, 0x43) else Color(0xF5, 0x7C, 0x00),
                 placeholderBackground = if (originalColors) Color(0xEF, 0xEF, 0xEF) else blend(sheetBackground, defaultText, 0.06),
                 placeholderStripe = if (originalColors) Color(0xD8, 0xD8, 0xD8) else blend(sheetBackground, defaultText, 0.13),
                 gapLine = if (originalColors) Color(0x90, 0x90, 0x90) else blend(sheetBackground, defaultText, 0.38),

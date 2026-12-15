@@ -40,6 +40,7 @@ import org.cprime.xlsviewer.edit.WorkbookEdit
 import org.cprime.xlsviewer.edit.WorkbookFileWriter
 import org.cprime.xlsviewer.edit.WorkbookWriteNotifier
 import org.cprime.xlsviewer.edit.WorkbookWriter
+import org.cprime.xlsviewer.model.CellRange
 import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.model.SheetTab
 import org.cprime.xlsviewer.model.XlsDocument
@@ -50,6 +51,8 @@ import org.cprime.xlsviewer.parse.WorkbookEncryptedException
 import org.cprime.xlsviewer.parse.WorkbookParseException
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.parse.XlsLfsPointerException
+import org.cprime.xlsviewer.search.SearchResult
+import org.cprime.xlsviewer.search.WorkbookSearch
 import org.cprime.xlsviewer.ui.XlsClipboard
 import org.cprime.xlsviewer.ui.XlsColumnHeader
 import org.cprime.xlsviewer.ui.XlsCorner
@@ -70,10 +73,14 @@ import java.awt.Insets
 import java.awt.Point
 import java.awt.datatransfer.StringSelection
 import java.awt.event.ActionEvent
+import java.awt.event.FocusAdapter
+import java.awt.event.FocusEvent
+import java.awt.event.FocusListener
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
 import java.nio.file.Files
+import java.util.Arrays
 import java.util.Locale
 import javax.swing.AbstractAction
 import javax.swing.BorderFactory
@@ -122,6 +129,29 @@ class XlsEditorPanel(
     private val undoButton = XlsToolbarButton(square = true)
     private val redoButton = XlsToolbarButton(square = true)
     private val reloadButton = XlsToolbarButton(square = true)
+    private val searchButton = XlsToolbarButton(square = true)
+    private val searchBar = XlsSearchBar()
+    private lateinit var toolbarPanel: JComponent
+    private var headerPanel: JComponent? = null
+    private var searchResult: SearchResult? = null
+    private var searchCurrent = -1
+
+    /** Bumped by every search-affecting change; the background task reads it, hence volatile. */
+    @Volatile private var searchGeneration = 0
+
+    /** Set while [jumpToMatch] selects a hit, so the sheet hook does not re-run the search. */
+    private var searchJumping = false
+
+    @Volatile private var searchIndicator: ProgressIndicator? = null
+
+    /**
+     * Cell count at which the search switches to a background task. Tests lower it to exercise
+     * that path without a huge fixture.
+     */
+    internal var backgroundSearchThreshold: Long = WorkbookSearch.BACKGROUND_CELL_THRESHOLD
+    private var findStrokes: List<KeyStroke> = emptyList()
+    private var escStroke: KeyStroke? = null
+    private var searchKeyFocusListener: FocusListener? = null
     private val headerSync = ChangeListener { syncHeaders() }
     private val LOG = Logger.getInstance(XlsEditorPanel::class.java)
     private val locale = Locale.getDefault()
@@ -190,6 +220,21 @@ class XlsEditorPanel(
 
     internal fun fileForTests(): VirtualFile = file
 
+    internal fun toolbarForTests(): JComponent = toolbarPanel
+
+    internal fun searchBarForTests(): XlsSearchBar = searchBar
+
+    internal fun openSearchForTests() = openSearch()
+
+    internal fun closeSearchForTests() = closeSearch()
+
+    /** The hit count of the current search, or -1 when no result is stored. */
+    internal fun searchCountForTests(): Int = searchResult?.size ?: -1
+
+    internal fun currentSearchForTests(): Int = searchCurrent
+
+    internal fun searchQueryForTests(): String = searchBar.query
+
     init {
         grid.onSelectionChanged = { updateStatus() }
         grid.onCellEditCommitted = { row, col, text -> commitCell(row, col, text) }
@@ -219,7 +264,30 @@ class XlsEditorPanel(
             updateStatus()
             showColumnMenu(col, event)
         }
-        add(createToolbar(), BorderLayout.NORTH)
+        searchBar.onChanged = { onSearchInputChanged() }
+        searchBar.onNext = { navigateSearch(1) }
+        searchBar.onPrevious = { navigateSearch(-1) }
+        searchBar.onClose = { closeSearch() }
+        grid.onFind = { openSearch() }
+        // The active keymap can change while the editor is open; re-reading the find strokes
+        // when the grid gets its focus back keeps the panel bindings in step (the grid rebinds
+        // its own there). The panel itself never becomes the focus owner, so the listener
+        // lives on the grid.
+        val focusListener = object : FocusAdapter() {
+            override fun focusGained(event: FocusEvent) {
+                installSearchKeys()
+            }
+        }
+        searchKeyFocusListener = focusListener
+        grid.addFocusListener(focusListener)
+        actionMap.put("xls-open-search", object : AbstractAction() {
+            override fun actionPerformed(event: ActionEvent) = openSearch()
+        })
+        actionMap.put("xls-search-close", object : AbstractAction() {
+            override fun actionPerformed(event: ActionEvent) = closeSearch()
+        })
+        installSearchKeys()
+        add(createHeader(), BorderLayout.NORTH)
         add(createCards(), BorderLayout.CENTER)
         add(createTabs(), BorderLayout.SOUTH)
         installSheetShortcuts()
@@ -232,6 +300,17 @@ class XlsEditorPanel(
     val preferredFocus: JComponent get() = grid
 
     // ------------------------------------------------------------------ UI construction
+
+    /** The toolbar with the search bar hidden below it; [openSearch] shows the bar. */
+    private fun createHeader(): JComponent {
+        val panel = JPanel(BorderLayout())
+        toolbarPanel = createToolbar()
+        panel.add(toolbarPanel, BorderLayout.NORTH)
+        searchBar.isVisible = false
+        panel.add(searchBar, BorderLayout.SOUTH)
+        headerPanel = panel
+        return panel
+    }
 
     private fun createToolbar(): JComponent {
         val panel = JPanel(XlsHeaderLayout(leftCount = 2))
@@ -262,6 +341,8 @@ class XlsEditorPanel(
         panel.add(colorsToggle)
         configureIconButton(reloadButton, AllIcons.Actions.Refresh, "toolbar.reload") { reloadRequested() }
         panel.add(reloadButton)
+        configureIconButton(searchButton, AllIcons.Actions.Find, "toolbar.search") { openSearch() }
+        panel.add(searchButton)
         panel.add(createToolbarButton(XlsViewerBundle.message("toolbar.openInSystem")) { openInSystem() })
 
         gridlinesToggle.isFocusable = false
@@ -450,10 +531,273 @@ class XlsEditorPanel(
         scrollPane.columnHeader?.viewPosition = Point(position.x, 0)
     }
 
+    // ------------------------------------------------------------------ search
+
+    /**
+     * Shows the search bar. When it was hidden, the query is prefilled with the text of the
+     * active cell (an empty cell keeps the previous query) and the search runs at once; a bar
+     * that is already open only takes the focus back, so the typed query is never overwritten.
+     */
+    private fun openSearch() {
+        if (document == null) return
+        if (searchBar.isVisible) {
+            searchBar.focusQuery()
+            return
+        }
+        val activeText = grid.activeCellModel()?.text
+        if (!activeText.isNullOrEmpty()) searchBar.setQuery(activeText)
+        searchBar.isVisible = true
+        headerPanel?.revalidate()
+        installSearchEscape(true)
+        searchBar.focusQuery(selectAll = true)
+        if (searchBar.query.isNotEmpty()) scheduleSearch(jump = true) else clearSearch()
+    }
+
+    /** Hides the bar and drops every mark; the query text is kept for the next open. */
+    private fun closeSearch() {
+        resetSearch()
+        grid.requestFocusInWindow()
+    }
+
+    /** The query text changed or a toggle was clicked. */
+    private fun onSearchInputChanged() {
+        if (searchBar.query.isEmpty()) clearSearch() else scheduleSearch(jump = true)
+    }
+
+    /** Drops the search state but keeps the bar visible; the query text stays in the field. */
+    private fun clearSearch() {
+        cancelSearch()
+        searchResult = null
+        searchCurrent = -1
+        grid.clearSearchMarks()
+        searchBar.clearStatus()
+    }
+
+    /** Drops the search state and hides the bar; the query text is kept for the next open. */
+    private fun resetSearch() {
+        clearSearch()
+        searchBar.isVisible = false
+        installSearchEscape(false)
+        headerPanel?.revalidate()
+    }
+
+    private fun cancelSearch() {
+        searchGeneration++
+        searchIndicator?.cancel()
+        searchIndicator = null
+    }
+
+    /**
+     * Runs the search over a snapshot of the document, the query and the toggles. Small areas
+     * are scanned on the calling thread; larger ones run in a background task whose indicator
+     * doubles as the cancel flag, together with the generation guard.
+     */
+    private fun scheduleSearch(jump: Boolean) {
+        val doc = document ?: return
+        val query = searchBar.query
+        if (query.isEmpty()) return
+        val matchCase = searchBar.matchCase
+        val wholeBook = searchBar.entireBook
+        val sheetIndex = grid.sheet?.index ?: return
+        val generation = ++searchGeneration
+        searchIndicator?.cancel()
+        searchIndicator = null
+        if (WorkbookSearch.estimatedCells(doc, wholeBook, sheetIndex) <= backgroundSearchThreshold) {
+            val result = WorkbookSearch.find(doc, query, matchCase, wholeBook, sheetIndex) ?: return
+            if (disposed || generation != searchGeneration) return
+            applySearchResult(result, jump)
+            return
+        }
+        searchBar.showSearching()
+        object : Task.Backgroundable(project, XlsViewerBundle.message("search.task.title"), true) {
+            private var result: SearchResult? = null
+
+            override fun run(indicator: ProgressIndicator) {
+                // A newer search may have replaced this one before the task ever started.
+                if (disposed || generation != searchGeneration) return
+                searchIndicator = indicator
+                result = try {
+                    WorkbookSearch.find(
+                        doc,
+                        query,
+                        matchCase,
+                        wholeBook,
+                        sheetIndex,
+                        isCanceled = { indicator.isCanceled || generation != searchGeneration },
+                        onProgress = { name, fraction ->
+                            indicator.text = XlsViewerBundle.message("search.task.sheet", name)
+                            indicator.fraction = fraction.coerceIn(0.0, 1.0)
+                        },
+                    )
+                } catch (canceled: ProcessCanceledException) {
+                    null
+                }
+            }
+
+            override fun onSuccess() {
+                if (generation != searchGeneration) return
+                searchIndicator = null
+                if (disposed) return
+                val done = result ?: return
+                applySearchResult(done, jump)
+            }
+
+            override fun onThrowable(error: Throwable) {
+                if (generation != searchGeneration) return
+                searchIndicator = null
+                if (error is ProcessCanceledException) return
+                if (!disposed) {
+                    LOG.warn("XLS editor: search failed for ${file.path}", error)
+                }
+            }
+        }.queue()
+    }
+
+    private fun applySearchResult(result: SearchResult, jump: Boolean) {
+        // The previous key is taken from the OLD result: mixing the old index with the new
+        // array would keep whatever sits at that index in the new result, not the match.
+        val previousKey = searchResult
+            ?.takeIf { searchCurrent in it.matches.indices }
+            ?.let { it.matches[searchCurrent] }
+        searchResult = result
+        if (result.size == 0) {
+            searchCurrent = -1
+            grid.clearSearchMarks()
+            searchBar.showNoMatches()
+            return
+        }
+        var at = if (!jump && previousKey != null) Arrays.binarySearch(result.matches, previousKey) else -1
+        if (at < 0) {
+            // The first hit at or after the cursor, wrapping to the first hit at the end.
+            val target = SearchResult.pack(
+                grid.sheet?.index ?: SearchResult.sheetOf(result.matches[0]),
+                grid.activeRow,
+                grid.activeCol.toLong(),
+            )
+            at = Arrays.binarySearch(result.matches, target)
+            if (at < 0) at = -at - 1
+            if (at >= result.size) at = 0
+        }
+        searchCurrent = at
+        updateSearchHighlights()
+        updateSearchCounter()
+        if (jump) jumpToMatch(searchCurrent)
+    }
+
+    /** Points the grid at the hits of the shown sheet; the active hit is marked only when it is on that sheet. */
+    private fun updateSearchHighlights() {
+        val result = searchResult
+        val sheet = grid.sheet
+        if (result == null || sheet == null) {
+            grid.clearSearchMarks()
+            return
+        }
+        grid.searchMatches = WorkbookSearch.cellKeysOfSheet(result, sheet.index)
+        grid.currentSearchMatch = if (searchCurrent in result.matches.indices) {
+            val key = result.matches[searchCurrent]
+            if (SearchResult.sheetOf(key) == sheet.index) {
+                CellRange.keyOf(SearchResult.rowOf(key), SearchResult.colOf(key).toInt())
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+    }
+
+    private fun updateSearchCounter() {
+        val result = searchResult
+        if (result == null) {
+            searchBar.clearStatus()
+        } else if (result.size == 0) {
+            searchBar.showNoMatches()
+        } else {
+            searchBar.showResult(searchCurrent + 1, result.size, result.truncated)
+        }
+    }
+
+    /**
+     * Selects the hit at [index]. A hidden sheet is selected like any other (the tabs show it);
+     * [searchJumping] keeps the sheet hook from re-running the search on the way in. The marks
+     * are re-applied after the jump because setSheet/updateSheet dropped them.
+     */
+    private fun jumpToMatch(index: Int) {
+        val result = searchResult ?: return
+        if (index < 0 || index >= result.size) return
+        searchJumping = true
+        try {
+            val key = result.matches[index]
+            val sheet = SearchResult.sheetOf(key)
+            val row = SearchResult.rowOf(key)
+            val col = SearchResult.colOf(key).toInt()
+            if (grid.sheet?.index != sheet) {
+                selectSheet(sheet, row, col)
+            } else {
+                grid.selectCell(row, col)
+            }
+            updateSearchHighlights()
+            updateSearchCounter()
+        } finally {
+            searchJumping = false
+        }
+    }
+
+    /** Cyclic ‹ › navigation over the hits of the current result. */
+    private fun navigateSearch(delta: Int) {
+        val result = searchResult ?: return
+        if (result.size == 0) return
+        if (searchCurrent < 0 || searchCurrent >= result.size) return
+        searchCurrent = Math.floorMod(searchCurrent + delta, result.size)
+        jumpToMatch(searchCurrent)
+    }
+
+    /**
+     * Re-points the search after the shown sheet changed: the whole-book marks move to the new
+     * sheet, a scoped search re-runs on it and jumps to its first hit.
+     */
+    private fun onShownSheetChanged() {
+        if (searchJumping || !searchBar.isVisible) return
+        if (searchBar.query.isEmpty()) return
+        if (searchBar.entireBook) {
+            updateSearchHighlights()
+        } else {
+            scheduleSearch(jump = true)
+        }
+    }
+
+    /** A document change (cell edit, paste, undo/redo, structural render, save re-parse) re-runs the search without moving the selection. */
+    private fun onSearchDocumentChanged() {
+        if (!searchBar.isVisible || searchBar.query.isEmpty()) return
+        scheduleSearch(jump = false)
+    }
+
+    /** Binds the IDE find strokes on the panel; re-installing removes the previous ones first. */
+    private fun installSearchKeys() {
+        val inputMap = getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        for (stroke in findStrokes) inputMap.remove(stroke)
+        findStrokes = XlsKeyBindings.fromPlatform().find
+        for (stroke in findStrokes) inputMap.put(stroke, "xls-open-search")
+    }
+
+    private fun uninstallSearchKeys() {
+        val inputMap = getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        for (stroke in findStrokes) inputMap.remove(stroke)
+        findStrokes = emptyList()
+        installSearchEscape(false)
+    }
+
+    /** The Esc binding lives only while the bar is open, so it never steals Esc from anything else. */
+    private fun installSearchEscape(install: Boolean) {
+        val inputMap = getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        val stroke = escStroke ?: KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0).also { escStroke = it }
+        if (install) inputMap.put(stroke, "xls-search-close") else inputMap.remove(stroke)
+    }
+
     // ------------------------------------------------------------------ loading
 
     private fun load() {
         val generation = ++loadGeneration
+        resetSearch()
         editSession = null
         document = null
         grid.workbookId = null
@@ -739,6 +1083,7 @@ class XlsEditorPanel(
         columnHeader.repaint()
         tabs.repaint()
         persist()
+        onShownSheetChanged()
     }
 
     private fun syncTabs(index: Int) {
@@ -1337,6 +1682,7 @@ class XlsEditorPanel(
         if (!structural && !resized) {
             grid.updateCellValues(sheet)
             updateStatus()
+            onSearchDocumentChanged()
             return
         }
         grid.updateSheet(sheet)
@@ -1351,6 +1697,7 @@ class XlsEditorPanel(
         corner.repaint()
         tabs.repaint()
         updateStatus()
+        onSearchDocumentChanged()
     }
 
     private fun updateAfterEdit() {
@@ -1375,6 +1722,7 @@ class XlsEditorPanel(
         undoButton.isEnabled = editable && session?.canUndo == true
         redoButton.isEnabled = editable && session?.canRedo == true
         saveButton.isEnabled = editable && session?.isModified == true
+        searchButton.isEnabled = document != null
     }
 
     private fun editableNow(): Boolean = !readOnly && !busy && !saving && editSession != null
@@ -1822,6 +2170,15 @@ class XlsEditorPanel(
         tabs.onAddSheet = null
         tabs.onPopup = null
         tabs.onRenameCommitted = null
+        resetSearch()
+        searchBar.onChanged = null
+        searchBar.onNext = null
+        searchBar.onPrevious = null
+        searchBar.onClose = null
+        grid.onFind = null
+        searchKeyFocusListener?.let { grid.removeFocusListener(it) }
+        searchKeyFocusListener = null
+        uninstallSearchKeys()
         onModifiedStateChanged = null
     }
 
