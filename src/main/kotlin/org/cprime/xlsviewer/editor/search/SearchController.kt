@@ -45,7 +45,20 @@ internal class SearchController(
     /** Set while [jumpToMatch] selects a hit, so the sheet hook does not re-run the search. */
     private var searchJumping = false
 
-    @Volatile private var searchIndicator: ProgressIndicator? = null
+    /**
+     * The background task whose progress indicator is currently registered. Reading the
+     * generation together with the indicator makes a late registration see that it was
+     * cancelled in the meantime.
+     */
+    private class ActiveSearch(val generation: Int, val indicator: ProgressIndicator)
+
+    @Volatile private var activeSearch: ActiveSearch? = null
+
+    /**
+     * Test hook: runs on the background thread right after a background task publishes its
+     * progress indicator and before the scan starts, so a test can cancel it deterministically.
+     */
+    @Volatile internal var backgroundSearchStartedForTests: ((ProgressIndicator) -> Unit)? = null
 
     /**
      * Cell count at which the search switches to a background task. Tests lower it to exercise
@@ -84,14 +97,10 @@ internal class SearchController(
             override fun actionPerformed(event: ActionEvent) = close()
         })
         keysHost.actionMap.put("xls-search-next", object : AbstractAction() {
-            override fun actionPerformed(event: ActionEvent) {
-                if (!chrome.grid.isEditing) navigateSearch(1)
-            }
+            override fun actionPerformed(event: ActionEvent) = navigateSearch(1)
         })
         keysHost.actionMap.put("xls-search-previous", object : AbstractAction() {
-            override fun actionPerformed(event: ActionEvent) {
-                if (!chrome.grid.isEditing) navigateSearch(-1)
-            }
+            override fun actionPerformed(event: ActionEvent) = navigateSearch(-1)
         })
         installSearchKeys()
     }
@@ -105,9 +114,10 @@ internal class SearchController(
      * Shows the search bar. When it was hidden, the query is prefilled with the text of the
      * active cell (an empty cell keeps the previous query) and the search runs at once; a bar
      * that is already open only takes the focus back, so the typed query is never overwritten.
+     * Ignored while the in-place cell editor is open; the edit is neither committed nor cancelled.
      */
     fun open() {
-        if (state.document == null) return
+        if (state.document == null || chrome.grid.isEditing) return
         if (chrome.searchBar.isVisible) {
             chrome.searchBar.focusQuery()
             return
@@ -128,8 +138,12 @@ internal class SearchController(
         chrome.grid.requestFocusInWindow()
     }
 
-    /** The query text changed or a toggle was clicked. */
+    /**
+     * The query text changed or a toggle was clicked. Ignored while the in-place cell editor is
+     * open; the edit is neither committed nor cancelled.
+     */
     private fun onSearchInputChanged() {
+        if (chrome.grid.isEditing) return
         if (chrome.searchBar.query.isEmpty()) clearSearch() else scheduleSearch(jump = true)
     }
 
@@ -151,10 +165,17 @@ internal class SearchController(
         chrome.headerPanel?.revalidate()
     }
 
+    /** Bumps the generation and cancels the running background task, if any. */
     private fun cancelSearch() {
         searchGeneration++
-        searchIndicator?.cancel()
-        searchIndicator = null
+        activeSearch?.indicator?.cancel()
+        activeSearch = null
+    }
+
+    /** Drops the registered background task if it is still the one of [generation]. */
+    private fun clearActive(generation: Int) {
+        val active = activeSearch
+        if (active != null && active.generation == generation) activeSearch = null
     }
 
     /**
@@ -170,8 +191,8 @@ internal class SearchController(
         val wholeBook = chrome.searchBar.entireBook
         val sheetIndex = chrome.grid.sheet?.index ?: return
         val generation = ++searchGeneration
-        searchIndicator?.cancel()
-        searchIndicator = null
+        activeSearch?.indicator?.cancel()
+        activeSearch = null
         if (WorkbookSearch.estimatedCells(doc, wholeBook, sheetIndex) <= backgroundSearchThreshold) {
             val result = WorkbookSearch.find(doc, query, matchCase, wholeBook, sheetIndex) ?: return
             if (state.disposed || generation != searchGeneration) return
@@ -185,7 +206,14 @@ internal class SearchController(
             override fun run(indicator: ProgressIndicator) {
                 // A newer search may have replaced this one before the task ever started.
                 if (state.disposed || generation != searchGeneration) return
-                searchIndicator = indicator
+                activeSearch = ActiveSearch(generation, indicator)
+                if (generation != searchGeneration) {
+                    // A cancel or a newer search raced with the registration.
+                    indicator.cancel()
+                    clearActive(generation)
+                    return
+                }
+                backgroundSearchStartedForTests?.invoke(indicator)
                 result = try {
                     WorkbookSearch.find(
                         doc,
@@ -205,20 +233,31 @@ internal class SearchController(
             }
 
             override fun onSuccess() {
-                if (generation != searchGeneration) return
-                searchIndicator = null
-                if (state.disposed) return
-                val done = result ?: return
+                clearActive(generation)
+                if (generation != searchGeneration || state.disposed) return
+                val done = result
+                if (done == null) {
+                    // Cancelled by the user: drop "Searching…" and the marks.
+                    clearSearch()
+                    return
+                }
                 applySearchResult(done, jump)
             }
 
+            override fun onCancel() {
+                clearActive(generation)
+                if (generation != searchGeneration || state.disposed) return
+                clearSearch()
+            }
+
             override fun onThrowable(error: Throwable) {
-                if (generation != searchGeneration) return
-                searchIndicator = null
-                if (error is ProcessCanceledException) return
-                if (!state.disposed) {
-                    LOG.warn("XLS editor: search failed for ${file.path}", error)
+                clearActive(generation)
+                if (generation != searchGeneration || state.disposed) return
+                if (error is ProcessCanceledException) {
+                    clearSearch()
+                    return
                 }
+                LOG.warn("XLS editor: search failed for ${file.path}", error)
             }
         }.queue()
     }
@@ -289,9 +328,11 @@ internal class SearchController(
     /**
      * Selects the hit at [index]. A hidden sheet is selected like any other (the tabs show it);
      * [searchJumping] keeps the sheet hook from re-running the search on the way in. The marks
-     * are re-applied after the jump because setSheet/updateSheet dropped them.
+     * are re-applied after the jump because setSheet/updateSheet dropped them. Ignored while the
+     * in-place cell editor is open; the edit is neither committed nor cancelled.
      */
     private fun jumpToMatch(index: Int) {
+        if (chrome.grid.isEditing) return
         val result = searchResult ?: return
         if (index < 0 || index >= result.size) return
         searchJumping = true
@@ -312,8 +353,12 @@ internal class SearchController(
         }
     }
 
-    /** Cyclic ‹ › navigation over the hits of the current result. */
+    /**
+     * Cyclic ‹ › navigation over the hits of the current result. Ignored while the in-place cell
+     * editor is open; the edit is neither committed nor cancelled.
+     */
     private fun navigateSearch(delta: Int) {
+        if (chrome.grid.isEditing) return
         val result = searchResult ?: return
         if (result.size == 0) return
         if (searchCurrent < 0 || searchCurrent >= result.size) return
@@ -323,15 +368,16 @@ internal class SearchController(
 
     /**
      * Re-points the search after the shown sheet changed: the whole-book marks move to the new
-     * sheet, a scoped search re-runs on it and jumps to its first hit.
+     * sheet, a scoped search re-runs on it and jumps to its first hit. With [keepSelection] the
+     * scoped search is re-run without moving the selection, so the caller's target (goto) wins.
      */
-    fun onShownSheetChanged() {
+    fun onShownSheetChanged(keepSelection: Boolean = false) {
         if (searchJumping || !chrome.searchBar.isVisible) return
         if (chrome.searchBar.query.isEmpty()) return
         if (chrome.searchBar.entireBook) {
             updateSearchHighlights()
         } else {
-            scheduleSearch(jump = true)
+            scheduleSearch(jump = !keepSelection)
         }
     }
 

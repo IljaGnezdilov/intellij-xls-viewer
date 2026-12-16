@@ -128,8 +128,10 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
   unresolved block is an invalid address (there are no bracketed coordinates and no fallback);
 - coordinates are only bare tokens: a row (`5`), a column (`C`) or a merged cell (`B8`,
   `AB12`); a sheet block combines with any of them, for example `[House]C` or `[House]T10`,
-  and partial input keeps the active cell's other coordinate; a mix of a token with brackets
-  (`B[8]`, `[B]8`) or spaces inside the token is not accepted;
+  and partial input keeps the active cell's other coordinate; a token followed by a bracket
+  block (`B[8]`) or a space inside the token is not accepted. `[B]8` is a sheet block plus a
+  row token: valid only as row 8 of a sheet literally named `B`, and an invalid address when
+  no such sheet exists;
 - a sheet name or column letters typed in the wrong keyboard layout are still recognized:
   `[jnxtn]` finds a sheet named «Отчет», `[<.l;tn]` finds «Бюджет» (the seven punctuation keys
   map to the Cyrillic letters that have no Latin key, and their case follows Shift), and `С5`

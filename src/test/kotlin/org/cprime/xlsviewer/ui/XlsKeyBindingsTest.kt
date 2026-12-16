@@ -328,4 +328,57 @@ class XlsKeyBindingsTest {
         assertEquals(listOf(stroke(KeyEvent.VK_F, ctrl)), collideFind.find)
         assertTrue(collideFind.gotoCell.isEmpty(), "goto must not shadow find")
     }
+
+    @Test
+    fun `sheet navigation strokes are dropped from every derived binding`() {
+        // The editor panel binds Ctrl+PgDn / Ctrl+PgUp to the next/previous sheet itself, so a
+        // keymap that moves Find, FindNext, FindPrevious or GotoLine onto those strokes must
+        // lose the derived bindings instead of shadowing the panel shortcuts.
+        val bindings = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            when (actionId) {
+                IdeActions.ACTION_FIND -> listOf(shortcut(KeyEvent.VK_PAGE_DOWN, ctrl))
+                IdeActions.ACTION_FIND_NEXT -> listOf(shortcut(KeyEvent.VK_PAGE_DOWN, ctrl))
+                IdeActions.ACTION_FIND_PREVIOUS -> listOf(shortcut(KeyEvent.VK_PAGE_UP, ctrl))
+                XlsKeyBindings.ACTION_GOTO_LINE -> listOf(shortcut(KeyEvent.VK_PAGE_DOWN, ctrl))
+                else -> emptyList()
+            }
+        }
+
+        assertTrue(bindings.find.isEmpty(), "find must not shadow the sheet navigation shortcut")
+        assertTrue(bindings.findNext.isEmpty(), "find next must not shadow the sheet navigation shortcut")
+        assertTrue(bindings.findPrevious.isEmpty(), "find previous must not shadow the sheet navigation shortcut")
+        assertTrue(bindings.gotoCell.isEmpty(), "goto must not shadow the sheet navigation shortcut")
+        // The primary editing commands are NOT filtered against the sheet strokes: the panel
+        // keeps undo, redo, copy and paste as they are.
+        assertEquals(listOf(stroke(KeyEvent.VK_Z, ctrl)), bindings.undo)
+    }
+
+    @Test
+    fun `sheet navigation stroke constants match the panel shortcuts`() {
+        // The shared constants are exactly the strokes the editor panel binds itself in
+        // installSheetShortcuts, and the default binding set never puts a derived command
+        // (find, find next/previous, goto cell) on them.
+        val nextSheet = stroke(KeyEvent.VK_PAGE_DOWN, ctrl)
+        val previousSheet = stroke(KeyEvent.VK_PAGE_UP, ctrl)
+
+        assertEquals(nextSheet, XlsKeyBindings.nextSheetStroke)
+        assertEquals(previousSheet, XlsKeyBindings.previousSheetStroke)
+        assertEquals(listOf(nextSheet, previousSheet), XlsKeyBindings.sheetStrokes)
+
+        val bindings = XlsKeyBindings.forMenuMask(ctrl)
+        val derived = listOf(
+            "find" to bindings.find,
+            "find next" to bindings.findNext,
+            "find previous" to bindings.findPrevious,
+            "goto cell" to bindings.gotoCell,
+        )
+        for ((name, strokes) in derived) {
+            for (sheetStroke in XlsKeyBindings.sheetStrokes) {
+                assertFalse(
+                    sheetStroke in strokes,
+                    "$name must not use the sheet navigation stroke $sheetStroke",
+                )
+            }
+        }
+    }
 }

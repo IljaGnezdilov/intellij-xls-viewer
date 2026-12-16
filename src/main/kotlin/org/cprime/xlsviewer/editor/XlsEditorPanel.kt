@@ -3,6 +3,7 @@ package org.cprime.xlsviewer.editor
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileEditor.FileEditorState
+import com.intellij.openapi.progress.ProgressIndicator
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vfs.VirtualFile
@@ -19,17 +20,15 @@ import org.cprime.xlsviewer.editor.ui.EditorChrome
 import org.cprime.xlsviewer.edit.EditSession
 import org.cprime.xlsviewer.edit.PasteMode
 import org.cprime.xlsviewer.ui.XlsGridComponent
+import org.cprime.xlsviewer.ui.XlsKeyBindings
 import org.cprime.xlsviewer.ui.XlsSheetTabs
 import org.cprime.xlsviewer.ui.cellAddress
 import java.awt.BorderLayout
 import java.awt.event.ActionEvent
-import java.awt.event.InputEvent
-import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
 import javax.swing.AbstractAction
 import javax.swing.JComponent
 import javax.swing.JPanel
-import javax.swing.KeyStroke
 
 /**
  * The main editor view: toolbar, spreadsheet grid, sheet tabs and the status bar.
@@ -68,7 +67,13 @@ class XlsEditorPanel(
         keysHost = this,
         state = state,
         chrome = chrome,
-        onSelectSheet = { sheet, row, col -> sheets.selectSheet(sheet, row, col) },
+        onSelectSheet = { sheet, row, col ->
+            // The goto target wins over a scoped search: the sheet hook would jump to the first
+            // hit, so the switch runs without it and the marks are re-pointed without a jump.
+            if (sheets.selectSheet(sheet, row, col, notifySearch = false)) {
+                search.onShownSheetChanged(keepSelection = true)
+            }
+        },
     )
     private val loader = LoadController(
         host = this,
@@ -103,6 +108,13 @@ class XlsEditorPanel(
         get() = search.backgroundSearchThreshold
         set(value) {
             search.backgroundSearchThreshold = value
+        }
+
+    /** Test hook: called on the background thread when a search task starts, before it scans. */
+    internal var backgroundSearchStartedForTests: ((ProgressIndicator) -> Unit)?
+        get() = search.backgroundSearchStartedForTests
+        set(value) {
+            search.backgroundSearchStartedForTests = value
         }
     private val LOG = Logger.getInstance(XlsEditorPanel::class.java)
     private var lastModified = false
@@ -217,8 +229,8 @@ class XlsEditorPanel(
 
     private fun installSheetShortcuts() {
         val inputMap = getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
-        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_PAGE_DOWN, InputEvent.CTRL_DOWN_MASK), "xls-next-sheet")
-        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_PAGE_UP, InputEvent.CTRL_DOWN_MASK), "xls-previous-sheet")
+        inputMap.put(XlsKeyBindings.nextSheetStroke, "xls-next-sheet")
+        inputMap.put(XlsKeyBindings.previousSheetStroke, "xls-previous-sheet")
         actionMap.put("xls-next-sheet", object : AbstractAction() {
             override fun actionPerformed(event: ActionEvent) = selectRelativeSheet(1)
         })
@@ -244,8 +256,9 @@ class XlsEditorPanel(
 
     // ------------------------------------------------------------------ sheets and zoom
 
-    internal fun selectSheet(sheetIndex: Int, row: Int = 0, col: Int = 0) =
+    internal fun selectSheet(sheetIndex: Int, row: Int = 0, col: Int = 0) {
         sheets.selectSheet(sheetIndex, row, col)
+    }
 
     internal fun refreshSheetList() = sheets.refreshSheetList()
 

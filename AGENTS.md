@@ -208,7 +208,10 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     text. `Enter` parses the address: a valid target hides the field, switches the sheet
     through `onSelectSheet` (or calls `grid.selectCell` on the shown one) and returns focus to
     the grid; invalid input keeps the field open and focused and leaves the selection alone.
-    `Esc` and a focus loss close the field, and `close()` hides it before
+    A switch through `onSelectSheet` is the panel's goto wiring: it calls `sheets.selectSheet(...,
+    notifySearch = false)` and then `search.onShownSheetChanged(keepSelection = true)`, so an
+    open scoped search re-points its marks at the new sheet without jumping off the target (see
+    the search pitfalls). `Esc` and a focus loss close the field, and `close()` hides it before
     `requestFocusInWindow`; the focus listener closes only when the focus leaves the field's
     subtree (`SwingUtilities.isDescendingFrom(oppositeComponent, gotoField)`), because opening
     the field moves focus from the grid to the field and that grid `focusLost` must not close
@@ -219,8 +222,14 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     (`XlsKeyBindings.ACTION_GOTO_LINE`, a string: `IdeActions` has no such constant - read
     through the public `KeymapManager.getShortcuts`), falls back to `menuMask+G` (`Ctrl+G` on
     Windows and Linux, `⌘G` on macOS; the stock macOS keymap binds `⌘L`) and is filtered
-    against every grid stroke and the find family (`occupiedGoto = occupiedFind + findNext +
-    findPrevious`); Alt-based and two-stroke bindings are dropped. Unlike the search
+    against every grid stroke, the find family and the panel's sheet navigation strokes
+    (`occupiedGoto` effectively covers `occupiedFind + findNext + findPrevious` plus the sheet
+    strokes, which reach it through the `reserved` collection inside `occupied`; here
+    `XlsKeyBindings.sheetStrokes` is `Ctrl+PgDn`/`Ctrl+PgUp`, the same constants
+    `installSheetShortcuts` binds); a collision with any of them drops the derived stroke - the
+    filter lives in the `reserved` parameter of `XlsKeyBindings.forMenuMask` (default
+    `sheetStrokes`), so find, find next/previous and goto cell all stay off the sheet strokes.
+    Alt-based and two-stroke bindings are dropped. Unlike the search
     next/previous strokes it is installed on the panel
     (`WHEN_ANCESTOR_OF_FOCUSED_COMPONENT`) always - the whole editor, not only while a bar is
     visible - re-read on grid and field focus gains, and guarded by `!grid.isEditing`. It is
@@ -370,7 +379,9 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsKeyBindings        undo/redo/copy/paste/find, find next/previous and goto cell
                                strokes from the IDE keymap (plus Shift/Alt paste variants),
                                macOS-aware; goto uses the string id `GotoLine`, fallback
-                               `menuMask+G`
+                               `menuMask+G`; the sheet navigation strokes (`sheetStrokes`,
+                               `Ctrl+PgDn`/`Ctrl+PgUp`) are reserved by default (`reserved`
+                               in `forMenuMask`) and dropped from every derived binding
          XlsTheme              IDE-theme colors, "Excel colors", diff colors, search colors
 editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorState
          XlsEditorPanel         thin coordinator: callback wiring, refresh/status/action updates,
@@ -399,7 +410,8 @@ editor/ui/      EditorChrome        Swing chrome: grid, headers, tabs, sheet pic
                                     document logic)
 editor/search/  SearchController    search state, bar callbacks, synchronous and background scan,
                                     highlights, navigation, find/Esc and find next/previous
-                                    bindings
+                                    bindings; in-place editor guards and background cancel
+                                    cleanup (`ActiveSearch`, generation checks)
 editor/goto/    GotoCellParser      "go to cell" address parser and formatter: `[sheet]B5`
                                     grammar where the sheet block is the only bracket form
                                     and always selects the sheet (one-based number or
@@ -417,7 +429,9 @@ editor/goto/    GotoCellParser      "go to cell" address parser and formatter: `
 editor/edit/    EditController      cell commit, clear contents/formatting, paste (clipboard/HTML),
                                     undo/redo, structural render, discardChanges
 editor/sheets/  SheetController     sheet selection and tab/picker sync, add/rename/delete sheet,
-                                    zoom, persist/capture/restore state, applyLoadedView
+                                    zoom, persist/capture/restore state, applyLoadedView;
+                                    selectSheet(..., notifySearch) can skip the search hook
+                                    (the goto path re-points the search itself, no jump)
 editor/load/    LoadController      load in a background task, parse, stale-cache check and
                                     "Try to repair", LFS errors, onDocumentLoaded spare tail;
                                     resets search and the goto field on every load
@@ -588,7 +602,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 591 tests, 130 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 601 tests, 130 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
@@ -625,13 +639,22 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   size), the expanded `XlsKeyBindingsTest` and `GridKeyBindingsTest` (the find stroke from the
   active keymap, collisions, the find stroke appearing with `onFind` and disappearing with null,
   the in-place editor guard, find next/previous falling back to F3/Shift+F3, a rebound
-  next/previous shortcut, Alt/two-stroke and colliding next/previous strokes, the grid leaving F3
+  next/previous shortcut, Alt/two-stroke and colliding next/previous strokes, the sheet
+  navigation strokes being dropped from every derived binding (find, find next/previous, goto)
+  and the shared stroke constants matching the panel shortcuts, the grid leaving F3
   free), and `XlsEditorPanelTest` covers the search button and shortcut, the match-case toggle,
   whole-book navigation across hidden sheets, close, external-write reset, edit recompute without
   moving the selection, the recompute keeping the current match when an earlier one disappears, a
   new query cancelling the background search and its stale results, next/previous keys being bound
   only while the bar is open (and navigating through the actions), the next/previous keys not
-  firing while the in-place cell editor is open, and dispose. Go to cell tests:
+  firing while the in-place cell editor is open, the search shortcut, toolbar and bar controls
+  (buttons, toggles, a new query) being ignored while a cell is being edited, a late background
+  result not moving the selection while a cell is being edited, cancelling a background search
+  clearing the "Searching…" status (empty counter, disabled navigation, no stored result, query
+  text kept, the next query reporting normally), the sheet navigation shortcuts using the shared
+  strokes and surviving search and goto, a goto to another sheet keeping its target under a
+  scoped search and under a whole-book search, a plain tab switch still jumping to the first
+  match of a scoped search, and dispose. Go to cell tests:
   `GotoCellParserTest` (bare row/column and merged tokens (`5`, `C`, `B8`, `AB12`) and
   case-insensitive column letters, sheet block combined with bare tokens (`C`, `7`, `B8`),
   inherited column/row, sheet names matched case-insensitively including Cyrillic, one-based
@@ -663,7 +686,8 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   mixed-case Cyrillic name `[пРиМеЧаНиЯ]A1` and a name typed in the wrong layout,
   `[ghbvtxfybz]A1`) and by hidden sheet number (`[3]A1`), invalid input (`[NoSuch]A1`, junk)
   keeping the field and the selection, Esc, clamping (`ZZZ999999`), a merged target selecting
-  its anchor (`[Форматирование]B11`), the
+  its anchor (`[Форматирование]B11`), a goto to another sheet keeping its target under an open
+  scoped search, the
   in-place editor guard (the shortcut and `open()` do not open the field while a cell is being
   edited and open it after the edit is cancelled), the field being reset by a document reload
   (a write made outside the IDE), dispose with the field open; the sheet-only asymmetry is
@@ -831,13 +855,29 @@ Only when explicitly asked to release:
     hook that defaults to the constant). Every new query, document replacement, close and
     dispose bumps the volatile `searchGeneration` and cancels the old indicator; the background
     task checks the generation before it starts scanning, while scanning (`isCanceled`), in
-    `onSuccess` and in `onThrowable`, so a stale result is never applied. `MAX_MATCHES = 100 000`
+    `onSuccess` and in `onThrowable`, so a stale result is never applied. The registered task is
+    an immutable `ActiveSearch(generation, indicator)` (volatile `activeSearch`): `run` records
+    it and re-checks the generation right after, so a cancel or a newer query that raced with
+    the registration cancels the indicator and returns; `clearActive(generation)` drops the
+    entry only when it is still that task's. Cancelling a running search (the task's Cancel
+    button, dispose) reaches `clearSearch()` through `onCancel`, `onSuccess` with
+    `result == null` and `onThrowable(ProcessCanceledException)` - when the generation still
+    matches - so the counter is empty, navigation is off, the marks are dropped and the query
+    text stays in the field. A new query supersedes the old task through the generation check
+    itself and manages its own status. `backgroundSearchStartedForTests`
+    (`((ProgressIndicator) -> Unit)?`, volatile in `SearchController`, delegated by
+    `XlsEditorPanel.backgroundSearchStartedForTests`) runs on the background thread right after
+    the indicator is registered and before the scan, so a test can cancel deterministically.
+    In unit-test mode `Task.Backgroundable.queue()` runs the task synchronously on the calling
+    thread (in the real IDE it is asynchronous), so the latch-based tests block inside the hook
+    and rely on that real-background shape. `MAX_MATCHES = 100 000`
     is a hard cap: `SearchResult.truncated` is set only when one more match exists past the
     limit, so a result that fills the limit exactly is complete (`m/N`, not `m/N+`); a
     `limit <= 0` returns the shared empty result;
   - the find shortcut is `XlsKeyBindings.fromPlatform().find`: `IdeActions.ACTION_FIND` from the
-    active keymap, fallback `Ctrl+F`/`⌘F`, filtered against undo/redo/copy/paste strokes and
-    Alt/two-stroke bindings. It is bound on the panel (`WHEN_ANCESTOR_OF_FOCUSED_COMPONENT`) and
+    active keymap, fallback `Ctrl+F`/`⌘F`, filtered against undo/redo/copy/paste strokes, the
+    sheet navigation strokes (`Ctrl+PgDn`/`Ctrl+PgUp`) and Alt/two-stroke bindings. It is bound
+    on the panel (`WHEN_ANCESTOR_OF_FOCUSED_COMPONENT`) and
     re-installed when the grid gains focus (the active keymap can change while the editor is
     open), and lazily on the grid: the `onFind` setter binds/unbinds `xls-find` (ignored while
     the in-place cell editor is open), so the diff and merge grids, where `onFind` stays null,
@@ -845,25 +885,42 @@ Only when explicitly asked to release:
   - find next/previous are `XlsKeyBindings.fromPlatform().findNext` / `.findPrevious`:
     `IdeActions.ACTION_FIND_NEXT` / `ACTION_FIND_PREVIOUS` from the active keymap, falling back
     to `F3` / `Shift+F3` regardless of the platform menu modifier (the fallback is the same on
-    Windows, Linux and macOS), filtered against undo/redo/copy/paste/find strokes and Alt-based
+    Windows, Linux and macOS), filtered against undo/redo/copy/paste/find strokes, the sheet
+    navigation strokes (`Ctrl+PgDn`/`Ctrl+PgUp`) and Alt-based
     or two-stroke bindings, and `findPrevious` also drops the `findNext` stroke (a collision
     check, `occupiedFind` in `XlsKeyBindings`). `SearchController.installSearchKeys()` binds
     them on the panel's `WHEN_ANCESTOR_OF_FOCUSED_COMPONENT` input map (actions
-    `xls-search-next` / `xls-search-previous`, guarded by `!chrome.grid.isEditing` so the
-    in-place cell editor keeps its keys) **only while `chrome.searchBar.isVisible`** - the
+    `xls-search-next` / `xls-search-previous`, which call `navigateSearch(1)` / `(-1)` with no
+    guard of their own - the `!chrome.grid.isEditing` guard lives in `navigateSearch` alone)
+    **only while `chrome.searchBar.isVisible`** - the
     strokes are installed in `open()` and dropped by `reset()` (called by `close()`), and
     re-installed when the grid or the query field gains focus, so a keymap change applies and a
     plain workbook view never steals `F3` from the platform. The focus listeners are removed in
     `dispose()`. In the query field `Up` / `Down` map to previous/next (see `XlsSearchBar`).
     The diff and merge views create no `SearchController` at all, so they have no search keys
     either;
+  - every search entry point ignores the action while the in-place cell editor is open, and the
+    edit is neither committed nor cancelled: `open()` (the find shortcut, the toolbar button
+    and `xls-open-search`), `onSearchInputChanged()` (typing a query, the toggles) and
+    `navigateSearch()` (find next/previous keys, the `‹`/`›` buttons). `jumpToMatch()` carries
+    the same guard as an invariant, so a late background result is recorded - marks, counter
+    and current hit are updated - without moving the selection or switching the sheet while a
+    cell is being edited;
   - editing a cell, paste, undo/redo, a structural render or a save re-runs the search with
     `jump = false`, so the selection does not move; the previous match key is taken from the old
     result before it is replaced, so a recompute whose earlier match disappeared keeps the
     selection on the same hit instead of jumping to whatever sits at the old index. A sheet
-    switch re-applies the marks in a whole-book search and re-runs a scoped one; `searchJumping`
-    keeps the sheet hook from re-running the search on the way in. `load()` (reload, external
-    write) and `dispose()` call `resetSearch()`, which hides the bar and drops the marks;
+    switch goes through `SheetController.selectSheet(..., notifySearch = true): Boolean`, which
+    calls the search hook (`search.onShownSheetChanged()`): a whole-book search re-applies its
+    marks, a scoped one re-runs on the new sheet and jumps to its first hit. The return value is
+    true only when the sheet was really shown (false on the early exits: a pending cell edit
+    that could not be committed, no document, no such sheet). `searchJumping` keeps the sheet
+    hook from re-running the search on the way into a search jump. The goto path is the other
+    case: the panel's goto wiring calls `selectSheet(..., notifySearch = false)` and then
+    `search.onShownSheetChanged(keepSelection = true)`, so a scoped search re-runs with
+    `jump = false` - highlights and counter update while the goto target stays selected (no
+    matches leaves the selection alone as well). `load()` (reload, external write) and
+    `dispose()` call `resetSearch()`, which hides the bar and drops the marks;
   - search is not added to the diff or merge views and is not configurable: no regex, no replace,
     no search in formulas (only the displayed result), sheet names or comments, and neither the
     query nor the toggles are persisted between sessions. Do not extend `WorkbookSearch` or the

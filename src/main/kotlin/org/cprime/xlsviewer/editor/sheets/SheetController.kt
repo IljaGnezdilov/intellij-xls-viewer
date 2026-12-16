@@ -36,13 +36,20 @@ internal class SheetController(
     private var zoom = 1f
     private var pendingState: XlsEditorState? = null
 
-    fun selectSheet(sheetIndex: Int, row: Int = 0, col: Int = 0) {
-        if (chrome.grid.isEditing && !chrome.grid.commitEdit()) return
+    /**
+     * Shows the worksheet [sheetIndex] with the caret at ([row], [col]). Returns true when the
+     * sheet is shown and false on an early exit (the pending cell edit could not be committed,
+     * no document is loaded yet or there is no such sheet). With [notifySearch] off the search
+     * is not told about the switch, so the caller can re-point it without a jump (the goto
+     * path keeps its target).
+     */
+    fun selectSheet(sheetIndex: Int, row: Int = 0, col: Int = 0, notifySearch: Boolean = true): Boolean {
+        if (chrome.grid.isEditing && !chrome.grid.commitEdit()) return false
         val loaded = state.document ?: run {
             pendingState = XlsEditorState(sheetIndex, row, col, zoom)
-            return
+            return false
         }
-        val sheet = loaded.sheets.firstOrNull { it.index == sheetIndex } ?: return
+        val sheet = loaded.sheets.firstOrNull { it.index == sheetIndex } ?: return false
         chrome.scrollPane.viewport.viewPosition = Point(0, 0)
         chrome.grid.setSheet(sheet, zoom)
         chrome.grid.gridlinesOverride = null
@@ -58,7 +65,8 @@ internal class SheetController(
         chrome.columnHeader.repaint()
         chrome.tabs.repaint()
         persist()
-        search.onShownSheetChanged()
+        if (notifySearch) search.onShownSheetChanged()
+        return true
     }
 
     private fun syncTabs(index: Int) {

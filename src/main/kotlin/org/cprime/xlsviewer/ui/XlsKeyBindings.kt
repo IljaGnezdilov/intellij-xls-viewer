@@ -24,7 +24,9 @@ import javax.swing.KeyStroke
  * already uses the stroke; find previous additionally never reuses the stroke of find next.
  * Go to cell follows the keymap's `GotoLine` action (`Ctrl+G` on Windows and Linux, `⌘L` on
  * macOS) and falls back to `Ctrl+G` (`⌘G` on macOS) when the action has no single-stroke binding;
- * it is dropped when any grid command or find command already uses the stroke.
+ * it is dropped when any grid command or find command already uses the stroke. Find, find
+ * next/previous and go to cell are also dropped when the active keymap puts them on the sheet
+ * navigation strokes (`Ctrl+PgDn`/`Ctrl+PgUp`, [sheetStrokes]) the editor panel binds itself.
  * Without a platform (plain unit tests) or without a binding for an action, the fallback is used.
  */
 internal class XlsKeyBindings(
@@ -41,6 +43,10 @@ internal class XlsKeyBindings(
 ) {
     companion object {
         const val ACTION_GOTO_LINE = "GotoLine"
+        val nextSheetStroke: KeyStroke = KeyStroke.getKeyStroke(KeyEvent.VK_PAGE_DOWN, InputEvent.CTRL_DOWN_MASK)
+        val previousSheetStroke: KeyStroke = KeyStroke.getKeyStroke(KeyEvent.VK_PAGE_UP, InputEvent.CTRL_DOWN_MASK)
+        val sheetStrokes: List<KeyStroke> = listOf(nextSheetStroke, previousSheetStroke)
+
         fun fromPlatform(): XlsKeyBindings = forMenuMask(menuShortcutMask()) { actionId ->
             if (ApplicationManager.getApplication() == null) {
                 emptyList()
@@ -50,12 +56,15 @@ internal class XlsKeyBindings(
         }
 
         /**
-         * [menuMask] is the primary modifier of the platform. [ideShortcuts] supplies the
-         * shortcuts of an IDE action (empty when the platform is not available); it is a
-         * parameter so both a Windows and a mac-style layout can be tested anywhere.
+         * [menuMask] is the primary modifier of the platform. [reserved] are strokes the panel
+         * binds itself (the sheet navigation strokes by default) and are kept free of every
+         * derived binding. [ideShortcuts] supplies the shortcuts of an IDE action (empty when the
+         * platform is not available); it is a parameter so both a Windows and a mac-style layout
+         * can be tested anywhere.
          */
         fun forMenuMask(
             menuMask: Int,
+            reserved: Collection<KeyStroke> = sheetStrokes,
             ideShortcuts: (String) -> List<Shortcut> = { emptyList() },
         ): XlsKeyBindings {
             val keymapUndo = singleStrokes(ideShortcuts(IdeActions.ACTION_UNDO))
@@ -83,7 +92,7 @@ internal class XlsKeyBindings(
             val copy = keymapCopy.ifEmpty { listOf(KeyStroke.getKeyStroke(KeyEvent.VK_C, menuMask)) }
             val paste = keymapPaste.ifEmpty { listOf(KeyStroke.getKeyStroke(KeyEvent.VK_V, menuMask)) }
             val findBase = keymapFind.ifEmpty { listOf(KeyStroke.getKeyStroke(KeyEvent.VK_F, menuMask)) }
-            val occupied = (undo + redo + copy + paste).toSet()
+            val occupied = (undo + redo + copy + paste).toSet() + reserved
             val pasteValues = derive(paste, InputEvent.SHIFT_DOWN_MASK, occupied)
             val pasteFormat = derive(paste, InputEvent.ALT_DOWN_MASK, occupied)
             val allOccupied = occupied + pasteValues + pasteFormat
