@@ -27,16 +27,17 @@ import javax.swing.event.DocumentListener
  * The query bar under the editor toolbar: the query field, the two filter toggles, the match
  * counter with its ‹ › navigation and the close button.
  *
- * The bar lays itself out with [XlsHeaderLayout]: the field on the left, the actions
- * right-aligned and wrapped below the field when the editor gets narrow. A `BorderLayout`
- * with an EAST group never wraps and squeezed the field to zero width.
+ * The bar lays itself out with [XlsHeaderLayout]: the field on the left, the actions as one
+ * compact group right behind it (left-aligned, the free space stays on the right) and wrapped
+ * below the field when the editor gets narrow. A `BorderLayout` with an EAST group never wraps
+ * and squeezed the field to zero width.
  *
  * The bar owns no search state: the host wires [onChanged], [onNext], [onPrevious] and [onClose]
  * and pushes the status back with [showResult], [showNoMatches], [showSearching] and
  * [clearStatus]. Enter jumps to the next match, Shift+Enter to the previous one and Esc closes
  * the bar.
  */
-class XlsSearchBar : JPanel(XlsHeaderLayout(leftCount = 1)) {
+class XlsSearchBar : JPanel(XlsHeaderLayout(leftCount = 1, actionsRightAligned = false)) {
 
     /** The query text changed or a toggle was clicked; the host re-reads [query], [matchCase] and [entireBook]. */
     var onChanged: (() -> Unit)? = null

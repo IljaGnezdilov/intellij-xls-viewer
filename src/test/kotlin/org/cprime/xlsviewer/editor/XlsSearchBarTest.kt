@@ -180,6 +180,30 @@ class XlsSearchBarTest {
         bar.size = Dimension(JBUI.scale(1400), JBUI.scale(200))
         bar.doLayout()
         assertTrue(bar.scopeToggle.bounds.y < bar.queryField.bounds.y + bar.queryField.height)
+
+        // Wide bar: one compact action group pinned to the left, right behind the field.
+        val groupGap = JBUI.scale(12) // the XlsHeaderLayout default groupGap
+        val hgap = JBUI.scale(4) // ... and hgap
+        assertEquals(
+            bar.queryField.bounds.x + bar.queryField.width + groupGap,
+            bar.scopeToggle.bounds.x,
+            "the actions must sit right behind the query field, left-aligned",
+        )
+        val actions = listOf(
+            bar.scopeToggle,
+            bar.matchCaseToggle,
+            bar.prevButton,
+            bar.counterLabel,
+            bar.nextButton,
+            bar.closeButton,
+        )
+        for (i in 0 until actions.size - 1) {
+            assertEquals(
+                actions[i].bounds.x + actions[i].width + hgap,
+                actions[i + 1].bounds.x,
+                "the actions must follow each other without empty zones, got ${actions[i].bounds} -> ${actions[i + 1].bounds}",
+            )
+        }
     }
 
     private fun fireQueryKey(bar: XlsSearchBar, stroke: KeyStroke) {

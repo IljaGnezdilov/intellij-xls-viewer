@@ -182,11 +182,14 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     and columns are skipped, and the whole-book toggle (off by default, as is "match case") is
     the only way hidden sheets are included. The current hit's outline is painted after the
     bold active-cell outline, so the search outline stays visible when the current match is the
-    active cell. The bar (`XlsSearchBar`) lays itself out with `XlsHeaderLayout(leftCount = 1)`:
-    the query field (`columns = 20`) on the left, the two flat toggles, `‹`/`›` navigation, the
-    `m/N` counter (`m/N+` only when hits remain past the limit; the counter has a minimum width,
-    not a fixed preferred one) and the close button right-aligned; when the editor gets narrow
-    the actions wrap below the field.
+    active cell. The bar (`XlsSearchBar`) lays itself out with
+    `XlsHeaderLayout(leftCount = 1, actionsRightAligned = false)` - the only left-aligned
+    consumer: the query field (`columns = 20`) on the left, then one compact action group pinned
+    to the left edge right behind it - the two flat toggles, `‹`/`›` navigation, the `m/N`
+    counter (`m/N+` only when hits remain past the limit; a fixed preferred width keeps `‹`/`›`
+    from jumping while the status changes) and the close button - with the empty space staying on
+    the right; when the editor gets narrow the group wraps below the field. The editor/diff/merge
+    headers keep the default right-aligned `XlsHeaderLayout`.
   - the sheet strip (`XlsSheetTabs`) puts the `+` tab *after the last sheet* (it scrolls with
     the tabs) and draws it flat: `ActionButton.hoverBackground` on hover, the accent color for
     the glyph. Double-click starts an inline `JTextField` over the tab (Enter commits, Esc
@@ -475,7 +478,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 507 tests, 130 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 509 tests, 130 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a

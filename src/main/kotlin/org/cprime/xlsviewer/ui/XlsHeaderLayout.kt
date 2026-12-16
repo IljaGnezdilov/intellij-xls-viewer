@@ -11,15 +11,21 @@ import kotlin.math.max
  * Layout for the editor and diff headers.
  *
  * While the sheet group and the actions fit, they share one row: the sheet group on the left and
- * the actions right-aligned. When the editor gets too narrow, the actions move below the sheet
+ * the actions behind it (see [actionsRightAligned] for which side of the row the actions are
+ * pinned to). When the editor gets too narrow, the actions move below the sheet
  * group and wrap over as many rows as needed. A plain `BorderLayout` with WEST/EAST children
  * cannot do that: it never shrinks or wraps a side, so the two groups overlap as soon as their
  * combined preferred width exceeds the panel width.
  *
  * The first [leftCount] component slots belong to the sheet group; the rest are actions.
+ * [actionsRightAligned] picks where the actions sit in the one-row case: pinned to the right
+ * edge (the default, for the editor/diff/merge headers) or right after the left group with the
+ * free space left on the right (the search bar, whose actions form one compact left-aligned
+ * group). The narrow wrap below the left group behaves the same in both modes.
  */
 class XlsHeaderLayout(
     private val leftCount: Int,
+    private val actionsRightAligned: Boolean = true,
     private val hgap: Int = JBUI.scale(4),
     private val groupGap: Int = JBUI.scale(12),
     private val vgap: Int = JBUI.scale(4),
@@ -52,8 +58,10 @@ class XlsHeaderLayout(
         if (available == Int.MAX_VALUE || leftWidth + groupGap + rightWidth <= available) {
             val height = max(leftHeight, rightHeight)
             if (apply) {
+                val rightX = if (actionsRightAligned) width - insets.right - rightWidth
+                else insets.left + leftWidth + groupGap
                 placeRow(left, insets.left, insets.top, height)
-                placeRow(right, width - insets.right - rightWidth, insets.top, height)
+                placeRow(right, rightX, insets.top, height)
             }
             return Dimension(
                 leftWidth + groupGap + rightWidth + insets.left + insets.right,
