@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "org.cprime"
-version = "1.3.0"
+version = "1.4.0"
 
 /**
  * IDE used to compile against. The release artifact is built against the oldest supported
@@ -161,20 +161,25 @@ intellijPlatform {
 
         changeNotes = """
             <ul>
-              <li><b>A Git conflict in a workbook now opens in a merge window</b> instead of the
-              binary viewer: the common ancestor, your changes and their changes side by side above
-              the merged result, with the selection and the scroll position shared across the panes.</li>
-              <li><b>Cell-by-cell resolution</b>: a cell both sides changed differently is marked and
-              resolved by choosing a side - per cell or block, or "All ours" / "All theirs" for the
-              whole workbook; <code>&#8249;</code> / <code>&#8250;</code> walk the conflicts. Inserted,
-              deleted, changed and renamed worksheets are marked on the sheet tabs.</li>
-              <li><b>Tools | Merge Workbooks&#8230;</b> merges three workbook files outside version
-              control and writes the result in place; without a common ancestor the merge is two-way.</li>
-              <li><b>Your file stays the base</b>: values and number formats transfer, while fonts,
-              fills, borders, column widths, merged regions and formulas of your file stay as they
-              are. Nothing is written before Apply, unsaved edits are never lost, and a worksheet
-              above 100 000 cells is not added.</li>
-              <li>The merge tool is one switch in Settings | Tools | XLS Viewer.</li>
+              <li><b>Text search in the workbook viewer</b>: <code>Ctrl+F</code>
+              (<code>&#8984;F</code> on macOS, following the IDE keymap) opens the search bar.
+              Search runs as you type over the displayed cell text - formatted numbers and dates,
+              booleans and cached formula results - with match highlighting, a match counter, and
+              optional whole-workbook search including hidden sheets and match case.</li>
+              <li><b>Search navigation</b>: <code>Enter</code> / <code>Down</code> and
+              <code>Shift+Enter</code> / <code>Up</code> (or <code>F3</code> / <code>Shift+F3</code>)
+              walk the matches; large workbooks are searched in the background with progress and
+              cancel; edits, undo/redo, paste and save keep the matches up to date.</li>
+              <li><b>Go to cell</b>: <code>Ctrl+G</code> (<code>&#8984;L</code> on macOS; the
+              <code>GotoLine</code> action from the IDE keymap) opens an address field prefilled with
+              the active cell. Enter addresses like <code>[Sheet]B5</code>, <code>[2]C</code>,
+              <code>["6"]A1</code> or a bare <code>B8</code>; sheet names and column letters typed in
+              the wrong keyboard layout are recognized too, including Cyrillic, and out-of-range
+              coordinates clamp to the last cell.</li>
+              <li>Scrolling to the end of a merge preview now reaches the last row and column in
+              every pane.</li>
+              <li>Search and go to cell work in the workbook viewer only; the diff and merge views
+              stay non-editable and unchanged.</li>
               <li>Requires IntelliJ IDEA 2025.2 or newer.</li>
             </ul>
         """.trimIndent()
