@@ -1,7 +1,9 @@
 package org.cprime.xlsviewer.ui
 
+import com.intellij.util.ui.JBUI
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.awt.Component
@@ -36,6 +38,39 @@ class XlsHeaderLayoutTest {
     @Test
     fun `narrow header moves actions below the sheet group`() {
         val header = header(width = 360)
+        header.doLayout()
+
+        val combo = header.getComponent(1)
+        val firstAction = header.getComponent(2)
+
+        assertTrue(firstAction.bounds.y >= combo.bounds.y + combo.bounds.height)
+        assertFalse(combo.bounds.intersects(firstAction.bounds))
+    }
+
+    @Test
+    fun `left-aligned actions sit right behind the left group, not at the right edge`() {
+        val header = header(width = 900, actionsRightAligned = false)
+        header.doLayout()
+
+        val combo = header.getComponent(1)
+        val firstAction = header.getComponent(2)
+        val lastAction = header.getComponent(header.componentCount - 1)
+
+        assertEquals(
+            combo.bounds.x + combo.bounds.width + JBUI.scale(12),
+            firstAction.bounds.x,
+            "the actions follow the left group with the group gap",
+        )
+        assertNotEquals(
+            header.width - header.insets.right,
+            lastAction.bounds.x + lastAction.bounds.width,
+            "the action group is no longer pinned to the right edge",
+        )
+    }
+
+    @Test
+    fun `left-aligned actions still wrap below the left group when narrow`() {
+        val header = header(width = 360, actionsRightAligned = false)
         header.doLayout()
 
         val combo = header.getComponent(1)
@@ -81,8 +116,8 @@ class XlsHeaderLayoutTest {
         }
     }
 
-    private fun header(width: Int): JPanel {
-        val header = JPanel(XlsHeaderLayout(leftCount = 2))
+    private fun header(width: Int, actionsRightAligned: Boolean = true): JPanel {
+        val header = JPanel(XlsHeaderLayout(leftCount = 2, actionsRightAligned = actionsRightAligned))
         header.border = BorderFactory.createEmptyBorder(4, 6, 4, 6)
         header.add(fixed(60, 24))
         header.add(fixed(190, 28))

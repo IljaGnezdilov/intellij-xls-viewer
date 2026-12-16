@@ -9,14 +9,17 @@ import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.util.ui.JBUI
+import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.XlsViewerSettings
 import org.cprime.xlsviewer.edit.TsvCodec
+import org.cprime.xlsviewer.editor.goto.GotoCellParser
 import org.cprime.xlsviewer.model.CellKind
 import org.cprime.xlsviewer.model.CellRange
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createFormattingSample
 import org.cprime.xlsviewer.ui.XlsClipboard
+import org.cprime.xlsviewer.ui.XlsKeyBindings
 import org.cprime.xlsviewer.ui.XlsToolbarButton
 import java.awt.Component
 import java.awt.Container
@@ -25,11 +28,19 @@ import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
 import java.awt.datatransfer.Transferable
+import java.awt.event.ActionEvent
+import java.awt.event.FocusEvent
 import java.awt.event.InputEvent
+import java.awt.event.KeyEvent
+import java.io.ByteArrayOutputStream
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JButton
 import javax.swing.JComboBox
 import javax.swing.JComponent
+import javax.swing.KeyStroke
 
 class XlsEditorPanelTest : BasePlatformTestCase() {
 
@@ -562,6 +573,7 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
             "toolbar.redo" to AllIcons.Actions.Redo,
             "toolbar.save" to AllIcons.Actions.MenuSaveall,
             "toolbar.reload" to AllIcons.Actions.Refresh,
+            "toolbar.search" to AllIcons.Actions.Find,
         )
         for ((key, icon) in expected) {
             val button = buttons.getValue(XlsViewerBundle.message(key))
@@ -589,7 +601,7 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
 
     fun testToolbarWrapsInsteadOfOverlappingTheSheetCombo() {
         val panel = loadFormattingPanel("narrow-header.xls")
-        val header = panel.getComponent(0) as JComponent
+        val header = panel.toolbarForTests()
 
         header.size = Dimension(JBUI.scale(480), JBUI.scale(200))
         header.doLayout()
@@ -749,6 +761,1046 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
             assertNotNull("$stroke must undo in the grid", inputMap.get(stroke))
         }
         panel.dispose()
+    }
+
+    fun testSearchButtonAndFindShortcutOpenTheBar() {
+        val panel = loadFormattingPanel("search-open.xls")
+        val bar = panel.searchBarForTests()
+        assertFalse("the bar must start hidden", bar.isVisible)
+
+        val button = buttonsByTooltip(panel)[XlsViewerBundle.message("toolbar.search")]
+        assertNotNull("the toolbar must carry the Find button", button)
+        assertTrue("Find must be a flat header button", button is XlsToolbarButton)
+        button!!.doClick()
+        assertTrue("the toolbar Find must open the bar", bar.isVisible)
+        val activeText = panel.gridForTests().activeCellModel()?.text
+        assertEquals("an occupied active cell prefills the query", activeText, panel.searchQueryForTests())
+        assertEquals("the prefilled query must match its own cell", 1, panel.searchCountForTests())
+        assertEquals(0, panel.currentSearchForTests())
+
+        // A bar that is already open keeps the typed query when it is opened again.
+        bar.setQuery("Монитор")
+        panel.openSearchForTests()
+        assertEquals("Монитор", panel.searchQueryForTests())
+
+        // An empty active cell does not overwrite the query either.
+        panel.closeSearchForTests()
+        panel.gridForTests().selectCell(11, 0)
+        assertNull(panel.gridForTests().activeCellModel())
+        panel.openSearchForTests()
+        assertEquals("Монитор", panel.searchQueryForTests())
+        assertEquals(1, panel.searchCountForTests())
+        assertEquals("the search jumps to the first match", 3, panel.gridForTests().activeRow)
+
+        // The IDE find stroke opens the bar through the panel action.
+        panel.closeSearchForTests()
+        val findStrokes = KeymapManager.getInstance().activeKeymap
+            .getShortcuts(IdeActions.ACTION_FIND)
+            .filterIsInstance<KeyboardShortcut>()
+            .map { it.firstKeyStroke }
+            .filter { (it.modifiers and (InputEvent.ALT_DOWN_MASK or InputEvent.ALT_GRAPH_DOWN_MASK)) == 0 }
+        assertFalse("the test keymap must bind Find", findStrokes.isEmpty())
+        val inputMap = panel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        for (stroke in findStrokes) {
+            assertEquals("$stroke must open the search", "xls-open-search", inputMap.get(stroke))
+        }
+        val action = panel.actionMap[inputMap[findStrokes.first()]]
+        assertNotNull(action)
+        action!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "find"))
+        assertTrue("the find stroke must open the bar", bar.isVisible)
+        panel.dispose()
+    }
+
+    fun testSearchMatchCaseToggle() {
+        val panel = loadFormattingPanel("search-case.xls")
+        val bar = panel.searchBarForTests()
+        panel.openSearchForTests()
+        bar.queryField.text = "товар"
+        assertEquals("the case-insensitive search finds the Товар header", 1, panel.searchCountForTests())
+        assertEquals("typing jumps to the match", 1, panel.gridForTests().activeRow)
+
+        bar.matchCase = true
+        assertEquals("no cell contains the lowercase 'товар'", 0, panel.searchCountForTests())
+        assertEquals(-1, panel.currentSearchForTests())
+        assertTrue(panel.gridForTests().searchMatches.isEmpty())
+
+        bar.matchCase = false
+        assertEquals(1, panel.searchCountForTests())
+        panel.dispose()
+    }
+
+    fun testSearchWholeBookCoversHiddenSheetsAndNavigates() {
+        val panel = loadFormattingPanel("search-book.xls")
+        val bar = panel.searchBarForTests()
+        panel.openSearchForTests()
+        bar.queryField.text = "Excel"
+        assertEquals("the scoped search must not see the hidden sheet", 0, panel.searchCountForTests())
+
+        bar.entireBook = true
+        assertEquals(1, panel.searchCountForTests())
+        assertEquals("the jump selects the hidden sheet", 2, panel.gridForTests().sheet?.index)
+        assertEquals(0, panel.gridForTests().activeRow)
+
+        // Two hits on two sheets: the navigation cycles between them.
+        bar.queryField.text = "лист"
+        assertEquals(2, panel.searchCountForTests())
+        assertEquals("the cursor on the hidden sheet anchors the last hit", 1, panel.currentSearchForTests())
+        bar.prevButton.doClick()
+        assertEquals(0, panel.currentSearchForTests())
+        assertEquals(1, panel.gridForTests().sheet?.index)
+        assertEquals(0, panel.gridForTests().activeRow)
+        bar.nextButton.doClick()
+        assertEquals(1, panel.currentSearchForTests())
+        assertEquals(2, panel.gridForTests().sheet?.index)
+
+        // A scoped search follows the shown sheet.
+        bar.entireBook = false
+        assertEquals("sheet 2 also holds 'лист'", 1, panel.searchCountForTests())
+        bar.queryField.text = "пояснения"
+        assertEquals(0, panel.searchCountForTests())
+        panel.tabsForTests().onSelect?.invoke(1)
+        assertEquals("the scoped search re-runs on the newly shown sheet", 1, panel.searchCountForTests())
+        assertEquals(1, panel.gridForTests().sheet?.index)
+        panel.dispose()
+    }
+
+    fun testSearchCloseRemovesTheMarksAndTheEscapeBinding() {
+        val panel = loadFormattingPanel("search-close.xls")
+        val bar = panel.searchBarForTests()
+        panel.openSearchForTests()
+        bar.queryField.text = "товар"
+        assertTrue(panel.gridForTests().searchMatches.isNotEmpty())
+        assertEquals(0, panel.currentSearchForTests())
+
+        val escStroke = KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0)
+        val inputMap = panel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        assertEquals("Esc must close the open bar", "xls-search-close", inputMap.get(escStroke))
+        val action = panel.actionMap[inputMap[escStroke]]
+        assertNotNull(action)
+        action!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "close"))
+
+        assertFalse("the close must hide the bar", bar.isVisible)
+        assertTrue("the close must drop the marks", panel.gridForTests().searchMatches.isEmpty())
+        assertNull(panel.gridForTests().currentSearchMatch)
+        assertEquals(-1, panel.searchCountForTests())
+        assertNull("Esc must be unbound after the close", inputMap.get(escStroke))
+        panel.closeSearchForTests()
+        panel.dispose()
+    }
+
+    fun testExternalWriteResetsTheSearch() {
+        val file = myFixture.tempDirFixture.createFile("search-external.xls")
+        ApplicationManager.getApplication().runWriteAction {
+            file.setBinaryContent(createFormattingSample())
+        }
+        val panel = XlsEditorPanel(project, file)
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the workbook was not loaded" },
+            { panel.currentSessionForTests() != null },
+            10,
+            null,
+        )
+        val bar = panel.searchBarForTests()
+        panel.openSearchForTests()
+        bar.queryField.text = "товар"
+        assertEquals(1, panel.searchCountForTests())
+
+        // A plain VFS write without the notifier, like a revert in the Local Changes window.
+        ApplicationManager.getApplication().runWriteAction {
+            file.setBinaryContent(simpleWorkbook("the rewritten workbook"))
+        }
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the viewer did not re-read the file" },
+            {
+                panel.currentSessionForTests()?.document?.sheets?.firstOrNull()?.cell(0, 0)?.text ==
+                    "the rewritten workbook"
+            },
+            30,
+            null,
+        )
+        assertFalse("the reload must hide the bar", bar.isVisible)
+        assertTrue("the reload must drop the marks", panel.gridForTests().searchMatches.isEmpty())
+        assertEquals(-1, panel.searchCountForTests())
+        panel.dispose()
+    }
+
+    fun testCellEditRecomputesTheSearchWithoutMovingTheSelection() {
+        val panel = loadFormattingPanel("search-edit.xls")
+        val bar = panel.searchBarForTests()
+        panel.openSearchForTests()
+        bar.queryField.text = "товар"
+        assertEquals(1, panel.searchCountForTests())
+        assertEquals("typing jumps to the match", 1, panel.gridForTests().activeRow)
+
+        assertTrue(panel.editCellForTests(1, 0, "Изделие"))
+        assertEquals("the edited cell must leave no match", 0, panel.searchCountForTests())
+        assertEquals("the recompute must not move the selection", 1, panel.gridForTests().activeRow)
+
+        panel.undoForTests()
+        assertEquals("undo must bring the match back", 1, panel.searchCountForTests())
+        assertEquals(1, panel.gridForTests().activeRow)
+        panel.dispose()
+    }
+
+    fun testARecomputeKeepsTheCurrentMatchWhenAnEarlierOneDisappears() {
+        val panel = loadFormattingPanel("search-keep.xls")
+        val bar = panel.searchBarForTests()
+        panel.openSearchForTests()
+        bar.queryField.text = "Logitech"
+        assertEquals(3, panel.searchCountForTests())
+
+        // Walk to the middle match (the Logitech cell in row 5).
+        bar.nextButton.doClick()
+        assertEquals(1, panel.currentSearchForTests())
+        assertEquals(5, panel.gridForTests().activeRow)
+
+        // An edit removes the match BEFORE the current one. Reading the old index against the
+        // new array would keep whatever sits at that index now - an unrelated hit - instead of
+        // the match the selection is still on.
+        assertTrue(panel.editCellForTests(4, 0, "Клавиатура"))
+        assertEquals(2, panel.searchCountForTests())
+        assertEquals(
+            "the current match must stay on the cell that survived",
+            0,
+            panel.currentSearchForTests(),
+        )
+        assertEquals("the recompute must not move the selection", 5, panel.gridForTests().activeRow)
+        panel.dispose()
+    }
+
+    fun testANewQueryCancelsTheBackgroundSearchAndItsResults() {
+        val panel = loadFormattingPanel("search-bg.xls")
+        // Every search goes through the background path without a huge fixture.
+        panel.backgroundSearchThreshold = 1L
+        val bar = panel.searchBarForTests()
+        panel.openSearchForTests() // starts a background search for the prefilled title
+        bar.queryField.text = "пояснения" // a newer generation replaces it before it can apply
+
+        val notFound = XlsViewerBundle.message("search.notFound")
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the replacement background search did not finish" },
+            { bar.counterLabel.text == notFound },
+            30,
+            null,
+        )
+        assertEquals(
+            "the stale result of the first query must never be applied",
+            "пояснения",
+            panel.searchQueryForTests(),
+        )
+        assertEquals(
+            "the only match of the new query sits on another sheet",
+            0,
+            panel.searchCountForTests(),
+        )
+        assertTrue("the stale marks must be gone", panel.gridForTests().searchMatches.isEmpty())
+        panel.dispose()
+    }
+
+    fun testSearchNextAndPreviousKeysAreBoundOnlyWhileTheBarIsOpen() {
+        val panel = loadFormattingPanel("search-next.xls")
+        val bar = panel.searchBarForTests()
+        val inputMap = panel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        val bindings = XlsKeyBindings.fromPlatform()
+        val nextStroke = bindings.findNext.first()
+        val previousStroke = bindings.findPrevious.first()
+        assertNull("the find next stroke must stay free while the bar is closed", inputMap.get(nextStroke))
+        assertNull(
+            "the find previous stroke must stay free while the bar is closed",
+            inputMap.get(previousStroke),
+        )
+
+        panel.openSearchForTests()
+        bar.queryField.text = "Logitech"
+        assertEquals(3, panel.searchCountForTests())
+        assertEquals(0, panel.currentSearchForTests())
+        assertEquals("xls-search-next", inputMap.get(nextStroke))
+        assertEquals("xls-search-previous", inputMap.get(previousStroke))
+
+        val nextAction = panel.actionMap[inputMap[nextStroke]]
+        assertNotNull(nextAction)
+        nextAction!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "next"))
+        assertEquals(1, panel.currentSearchForTests())
+        assertEquals(5, panel.gridForTests().activeRow)
+
+        val previousAction = panel.actionMap[inputMap[previousStroke]]
+        assertNotNull(previousAction)
+        previousAction!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "previous"))
+        assertEquals(0, panel.currentSearchForTests())
+        assertEquals(4, panel.gridForTests().activeRow)
+
+        panel.closeSearchForTests()
+        assertNull("closing the bar unbinds find next", inputMap.get(nextStroke))
+        assertNull("closing the bar unbinds find previous", inputMap.get(previousStroke))
+
+        panel.openSearchForTests()
+        assertEquals("reopening the bar restores find next", "xls-search-next", inputMap.get(nextStroke))
+        assertEquals(
+            "reopening the bar restores find previous",
+            "xls-search-previous",
+            inputMap.get(previousStroke),
+        )
+        panel.closeSearchForTests()
+        panel.dispose()
+    }
+
+    fun testSearchNextAndPreviousKeysDoNotFireWhileACellIsBeingEdited() {
+        // A distinct file name: the last viewed position is persisted per file path, and a
+        // re-used fixture name would leak the caret of a previous test into this load.
+        val panel = loadFormattingPanel("search-edit-guard.xls")
+        val grid = panel.gridForTests()
+        panel.openSearchForTests()
+        panel.searchBarForTests().queryField.text = "Logitech"
+        assertEquals(3, panel.searchCountForTests())
+        assertEquals(0, panel.currentSearchForTests())
+        assertEquals("the search must land on the first match", 4, grid.activeRow)
+
+        val inputMap = panel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        val bindings = XlsKeyBindings.fromPlatform()
+        val nextAction = panel.actionMap[inputMap[bindings.findNext.first()]]
+        val previousAction = panel.actionMap[inputMap[bindings.findPrevious.first()]]
+        assertNotNull(nextAction)
+        assertNotNull(previousAction)
+
+        grid.beginEdit(grid.activeRow, grid.activeCol)
+        assertTrue("the cell editor must be open for the guard", grid.isEditing)
+
+        nextAction!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "next"))
+        previousAction!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "previous"))
+        assertEquals(
+            "find next must not move while a cell is being edited",
+            0,
+            panel.currentSearchForTests(),
+        )
+        assertEquals("find previous must not move either", 4, grid.activeRow)
+
+        grid.cancelEdit()
+        assertFalse(grid.isEditing)
+        nextAction.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "next"))
+        assertEquals("the editing guard was the only barrier", 1, panel.currentSearchForTests())
+        assertEquals(5, grid.activeRow)
+
+        panel.closeSearchForTests()
+        panel.dispose()
+    }
+
+    fun testDisposeWithTheSearchOpenDoesNotThrow() {
+        val panel = loadFormattingPanel("search-dispose.xls")
+        panel.openSearchForTests()
+        panel.searchBarForTests().queryField.text = "товар"
+        assertEquals(1, panel.searchCountForTests())
+        panel.dispose()
+    }
+
+    fun testGotoCellShortcutIsBoundOnTheWholeEditor() {
+        val panel = loadFormattingPanel("goto-shortcut.xls")
+        val field = panel.gotoFieldForTests()
+        assertFalse(field.isVisible)
+
+        val bindings = XlsKeyBindings.fromPlatform()
+        assertFalse("the test keymap must provide a goto stroke", bindings.gotoCell.isEmpty())
+        val inputMap = panel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        for (stroke in bindings.gotoCell) {
+            assertEquals("$stroke must open the goto field", "xls-open-goto", inputMap.get(stroke))
+        }
+        val action = panel.actionMap[inputMap[bindings.gotoCell.first()]]
+        assertNotNull(action)
+        action!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "goto"))
+        assertTrue("the goto stroke must show the field", field.isVisible)
+        panel.dispose()
+    }
+
+    fun testGotoFieldDoesNotCloseWhileTheGridLosesFocusToIt() {
+        val panel = loadFormattingPanel("goto-focus.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        panel.openGotoForTests()
+        assertTrue("the field must open", field.isVisible)
+
+        // Opening the field moves the focus from the grid to the input: the grid gets a
+        // focusLost whose opposite component is inside the field, and that must not close it.
+        assertTrue("the grid must carry the goto focus listener", grid.focusListeners.isNotEmpty())
+        for (listener in grid.focusListeners) {
+            listener.focusLost(FocusEvent(grid, FocusEvent.FOCUS_LOST, false, field.inputField))
+        }
+        assertTrue("focus moving from the grid into the field must keep it open", field.isVisible)
+
+        // A focusLost without an opposite component leaves the field subtree as well.
+        for (listener in grid.focusListeners) {
+            listener.focusLost(FocusEvent(grid, FocusEvent.FOCUS_LOST, false, null))
+        }
+        assertFalse("focus lost to nowhere must close the field", field.isVisible)
+
+        // A click outside moves the focus from the input to the grid: the field closes.
+        panel.openGotoForTests()
+        assertTrue(field.isVisible)
+        assertTrue("the input must carry the goto focus listener", field.inputField.focusListeners.isNotEmpty())
+        for (listener in field.inputField.focusListeners) {
+            listener.focusLost(FocusEvent(field.inputField, FocusEvent.FOCUS_LOST, false, grid))
+        }
+        assertFalse("focus leaving the field must close it", field.isVisible)
+
+        // A move inside the field subtree (wrapper or child) keeps it open.
+        panel.openGotoForTests()
+        assertTrue(field.isVisible)
+        for (listener in field.inputField.focusListeners) {
+            listener.focusLost(FocusEvent(field.inputField, FocusEvent.FOCUS_LOST, false, field))
+        }
+        assertTrue("focus moving inside the field subtree must keep it open", field.isVisible)
+        panel.dispose()
+    }
+
+    fun testGotoFieldPrefillsTheActiveCellAddress() {
+        val panel = loadFormattingPanel("goto-prefill.xls")
+        val grid = panel.gridForTests()
+        grid.selectCell(4, 2)
+        panel.openGotoForTests()
+        val field = panel.gotoFieldForTests()
+        assertTrue(field.isVisible)
+        val expected = GotoCellParser.format(grid.sheet!!.name, 4, 2)
+        assertEquals(expected, field.text)
+        assertEquals(field.text, field.inputField.selectedText)
+        panel.dispose()
+    }
+
+    fun testGotoReopenKeepsTheTypedText() {
+        val panel = loadFormattingPanel("goto-reopen.xls")
+        val field = panel.gotoFieldForTests()
+        panel.openGotoForTests()
+        field.setText("[zzz]")
+        panel.openGotoForTests()
+        assertTrue(field.isVisible)
+        assertEquals("a reopen must not overwrite the typed text", "[zzz]", field.text)
+        panel.dispose()
+    }
+
+    fun testGotoSubmitMovesTheSelectionAndHidesTheField() {
+        val panel = loadFormattingPanel("goto-submit.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        val sheetIndex = grid.sheet!!.index
+        panel.openGotoForTests()
+        field.setText("D10")
+        assertTrue(panel.submitGotoForTests())
+        assertFalse("a valid address hides the field", field.isVisible)
+        assertEquals(9, grid.activeRow)
+        assertEquals(3, grid.activeCol)
+        assertEquals("the current sheet must not change", sheetIndex, grid.sheet!!.index)
+        assertTrue("the status line reports the target cell", panel.statusTextForTests().startsWith("D10"))
+        panel.dispose()
+    }
+
+    fun testGotoSubmitKeepsTheFieldOpenOnInvalidInput() {
+        val panel = loadFormattingPanel("goto-invalid.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        grid.selectCell(2, 1)
+        panel.openGotoForTests()
+
+        field.setText("[NoSuch]A1")
+        assertFalse("an unknown sheet is rejected", panel.submitGotoForTests())
+        assertTrue("invalid input keeps the field open", field.isVisible)
+        assertEquals(2, grid.activeRow)
+        assertEquals(1, grid.activeCol)
+
+        field.setText("тотальный мусор")
+        assertFalse("junk is rejected", panel.submitGotoForTests())
+        assertTrue(field.isVisible)
+        assertEquals(2, grid.activeRow)
+        assertEquals(1, grid.activeCol)
+        panel.dispose()
+    }
+
+    fun testGotoEscClosesWithoutMoving() {
+        val panel = loadFormattingPanel("goto-esc.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        grid.selectCell(3, 2)
+        panel.openGotoForTests()
+        field.setText("D10")
+        panel.closeGotoForTests()
+        assertFalse("Esc hides the field", field.isVisible)
+        assertEquals(3, grid.activeRow)
+        assertEquals(2, grid.activeCol)
+        panel.dispose()
+    }
+
+    fun testGotoJumpToAnotherSheetByNameAndNumber() {
+        val panel = loadFormattingPanel("goto-sheets.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+
+        panel.openGotoForTests()
+        field.setText("[пРиМеЧаНиЯ]A1")
+        assertTrue(panel.submitGotoForTests())
+        assertEquals("the sheet name is matched case-insensitively", 1, grid.sheet!!.index)
+        assertEquals(0, grid.activeRow)
+        assertEquals(0, grid.activeCol)
+
+        // The hidden third sheet still counts in the one-based numbering.
+        panel.openGotoForTests()
+        field.setText("[3]A1")
+        assertTrue(panel.submitGotoForTests())
+        assertEquals(2, grid.sheet!!.index)
+        assertEquals(0, grid.activeRow)
+        assertEquals(0, grid.activeCol)
+        panel.dispose()
+    }
+
+    fun testGotoClampsOutOfRangeAndKeepsSheetOnlyAsymmetry() {
+        val panel = loadFormattingPanel("goto-clamp.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        val sheet = grid.sheet!!
+
+        // The fixture gives every sheet the same 50x12 padded extent, so the sheet-only
+        // asymmetry (A1 only when the active cell does not fit a smaller sheet) stays covered by
+        // GotoCellParserTest; here only the clamp of explicit coordinates is exercised.
+        panel.openGotoForTests()
+        field.setText("ZZZ999999")
+        assertTrue(panel.submitGotoForTests())
+        assertEquals("an out-of-range row clamps to the last row", sheet.rowCount - 1, grid.activeRow)
+        assertEquals("an out-of-range column clamps to the last column", sheet.colCount - 1, grid.activeCol)
+        panel.dispose()
+    }
+
+    fun testGotoMergedTargetSelectsTheAnchor() {
+        val panel = loadFormattingPanel("goto-merged.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        panel.openGotoForTests()
+        // B11 lies inside the merged A11:C11 range of the formatting fixture.
+        field.setText("[Форматирование]B11")
+        assertTrue(panel.submitGotoForTests())
+        assertEquals("a merged target snaps to its anchor row", 10, grid.activeRow)
+        assertEquals("a merged target snaps to its anchor column", 0, grid.activeCol)
+        panel.dispose()
+    }
+
+    fun testGotoSubmitAcceptsBareMergedToken() {
+        val panel = loadFormattingPanel("goto-bare-token.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        val sheetIndex = grid.sheet!!.index
+        panel.openGotoForTests()
+        field.setText("C7")
+        assertTrue(panel.submitGotoForTests())
+        assertFalse("a valid address hides the field", field.isVisible)
+        assertEquals(6, grid.activeRow)
+        assertEquals(2, grid.activeCol)
+        assertEquals("the current sheet must not change", sheetIndex, grid.sheet!!.index)
+        panel.dispose()
+    }
+
+    fun testGotoSubmitResolvesWrongLayoutSheetName() {
+        val panel = loadFormattingPanel("goto-layout-sheet.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        panel.openGotoForTests()
+        // "ghbvtxfybz" is "Примечания" typed on the QWERTY layout for the Russian one.
+        field.setText("[ghbvtxfybz]A1")
+        assertTrue(panel.submitGotoForTests())
+        assertEquals("the swapped sheet name resolves to Примечания", 1, grid.sheet!!.index)
+        assertEquals(0, grid.activeRow)
+        assertEquals(0, grid.activeCol)
+        panel.dispose()
+    }
+
+    fun testGotoDisposedWithOpenFieldDoesNotThrow() {
+        val panel = loadFormattingPanel("goto-dispose.xls")
+        panel.openGotoForTests()
+        assertTrue(panel.gotoFieldForTests().isVisible)
+        panel.dispose()
+        assertFalse("dispose hides the open field", panel.gotoFieldForTests().isVisible)
+    }
+
+    fun testGotoShortcutDoesNotFireWhileACellIsBeingEdited() {
+        val panel = loadFormattingPanel("goto-edit-guard.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        assertFalse(field.isVisible)
+
+        // A distinct file name: the last viewed position is persisted per file path, and a
+        // re-used fixture name would leak the caret of a previous test into this load.
+        val bindings = XlsKeyBindings.fromPlatform()
+        val inputMap = panel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        val action = panel.actionMap[inputMap[bindings.gotoCell.first()]]
+        assertNotNull(action)
+
+        // The stroke is bound on the whole editor, so the isEditing guard must live in the action.
+        grid.beginEdit(grid.activeRow, grid.activeCol)
+        assertTrue("the cell editor must be open for the guard", grid.isEditing)
+        action!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "goto"))
+        assertFalse("the guarded shortcut must not open the field while a cell is edited", field.isVisible)
+
+        // open() carries the same guard on its own, so a direct call is refused too.
+        panel.openGotoForTests()
+        assertFalse("open() must refuse to open while a cell is edited", field.isVisible)
+
+        grid.cancelEdit()
+        assertFalse(grid.isEditing)
+        action!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "goto"))
+        assertTrue("after the edit is cancelled the field opens", field.isVisible)
+        panel.dispose()
+    }
+
+    fun testGotoFieldResetsOnReload() {
+        val file = myFixture.tempDirFixture.createFile("goto-reload.xls")
+        ApplicationManager.getApplication().runWriteAction {
+            file.setBinaryContent(createFormattingSample())
+        }
+        val panel = XlsEditorPanel(project, file)
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the workbook was not loaded" },
+            { panel.currentSessionForTests() != null },
+            10,
+            null,
+        )
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+
+        // (1, 1) exists in both the big fixture (every sheet is padded to at least 2x2) and the
+        // single-cell sheet the reload brings in, so the clamp of a smaller sheet cannot hide a
+        // selection regression. persist() stores it, and the reload restores the persisted view.
+        grid.selectCell(1, 1)
+        panel.persist()
+        panel.openGotoForTests()
+        assertTrue("the field must open", field.isVisible)
+
+        // A plain VFS write without the notifier, like a revert in the Local Changes window.
+        ApplicationManager.getApplication().runWriteAction {
+            file.setBinaryContent(simpleWorkbook("the rewritten workbook"))
+        }
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the viewer did not re-read the file" },
+            {
+                panel.currentSessionForTests()?.document?.sheets?.firstOrNull()?.cell(0, 0)?.text ==
+                    "the rewritten workbook"
+            },
+            30,
+            null,
+        )
+        assertFalse("the reload must hide the open field", field.isVisible)
+        assertEquals("the reload must restore the caret row", 1, grid.activeRow)
+        assertEquals("the reload must restore the caret column", 1, grid.activeCol)
+        panel.dispose()
+    }
+
+    // ------------------------------------------------- PR #2 acceptance tests (review fixes)
+
+    /**
+     * Major 1 (review fix): the find shortcut and [XlsEditorPanel.openSearch] must be ignored
+     * while the in-place cell editor is open - the bar stays hidden and the edit is neither
+     * committed nor cancelled. The panel action carries the guard from the start; open() alone
+     * must refuse too.
+     */
+    fun testSearchShortcutAndToolbarDoNotOpenTheBarWhileACellIsBeingEdited() {
+        val panel = loadFormattingPanel("search-edit-open-guard.xls")
+        val grid = panel.gridForTests()
+        val bar = panel.searchBarForTests()
+        assertFalse("the bar must start hidden", bar.isVisible)
+
+        val findStrokes = KeymapManager.getInstance().activeKeymap
+            .getShortcuts(IdeActions.ACTION_FIND)
+            .filterIsInstance<KeyboardShortcut>()
+            .map { it.firstKeyStroke }
+            .filter { (it.modifiers and (InputEvent.ALT_DOWN_MASK or InputEvent.ALT_GRAPH_DOWN_MASK)) == 0 }
+        assertFalse("the test keymap must bind Find", findStrokes.isEmpty())
+        val inputMap = panel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        val action = panel.actionMap[inputMap[findStrokes.first()]]
+        assertNotNull(action)
+
+        grid.beginEdit(grid.activeRow, grid.activeCol)
+        assertTrue("the cell editor must be open for the guard", grid.isEditing)
+
+        action!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "find"))
+        assertFalse("the find shortcut must not open the bar while a cell is edited", bar.isVisible)
+
+        panel.openSearchForTests()
+        assertFalse("open() must refuse to open the bar while a cell is edited", bar.isVisible)
+        assertTrue("the refused open must not close the cell editor", grid.isEditing)
+        assertFalse("the refused open must not commit the edit", panel.isModified)
+
+        grid.cancelEdit()
+        assertFalse(grid.isEditing)
+        action.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "find"))
+        assertTrue("after the edit is cancelled the find shortcut opens the bar", bar.isVisible)
+        panel.closeSearchForTests()
+        panel.dispose()
+    }
+
+    /**
+     * Major 1 (review fix): the ‹ › buttons, the toggles and a new query of the open search bar
+     * are ignored while the in-place cell editor is open - no navigation, no recompute and no
+     * selection move. Navigation resumes once the edit is cancelled.
+     */
+    fun testSearchBarButtonsAndTogglesDoNotFireWhileACellIsBeingEdited() {
+        val panel = loadFormattingPanel("search-edit-buttons-guard.xls")
+        val grid = panel.gridForTests()
+        val bar = panel.searchBarForTests()
+        panel.openSearchForTests()
+        bar.queryField.text = "Logitech"
+        assertEquals(3, panel.searchCountForTests())
+        assertEquals(0, panel.currentSearchForTests())
+        assertEquals("the search must land on the first match", 4, grid.activeRow)
+
+        grid.beginEdit(4, 0)
+        assertTrue("the cell editor must be open for the guard", grid.isEditing)
+
+        bar.nextButton.doClick()
+        assertEquals("find next must not move while a cell is being edited", 0, panel.currentSearchForTests())
+        assertEquals("find next must not move the selection", 4, grid.activeRow)
+
+        bar.prevButton.doClick()
+        assertEquals("find previous must not move while a cell is being edited", 0, panel.currentSearchForTests())
+        assertEquals(4, grid.activeRow)
+
+        bar.matchCase = true
+        assertEquals("the toggle must not restart the search", 3, panel.searchCountForTests())
+        bar.matchCase = false
+        assertEquals(3, panel.searchCountForTests())
+        bar.entireBook = true
+        assertEquals("the whole-book toggle must not restart the search", 3, panel.searchCountForTests())
+        bar.entireBook = false
+        assertEquals(3, panel.searchCountForTests())
+
+        bar.queryField.text = "товар"
+        assertEquals("a new query must not restart the search while a cell is edited", 3, panel.searchCountForTests())
+        assertTrue("the ignored query must keep the old marks", grid.searchMatches.isNotEmpty())
+        assertTrue("the ignored query must not close the cell editor", grid.isEditing)
+        assertEquals("the ignored query must not move the selection", 4, grid.activeRow)
+
+        grid.cancelEdit()
+        assertFalse(grid.isEditing)
+
+        bar.nextButton.doClick()
+        assertEquals("navigation works again after the edit is cancelled", 1, panel.currentSearchForTests())
+        assertEquals(5, grid.activeRow)
+
+        panel.closeSearchForTests()
+        panel.dispose()
+    }
+
+    /**
+     * The original PR #2 complaint: a user editing a cell clicks the "whole book" toggle and
+     * sees it switch on while the search keeps running in the old mode (stale marks and counter).
+     * A REAL click (doClick, not the programmatic setter) on either toggle while the in-place
+     * cell editor is open must be refused by the bar itself: both toggles keep isSelected, the
+     * search state and the marks stay from the old mode, the edit is neither committed nor
+     * cancelled, and the same clicks act normally again once the edit is cancelled.
+     */
+    fun testToggleClicksAreIgnoredWhileACellIsBeingEdited() {
+        val panel = loadFormattingPanel("search-edit-toggle-guard.xls")
+        val grid = panel.gridForTests()
+        val bar = panel.searchBarForTests()
+        panel.openSearchForTests()
+        bar.queryField.text = "Logitech"
+        assertEquals(3, panel.searchCountForTests())
+        assertEquals(0, panel.currentSearchForTests())
+        val marksBefore = grid.searchMatches.copyOf()
+        assertTrue("the first search must leave marks", marksBefore.isNotEmpty())
+
+        grid.beginEdit(4, 0)
+        assertTrue("the cell editor must be open for the guard", grid.isEditing)
+
+        // A real click reaches the toggle model, which swaps isSelected BEFORE the action
+        // fires: the refused guard has to swap it back inside the same EDT dispatch.
+        bar.scopeToggle.doClick()
+        bar.matchCaseToggle.doClick()
+
+        assertFalse("the refused scope click must leave the toggle as it was", bar.scopeToggle.isSelected)
+        assertFalse("the refused match-case click must leave the toggle as it was", bar.matchCaseToggle.isSelected)
+        assertEquals("the refused toggles must not restart the search", 3, panel.searchCountForTests())
+        assertEquals("the refused toggles must not move the current hit", 0, panel.currentSearchForTests())
+        assertEquals("the refused toggles must keep the old marks", marksBefore.toList(), grid.searchMatches.toList())
+        assertTrue("the refused toggles must not close the cell editor", grid.isEditing)
+        assertFalse("the refused toggles must not commit the edit", panel.isModified)
+        assertEquals("the refused toggles must not move the selection", 4, grid.activeRow)
+
+        grid.cancelEdit()
+        assertFalse(grid.isEditing)
+        assertFalse("cancelling the untouched edit must not modify the panel", panel.isModified)
+
+        // The same clicks act normally again. The query switches to one only the notes and the
+        // hidden sheet answer, so the whole-book mode has an observable effect.
+        bar.queryField.text = "лист"
+        assertEquals("the scoped search must not see the notes sheet", 0, panel.searchCountForTests())
+        bar.scopeToggle.doClick()
+        assertTrue("the scope click must work after the edit is cancelled", bar.scopeToggle.isSelected)
+        assertEquals("the whole-book search must find the notes and hidden sheet hits", 2, panel.searchCountForTests())
+        assertEquals("the jump must land on the first match of the notes sheet", 1, grid.sheet!!.index)
+
+        // Match case resumes the same way: the lowercase query only matches "MX Keys"
+        // case-insensitively, so the switch to the case-sensitive mode empties the result.
+        bar.queryField.text = "mx keys"
+        assertEquals(1, panel.searchCountForTests())
+        bar.matchCaseToggle.doClick()
+        assertTrue("the match-case click must work after the edit is cancelled", bar.matchCaseToggle.isSelected)
+        assertEquals("the case-sensitive search must drop the 'MX Keys' hit", 0, panel.searchCountForTests())
+        assertEquals(-1, panel.currentSearchForTests())
+
+        panel.closeSearchForTests()
+        panel.dispose()
+    }
+
+    /**
+     * Major 2 (review fix): switching to another sheet by a goto submit under an open scoped
+     * search must keep the goto target selected - the search re-points at the new sheet without
+     * a jump (the target wins over the first hit), so the selection is NOT yanked to (0,0).
+     */
+    fun testGotoToAnotherSheetKeepsTheTargetUnderAScopedSearch() {
+        val panel = loadFormattingPanel("goto-scoped-search.xls")
+        val grid = panel.gridForTests()
+        val bar = panel.searchBarForTests()
+        val field = panel.gotoFieldForTests()
+
+        panel.openSearchForTests()
+        bar.queryField.text = "пояснения"
+        assertEquals("the scoped search must not see the notes sheet", 0, panel.searchCountForTests())
+
+        panel.openGotoForTests()
+        field.setText("[Примечания]C5")
+        assertTrue(panel.submitGotoForTests())
+
+        assertEquals(1, grid.sheet!!.index)
+        assertEquals("the goto target must keep its row", 4, grid.activeRow)
+        assertEquals("the goto target must keep its column", 2, grid.activeCol)
+        assertEquals("the search must have re-run on the new sheet", 1, panel.searchCountForTests())
+        assertTrue("the marks must point at the new sheet", grid.searchMatches.isNotEmpty())
+        assertEquals(0, panel.currentSearchForTests())
+        panel.dispose()
+    }
+
+    /**
+     * Regression guard for Major 2: a whole-book search only re-points its marks on a sheet
+     * switch, so a goto to another sheet already keeps its target - the fix must not change it.
+     */
+    fun testGotoToAnotherSheetKeepsTheTargetUnderAWholeBookSearch() {
+        val panel = loadFormattingPanel("goto-wholebook-search.xls")
+        val grid = panel.gridForTests()
+        val bar = panel.searchBarForTests()
+        val field = panel.gotoFieldForTests()
+
+        panel.openSearchForTests()
+        bar.queryField.text = "пояснения"
+        bar.entireBook = true
+        assertEquals("the whole-book search finds the notes sheet", 1, panel.searchCountForTests())
+        assertEquals("the jump selects the notes sheet", 1, grid.sheet!!.index)
+        assertEquals(0, grid.activeRow)
+
+        panel.openGotoForTests()
+        field.setText("[Форматирование]C5")
+        assertTrue(panel.submitGotoForTests())
+
+        assertEquals(0, grid.sheet!!.index)
+        assertEquals("the goto target must keep its row", 4, grid.activeRow)
+        assertEquals("the goto target must keep its column", 2, grid.activeCol)
+        assertEquals("the whole-book result must survive the sheet switch", 1, panel.searchCountForTests())
+        panel.dispose()
+    }
+
+    /** Regression guard for Major 2: a plain tab switch still re-runs the scoped search and jumps. */
+    fun testTabSwitchStillJumpsToTheFirstMatchOfAScopedSearch() {
+        val panel = loadFormattingPanel("tab-switch-jump.xls")
+        val bar = panel.searchBarForTests()
+        val grid = panel.gridForTests()
+        panel.openSearchForTests()
+        bar.queryField.text = "товар"
+        assertEquals(1, panel.searchCountForTests())
+        assertEquals("typing jumps to the match on the shown sheet", 1, grid.activeRow)
+
+        panel.tabsForTests().onSelect?.invoke(1)
+        assertEquals("the scoped search finds nothing on the notes sheet", 0, panel.searchCountForTests())
+
+        panel.tabsForTests().onSelect?.invoke(0)
+        assertEquals("switching back re-runs the scoped search", 1, panel.searchCountForTests())
+        assertEquals("the jump to the first match must survive the tab switch", 1, grid.activeRow)
+        assertEquals(0, grid.sheet!!.index)
+        panel.dispose()
+    }
+
+    /**
+     * Minor 3 (review fix): the sheet navigation strokes stay bound to the sheet actions while
+     * the search and goto bindings come and go (installSearchKeys/installGotoKeys remove and
+     * re-put only their own strokes).
+     */
+    fun testSheetShortcutsUseTheSharedStrokesAndSurviveSearchAndGoto() {
+        val panel = loadFormattingPanel("sheet-strokes.xls")
+        val inputMap = panel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        val nextSheet = KeyStroke.getKeyStroke(KeyEvent.VK_PAGE_DOWN, InputEvent.CTRL_DOWN_MASK)
+        val previousSheet = KeyStroke.getKeyStroke(KeyEvent.VK_PAGE_UP, InputEvent.CTRL_DOWN_MASK)
+        assertEquals("Ctrl+PgDn must switch to the next sheet", "xls-next-sheet", inputMap.get(nextSheet))
+        assertEquals(
+            "Ctrl+PgUp must switch to the previous sheet",
+            "xls-previous-sheet",
+            inputMap.get(previousSheet),
+        )
+
+        panel.openSearchForTests()
+        panel.closeSearchForTests()
+        assertEquals("closing the search must keep the next-sheet shortcut", "xls-next-sheet", inputMap.get(nextSheet))
+        assertEquals(
+            "closing the search must keep the previous-sheet shortcut",
+            "xls-previous-sheet",
+            inputMap.get(previousSheet),
+        )
+
+        panel.openGotoForTests()
+        assertTrue("the goto field must open", panel.gotoFieldForTests().isVisible)
+        assertEquals("opening the goto field must keep the next-sheet shortcut", "xls-next-sheet", inputMap.get(nextSheet))
+        assertEquals(
+            "opening the goto field must keep the previous-sheet shortcut",
+            "xls-previous-sheet",
+            inputMap.get(previousSheet),
+        )
+        panel.dispose()
+    }
+
+    /**
+     * Minor 4 seam (review fix): a background search result that lands late must not move the
+     * selection while the in-place cell editor is open - the result, its marks and the counter
+     * are applied, but the jump is ignored (the edit is neither committed nor cancelled).
+     *
+     * In unit-test mode `queue()` runs the task - and applies its result - synchronously on the
+     * calling thread, so the search is triggered from a helper thread and the hook holds the
+     * scan until the cell editor is open; the result then lands while the edit is in progress,
+     * exactly like a late background completion in a real IDE.
+     */
+    fun testALateBackgroundResultDoesNotMoveTheSelectionWhileACellIsBeingEdited() {
+        val panel = loadFormattingPanel("search-bg-late-result.xls")
+        // Every search goes through the background path without a huge fixture.
+        panel.backgroundSearchThreshold = 1L
+        val grid = panel.gridForTests()
+        val bar = panel.searchBarForTests()
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        try {
+            panel.backgroundSearchStartedForTests = {
+                started.countDown()
+                assertTrue(
+                    "the test must release the blocked background search",
+                    release.await(30, TimeUnit.SECONDS),
+                )
+            }
+            val opener = Thread({ panel.openSearchForTests() }, "search-opener")
+            opener.isDaemon = true
+            opener.start()
+            assertTrue("the background search must start", started.await(30, TimeUnit.SECONDS))
+            assertEquals(
+                "the scan must stay blocked until the test releases it",
+                XlsViewerBundle.message("search.searching"),
+                bar.counterLabel.text,
+            )
+
+            grid.beginEdit(0, 1)
+            assertTrue("the cell editor must be open for the guard", grid.isEditing)
+            val rowWhileEditing = grid.activeRow
+            val colWhileEditing = grid.activeCol
+
+            // Let the blocked scan finish: the result lands while the editor is still open.
+            release.countDown()
+            val searching = XlsViewerBundle.message("search.searching")
+            PlatformTestUtil.waitWithEventsDispatching(
+                { "the late background result was not applied" },
+                { bar.counterLabel.text != searching && bar.counterLabel.text.isNotEmpty() },
+                30,
+                null,
+            )
+
+            assertTrue("the late result must not close the cell editor", grid.isEditing)
+            assertEquals("the late result must not move the selection", rowWhileEditing, grid.activeRow)
+            assertEquals("the late result must not move the selection", colWhileEditing, grid.activeCol)
+            assertEquals(
+                "the late result must still update the counter (the prefill matches its own cell)",
+                XlsViewerBundle.message("search.counter", 1, 1),
+                bar.counterLabel.text,
+            )
+            assertEquals("the late result must still be recorded", 1, panel.searchCountForTests())
+            assertFalse("the late result must still mark the hit", grid.searchMatches.isEmpty())
+        } finally {
+            panel.backgroundSearchStartedForTests = null
+            release.countDown() // never leave the opener thread blocked
+        }
+        grid.cancelEdit()
+        assertFalse(grid.isEditing)
+        panel.dispose()
+    }
+
+    /**
+     * Minor 4 (review fix): cancelling a running background search must clear the "Searching…"
+     * status - empty counter, disabled ‹ › navigation and no stored result - while the query
+     * text stays in the field and the next query runs and reports as usual.
+     *
+     * In unit-test mode the queued task runs to completion inside `queue()`, so the test hook
+     * cancels the indicator at the moment the task publishes it (before the scan starts) -
+     * exactly what the task's cancel button does - and the status the bar showed at that point
+     * is captured from the hook itself.
+     */
+    fun testCancellingTheBackgroundSearchClearsTheSearchingStatus() {
+        val panel = loadFormattingPanel("search-cancel-bg.xls")
+        // Every search goes through the background path without a huge fixture.
+        panel.backgroundSearchThreshold = 1L
+        val bar = panel.searchBarForTests()
+        val started = CountDownLatch(1)
+        val statusOnStart = AtomicReference<String>()
+        try {
+            panel.backgroundSearchStartedForTests = { progress ->
+                statusOnStart.set(bar.counterLabel.text)
+                started.countDown()
+                // Cancel like the task's cancel button does, before the scan starts.
+                progress.cancel()
+            }
+
+            panel.openSearchForTests()
+            assertTrue("the background search must start", started.await(30, TimeUnit.SECONDS))
+            assertEquals(
+                "the bar must show the searching status while the task runs",
+                XlsViewerBundle.message("search.searching"),
+                statusOnStart.get(),
+            )
+            val prefilled = panel.searchQueryForTests()
+
+            PlatformTestUtil.waitWithEventsDispatching(
+                { "the cancelled search did not clear the searching status" },
+                { bar.counterLabel.text.isEmpty() },
+                30,
+                null,
+            )
+
+            assertEquals("a cancelled search stores no result", -1, panel.searchCountForTests())
+            assertFalse("the cancel must disable the previous-match button", bar.prevButton.isEnabled)
+            assertFalse("the cancel must disable the next-match button", bar.nextButton.isEnabled)
+            assertEquals("the cancel must keep the query text", prefilled, panel.searchQueryForTests())
+        } finally {
+            panel.backgroundSearchStartedForTests = null
+        }
+
+        // A new query after the cancel runs and reports its own counter (hook already removed).
+        bar.queryField.text = "товар"
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the new background search did not finish" },
+            { panel.searchCountForTests() == 1 },
+            30,
+            null,
+        )
+        assertEquals(
+            "the new query must report its own counter",
+            XlsViewerBundle.message("search.counter", 1, 1),
+            bar.counterLabel.text,
+        )
+        panel.dispose()
+    }
+
+    private fun simpleWorkbook(text: String): ByteArray {
+        val workbook = HSSFWorkbook()
+        try {
+            workbook.createSheet("Data").createRow(0).createCell(0).setCellValue(text)
+            val buffer = ByteArrayOutputStream()
+            workbook.write(buffer)
+            return buffer.toByteArray()
+        } finally {
+            workbook.close()
+        }
     }
 
     private fun loadFormattingPanel(name: String): XlsEditorPanel {

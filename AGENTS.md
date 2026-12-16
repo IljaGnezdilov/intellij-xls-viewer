@@ -171,6 +171,120 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     a `BorderLayout` never shrinks a side, so the actions overlapped the sheet picker as soon as
     the editor got narrow. The layout keeps one row while everything fits (actions right-aligned)
     and moves the actions below the sheet group, wrapping them, otherwise.
+  - search exists in the workbook viewer only (`XlsEditorPanel`); the diff and merge grids have
+    no search (`onFind` is set only by the editor panel, and the `onFind` setter binds/unbinds
+    the `xls-find` stroke, so a grid without an owner leaves the find shortcut free instead of
+    swallowing it with an empty action). The search marks are additive:
+    `XlsGridComponent.searchMatches` defaults to an empty array and `currentSearchMatch` to
+    `null`, and `setSheet`/`updateSheet`/`updateCellValues` call `clearSearchMarks()`, so the
+    panel re-applies the marks of the shown sheet after every sheet switch and model update.
+    Matching uses `CellModel.text` (the displayed text), never the formula source; hidden rows
+    and columns are skipped, and the whole-book toggle (off by default, as is "match case") is
+    the only way hidden sheets are included. The current hit's outline is painted after the
+    bold active-cell outline, so the search outline stays visible when the current match is the
+    active cell. The bar (`XlsSearchBar`) lays itself out with
+    `XlsHeaderLayout(leftCount = 1, actionsRightAligned = false)` - the only left-aligned
+    consumer: the query field (`columns = 20`) on the left, then one compact action group pinned
+    to the left edge right behind it - the two flat toggles, the `‹`/`›` navigation buttons
+    (flat `XlsToolbarButton(square = true)` with the platform's
+    `AllIcons.Actions.PreviousOccurence`/`NextOccurence` icons, like the IDE find bar), the `m/N`
+    counter (`m/N+` only when hits remain past the limit) and the close button - with the empty
+    space staying on the right; when the editor gets narrow the group wraps below the field.
+    The counter is a plain `JBLabel` sized to its text only: an empty status collapses it to
+    zero width and the navigation buttons sit right next to each other (only the layout gap
+    remains) - never fix its preferred width/height. `Up` / `Down` in the query field move to
+    the previous/next match (like `Shift+Enter` / `Enter`). The editor/diff/merge headers keep
+    the default right-aligned `XlsHeaderLayout`.
+  - "Go to cell" exists in the workbook viewer only, like search: its `GotoCellController` is
+    created by `XlsEditorPanel` alone and the grid binds no goto stroke (`GridKeyBindingsTest`
+    pins that), so the diff and merge views leave the shortcut free. The field (`XlsGotoField`)
+    is an overlay child of the `EditorChrome` grid card, registered outside `BorderLayout`
+    (`addImpl`) and placed by `doLayout` centered horizontally over the viewport, `8 * scale`
+    above the viewport's bottom edge; the grid is never squeezed, and the card overrides
+    `isOptimizedDrawingEnabled() = false` so a lightweight overlay over the `scrollPane`
+    repaints when the grid scrolls underneath. Opening prefills the canonical address
+    (`GotoCellParser.format`, e.g. `[Sheet]B5`) with the whole text selected; opening
+    again while the field is visible only returns focus and the selection and keeps the typed
+    text. `Enter` parses the address: a valid target hides the field, switches the sheet
+    through `onSelectSheet` (or calls `grid.selectCell` on the shown one) and returns focus to
+    the grid; invalid input keeps the field open and focused and leaves the selection alone.
+    A switch through `onSelectSheet` is the panel's goto wiring: it calls `sheets.selectSheet(...,
+    notifySearch = false)` and then `search.onShownSheetChanged(keepSelection = true)`, so an
+    open scoped search re-points its marks at the new sheet without jumping off the target (see
+    the search pitfalls). `Esc` and a focus loss close the field, and `close()` hides it before
+    `requestFocusInWindow`; the focus listener closes only when the focus leaves the field's
+    subtree (`SwingUtilities.isDescendingFrom(oppositeComponent, gotoField)`), because opening
+    the field moves focus from the grid to the field and that grid `focusLost` must not close
+    it. `reset()` hides the field without touching focus and is called by `LoadController.load()`
+    next to `search.reset()`, because the prefilled address belongs to the old document;
+    `dispose()` clears the callbacks, removes the grid and field focus listeners and unbinds
+    the strokes. The shortcut comes from the keymap action id `GotoLine`
+    (`XlsKeyBindings.ACTION_GOTO_LINE`, a string: `IdeActions` has no such constant - read
+    through the public `KeymapManager.getShortcuts`), falls back to `menuMask+G` (`Ctrl+G` on
+    Windows and Linux, `⌘G` on macOS; the stock macOS keymap binds `⌘L`) and is filtered
+    against every grid stroke, the find family and the panel's sheet navigation strokes
+    (`occupiedGoto` effectively covers `occupiedFind + findNext + findPrevious` plus the sheet
+    strokes, which reach it through the `reserved` collection inside `occupied`; here
+    `XlsKeyBindings.sheetStrokes` is `Ctrl+PgDn`/`Ctrl+PgUp`, the same constants
+    `installSheetShortcuts` binds); a collision with any of them drops the derived stroke - the
+    filter lives in the `reserved` parameter of `XlsKeyBindings.forMenuMask` (default
+    `sheetStrokes`), so find, find next/previous and goto cell all stay off the sheet strokes.
+    Alt-based and two-stroke bindings are dropped. Unlike the search
+    next/previous strokes it is installed on the panel
+    (`WHEN_ANCESTOR_OF_FOCUSED_COMPONENT`) always - the whole editor, not only while a bar is
+    visible - re-read on grid and field focus gains, and guarded by `!grid.isEditing`. It is
+    navigation only: nothing is written to the workbook or the edit session, so it works in
+    read-only views too.
+  - the "go to cell" grammar (`GotoCellParser`, input trimmed first; single square brackets
+    only, never doubled): an optional leading sheet block `[sheet]` followed by an optional
+    bare coordinate token. The block is the only place brackets may appear and is ALWAYS a
+    sheet selector - there is no coordinate fallback for an unresolved block. The block spans
+    from the leading `[` to the LAST `]` of the input; its content is everything between
+    (trimmed, except a quoted name kept verbatim). In the wrong layout `ъ` is typed as `]`,
+    so the sheet `съесть` is entered as `[c]tcnm]` and still resolves; an empty or
+    whitespace-only block (`[]`, `[ ]`) is an error. Content is interpreted as follows:
+    content quoted with `"` on both sides (at least two
+    characters) is always a sheet name, one pair of quotes is stripped and the inner text is
+    taken verbatim (a numeric sheet name is addressed only this way, `["6"]`; an empty inner
+    text is an error); content of ASCII digits only is a one-based sheet position in document
+    order (hidden sheets included; `0` and positions outside 1..N are parse errors - a numeric
+    block is always a sheet, never a row or a column); any other content is a sheet name
+    matched case-insensitively (Cyrillic included). After the block
+    only an optional bare token is allowed (spaces around the block, around its content and
+    before the token are trimmed); a second block, a mixed form and a token with spaces inside
+    are parse errors: `[House]C7` and `[House]7` work, while `[House][B]`, `[A][5]`, `[B][5]`,
+    `[B][8]`, `[Данные][7]`, `[NoSuch]`, `[NoSuch]A1`, `B[8]`, `B8[5]` and `[[...]]` are
+    errors; `[B]` is the sheet named `B` (an unresolved block when no such sheet exists - a
+    parse error, not a column). A bare token is ASCII letters only (a column, the row is
+    inherited), ASCII digits only (a row, the column is inherited), or letters immediately
+    followed by digits (`B8`, `AB12`, letters case-insensitive); no brackets and no spaces
+    inside, any other character is an error; non-ASCII letters take part only through the
+    layout swap (`С5` -> `C5`, `й` -> `q`). Numbers saturate at `NUMBER_CAP` (10 000 000) so
+    long inputs never overflow `Int` and still clamp; an explicit row of `0` is a parse error,
+    not a clamp. Layout fallback (ЙЦУКЕН vs QWERTY): the literal reading is always tried
+    first; sheet names (quoted content after unquoting) and column letters are checked once
+    more after replacing characters by their counterpart on the other layout: the 26 letter
+    pairs `q/й` .. `m/ь` are bidirectional, preserve the case of the input (unpaired
+    characters and digits stay unchanged) and apply to sheet names and to column letters /
+    bare tokens; the 14 sign-key pairs (7 keys whose case is fixed by shift - no shift is the
+    lower-case Cyrillic letter, shift the upper-case one: `` ` `` -> `ё`, `~` -> `Ё`,
+    `[` -> `х`, `{` -> `Х`, `]` -> `ъ`, `}` -> `Ъ`, `;` -> `ж`, `:` -> `Ж`, `'` -> `э`,
+    `"` -> `Э`, `,` -> `б`, `<` -> `Б`, `.` -> `ю`, `>` -> `Ю`) are bidirectional and apply
+    to sheet names only - including a quoted name after unquoting - never to column letters
+    or bare tokens. Quote syntax wins over the swap: the outer quotes are stripped before the
+    swap, so inside an unquoted name `"` is an ordinary character (swapped to `Э`, and `Э`
+    back to `"`). A literal match (case-insensitive) always wins over a swapped one. A missing
+    column or row inherits the active cell's coordinate; with at least one coordinate
+    expression (explicit or inherited) the result is clamped to the target sheet, including
+    an inherited coordinate on a smaller sheet. A sheet-only query (a resolved sheet block
+    without a coordinate expression) is deliberately different: it keeps the active cell when
+    it fits the target sheet and otherwise falls back to A1, never clamping to the last cell.
+    An unknown or out-of-range sheet, an unresolved block, malformed syntax and empty input
+    yield `null` (stay put). Merged regions are resolved by the grid (the parser returns raw
+    coordinates; the anchor is the grid's job). `format` emits the canonical `[Name]B5`
+    (one sheet block plus the merged coordinate, no spaces) and quotes the name when it is
+    all ASCII digits, has leading/trailing whitespace or already starts and ends with a quote
+    (`["6"]B5`).
   - the sheet strip (`XlsSheetTabs`) puts the `+` tab *after the last sheet* (it scrolls with
     the tabs) and draws it flat: `ActionButton.hoverBackground` on hover, the accent color for
     the glyph. Double-click starts an inline `JTextField` over the tab (Enter commits, Esc
@@ -253,23 +367,79 @@ edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands and in
          TsvCodec              quoted TSV: plain-text clipboard flavor for Excel/LibreOffice
 ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsGridComponent      owner-drawn virtualized grid (merges, freeze, borders,
-                               diff tint/outlines, filler hatching, selection, cell editor)
+                               diff tint/outlines, search tints, filler hatching, selection,
+                               cell editor)
          XlsClipboard          clipboard flavors: rich block, HTML table (CF_HTML), TSV text
          XlsHeaders            row/column headers, marker dots, tab colors
          XlsSheetTabs          sheet tabs with dots, inline rename and the trailing "+" tab
          XlsNavPad             hand-drawn 2x2 navigation pad
          XlsToolbarButton      flat header button with hover/pressed feedback
+         XlsToggleButton       flat toggle button with a selected state (search filters)
          XlsHeaderLayout       one-row header that wraps actions on narrow editors
-         XlsKeyBindings        undo/redo/copy/paste strokes from the IDE keymap (plus
-                               Shift/Alt paste variants), macOS-aware
-         XlsTheme              IDE-theme colors, "Excel colors", diff colors
-editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorPanel, XlsEditorState
+         XlsKeyBindings        undo/redo/copy/paste/find, find next/previous and goto cell
+                               strokes from the IDE keymap (plus Shift/Alt paste variants),
+                               macOS-aware; goto uses the string id `GotoLine`, fallback
+                               `menuMask+G`; the sheet navigation strokes (`sheetStrokes`,
+                               `Ctrl+PgDn`/`Ctrl+PgUp`) are reserved by default (`reserved`
+                               in `forMenuMask`) and dropped from every derived binding
+         XlsTheme              IDE-theme colors, "Excel colors", diff colors, search colors
+editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorState
+         XlsEditorPanel         thin coordinator: callback wiring, refresh/status/action updates,
+                                dispose order, delegating to the zone controllers below (the
+                                *ForTests hooks stay on the panel; external API is unchanged)
          XlsFileStatusProvider  modified file status for the tab and the project view (no writing)
+         XlsSearchBar           query bar under the editor toolbar on XlsHeaderLayout: query
+                                field, scope and match-case toggles, text-sized counter, platform
+                                PreviousOccurence/NextOccurence navigation buttons,
+                                Esc/Enter/Shift+Enter and Up/Down; wraps actions below the field
+                                when narrow
+         XlsGotoField           "go to cell" overlay field: JBTextField (`columns = 20`), Enter
+                                submits, Esc cancels, setText/focusField select all, tooltip
+                                and accessible name from `goto.tooltip`
          XlsSaveAllAction      Save All wrapper: saves workbooks, then delegates to the platform
          XlsClosePolicy        applies Settings | Tools | XLS Viewer on a tab or project close
          XlsClosePrompt        applies the same policy to closes that skip the pre-close check
          XlsEditorLifecycle    pre-close check and project-close veto
          WorkbookEditors       workbook editors of one file across every open project
+editor/state/   EditorPanelState    shared document state: document/editSession/loadedStamp,
+                                    readOnly and size-limit flags, saving/busy, external-write
+                                    flags, disposed, locale, isModified, editableNow()
+editor/ui/      EditorChrome        Swing chrome: grid, headers, tabs, sheet picker, toolbar,
+                                    cards, search bar, goto field overlay, status, zoom;
+                                    theme/settings apply, combo guard and SheetItem (contains no
+                                    document logic)
+editor/search/  SearchController    search state, bar callbacks, synchronous and background scan,
+                                    highlights, navigation, find/Esc and find next/previous
+                                    bindings; in-place editor guards and background cancel
+                                    cleanup (`ActiveSearch`, generation checks)
+editor/goto/    GotoCellParser      "go to cell" address parser and formatter: `[sheet]B5`
+                                    grammar where the sheet block is the only bracket form
+                                    and always selects the sheet (one-based number or
+                                    case-insensitive name, unresolved = parse error; the
+                                    block spans to the last `]` of the input, names typed
+                                    in the wrong layout keep their `ъ`-as-`]` harmless),
+                                    followed by an optional bare coordinate token; partial
+                                    input inherits the active coordinate, clamp, sheet-only
+                                    asymmetry, row 0 is an error, ЙЦУКЕН / QWERTY layout
+                                    fallback for sheet names (26 letter + 14 sign-key pairs,
+                                    sign case fixed by shift; literals first) and column
+                                    letters (letters only)
+                GotoCellController  overlay field callbacks, parse-and-navigate submit, `GotoLine`
+                                    binding on the whole editor, focus-loss close, reset/dispose
+editor/edit/    EditController      cell commit, clear contents/formatting, paste (clipboard/HTML),
+                                    undo/redo, structural render, discardChanges
+editor/sheets/  SheetController     sheet selection and tab/picker sync, add/rename/delete sheet,
+                                    zoom, persist/capture/restore state, applyLoadedView;
+                                    selectSheet(..., notifySearch) can skip the search hook
+                                    (the goto path re-points the search itself, no jump)
+editor/load/    LoadController      load in a background task, parse, stale-cache check and
+                                    "Try to repair", LFS errors, onDocumentLoaded spare tail;
+                                    resets search and the goto field on every load
+editor/save/    SaveController      requestSave/saveBlocking, rewrite confirm, writability and
+                                    external-change checks, writeBytes (origin = panel), write
+                                    listener and file watcher, reload, applyPendingExternalWrite
+editor/menu/    ContextMenus        context menus for cells, rows, columns and sheet tabs (no
+                                    own state)
 diff/    XlsDiffTool, XlsDiffToolRegistrar, XlsDiffViewer, XlsDiffPanel
          SheetDiffer           sheet pairing by name/position/similarity, row/column alignment,
                                patience diff
@@ -296,6 +466,10 @@ merge/   MergeEngine           three-way cell merge against a common base (two-w
          XlsMergeAction        `Tools | Merge Workbooks…`, the standalone entry point
          XlsMergeFilesDialog   ours/base/theirs file picker with inline validation
          XlsMergeResultDialog  dialog host for the panel (Close only; Apply is the panel's)
+search/  WorkbookSearch         substring search over the displayed cell text: formatted numbers
+                                and dates, booleans, cached formula results; hidden rows/columns
+                                skipped, hidden sheets only in whole-book mode; MAX_MATCHES = 100 000,
+                                BACKGROUND_CELL_THRESHOLD = 250 000
 XlsViewerSettings, XlsViewerConfigurable (Settings | Tools | XLS Viewer), XlsViewerBundle (messages + _ru bundle)
 ```
 
@@ -428,7 +602,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 452 tests, 130 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 603 tests, 130 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
@@ -451,11 +625,83 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   fallback); `EditSessionTest` covers cross-workbook paste, values-only, formatting-only and HTML
   paste, and `XlsEditorPanelTest` the whole paste -> save -> re-parse path, HTML paste from another
   application (including the real LibreOffice clipboard fixture in `src/test/resources/clipboard`)
-  and the system-clipboard fallback. Merge tests: `MergeEngineTest` (the cell rules, sheet and
-  line alignment, inserted/dropped sheets, structural conflicts, the base index of every sheet
-  kind), `MergeWriterTest` (journal plan and render in both containers, values and number formats
-  from theirs, formatting kept from ours), `MergeSidesTest` (the result preview model, the
-  source-pane models of `buildSide` and the conflict anchors), `XlsMergeApplyTest` (loading,
+  and the system-clipboard fallback. Search tests: `WorkbookSearchTest` (displayed text of
+  numbers, dates, booleans and formula results, the case flag for Latin and Cyrillic, hidden
+  rows/columns and hidden sheets, the match limit and truncation, a result that fills the limit
+  exactly, a non-positive limit, cancellation and `estimatedCells`), `XlsSearchBarTest`
+  (callbacks, the programmatic query guard, the status states, Enter/Shift+Enter/Esc, Up/Down in
+  the query field, the status text being visible and the counter shrinking to its text width, the
+  platform occurrence icons, the buttons, `doClick` toggles, `canToggle` refusing a click in
+  both directions (state kept, `onChanged` silent, programmatic setters unguarded) and the narrow
+  layout with the actions wrapped below the field),
+  `GridSearchMarkTest` (hit tints, the active outline, the search outline kept when the hit is
+  the active cell, the plain-frame guarantee and cleanup on setSheet/updateSheet/updateCellValues),
+  `XlsToggleButtonTest` (standard icon slots, `doClick` state swap, selected background, square
+  size), the expanded `XlsKeyBindingsTest` and `GridKeyBindingsTest` (the find stroke from the
+  active keymap, collisions, the find stroke appearing with `onFind` and disappearing with null,
+  the in-place editor guard, find next/previous falling back to F3/Shift+F3, a rebound
+  next/previous shortcut, Alt/two-stroke and colliding next/previous strokes, the sheet
+  navigation strokes being dropped from every derived binding (find, find next/previous, goto)
+  and the shared stroke constants matching the panel shortcuts, the grid leaving F3
+  free), and `XlsEditorPanelTest` covers the search button and shortcut, the match-case toggle,
+  whole-book navigation across hidden sheets, close, external-write reset, edit recompute without
+  moving the selection, the recompute keeping the current match when an earlier one disappears, a
+  new query cancelling the background search and its stale results, next/previous keys being bound
+  only while the bar is open (and navigating through the actions), the next/previous keys not
+  firing while the in-place cell editor is open, the search shortcut, toolbar and bar controls
+  (buttons, programmatic toggles, a new query) being ignored while a cell is being edited, a
+  real click on either toggle being refused by the bar while a cell is edited (both keep
+  `isSelected`, the marks and the counter stay from the old mode, the edit stays open and
+  uncommitted) and working again after `cancelEdit()`, a late background
+  result not moving the selection while a cell is being edited, cancelling a background search
+  clearing the "Searching…" status (empty counter, disabled navigation, no stored result, query
+  text kept, the next query reporting normally), the sheet navigation shortcuts using the shared
+  strokes and surviving search and goto, a goto to another sheet keeping its target under a
+  scoped search and under a whole-book search, a plain tab switch still jumping to the first
+  match of a scoped search, and dispose. Go to cell tests:
+  `GotoCellParserTest` (bare row/column and merged tokens (`5`, `C`, `B8`, `AB12`) and
+  case-insensitive column letters, sheet block combined with bare tokens (`C`, `7`, `B8`),
+  inherited column/row, sheet names matched case-insensitively including Cyrillic, one-based
+  sheet numbers with hidden sheets, a lone numeric block as a sheet and out-of-range, empty or
+  quoted-empty blocks as parse errors, quoted names taken literally, unknown/out-of-range
+  sheets, legacy bracketed coordinate forms rejected (`[A][5]`, `[B][5]`, `[B][8]`, `[B]`, `[C]`,
+  `[Данные][7]`, `[NoSuch]`, `B[8]`), a sheet named like a column letter winning over the
+  coordinate reading (`[B]5` selects a sheet named `B`, an unresolved `[B]` is null), mixed
+  coordinate forms and spaces inside a bare token rejected, clamping of oversized rows,
+  columns and huge numbers, an inherited coordinate clamped on a smaller sheet, row 0 as a
+  parse error, the sheet-only same-cell-or-A1 asymmetry, malformed input, doubled square
+  brackets rejected, whitespace around blocks, the layout fallback for sheet names and column
+  letters with a literal match winning over the swapped one, the 26 letter pairs and the 14
+  sign-key pairs in both directions and shifts (including signs mixed with letters, `[<.l;tn]`
+  for the sheet `Бюджет`), quotes stripped before the sign swap and signs never acting as a
+  column or bare token, a wrong-layout name containing `ъ` resolving as the whole block
+  (sheet `съесть` via `[c]tcnm]`, with a token `[c]tcnm]B5` and a quoted `["c]tcnm"]`),
+  the block ending at the last bracket (with sheets `c` and `съесть`, `[c]` selects `c` and
+  `[c]tcnm]` selects `съесть`), and unresolvable content with stray brackets (`[zz]qq]`) or
+  trailing brackets after an empty block (`[]x]`) returning null, and the canonical
+  `[Name]B5` format round-trip with quoting),
+  `XlsGotoFieldTest` (Enter/Esc callbacks, whole-text selection, the bundle tooltip and
+  accessible name), the goto cases of
+  `XlsKeyBindingsTest` (fallback `Ctrl+G`/`⌘G`, a rebound shortcut, Alt/two-stroke fallback,
+  collisions with copy/find) and `GridKeyBindingsTest` (the grid leaves the goto strokes free),
+  and `XlsEditorPanelTest` (the shortcut bound on the whole editor, the focus regression of
+  grid -> field versus leaving the field, prefill with full selection, reopen keeping the
+  typed text, submit (`D10`), a bare merged token (`C7`), a jump by sheet name (including a
+  mixed-case Cyrillic name `[пРиМеЧаНиЯ]A1` and a name typed in the wrong layout,
+  `[ghbvtxfybz]A1`) and by hidden sheet number (`[3]A1`), invalid input (`[NoSuch]A1`, junk)
+  keeping the field and the selection, Esc, clamping (`ZZZ999999`), a merged target selecting
+  its anchor (`[Форматирование]B11`), a goto to another sheet keeping its target under an open
+  scoped search, the
+  in-place editor guard (the shortcut and `open()` do not open the field while a cell is being
+  edited and open it after the edit is cancelled), the field being reset by a document reload
+  (a write made outside the IDE), dispose with the field open; the sheet-only asymmetry is
+  covered by `GotoCellParserTest` because the fixture gives every sheet the same padded
+  extent). Merge tests:
+  `MergeEngineTest` (the cell rules, sheet and line alignment, inserted/dropped sheets,
+  structural conflicts, the base index of every sheet kind), `MergeWriterTest` (journal plan and
+  render in both containers, values and number formats from theirs, formatting kept from
+  ours), `MergeSidesTest` (the result preview model, the source-pane models of `buildSide` and
+  the conflict anchors), `XlsMergeApplyTest` (loading,
   per-cell and bulk resolution, conflict navigation, the source panes with their synchronous
   selection and scroll - including a two-way merge, the recursion guard and the bottom-right corner
   of a 313-row sheet in every pane - the narrow layout and every Apply guard), `XlsMergeToolTest`
@@ -469,11 +715,12 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
   `diff-empty-shown`, `sheet-tabs`, `spare-tail`, `toolbar-states`, `merge`, `merge-resolved`,
-  `merge-three-way`, `merge-marketplace`, `paste-cross-workbook`). These are generated offscreen
-  and are the fastest way to check visuals without launching the IDE. `merge-three-way` is the
-  whole merge panel - the three sources above the result, placeholders and conflict tints included -
-  while `merge` and `merge-resolved` render the result grid alone. `merge-marketplace` is the same
-  panel on a styled sales-report fixture at 1600×800, the shot the README and the Marketplace use.
+  `merge-three-way`, `merge-marketplace`, `search-highlight`, `paste-cross-workbook`). These are
+  generated offscreen and are the fastest way to check visuals without launching the IDE.
+  `merge-three-way` is the whole merge panel - the three sources above the result, placeholders and
+  conflict tints included - while `merge` and `merge-resolved` render the result grid alone.
+  `merge-marketplace` is the same panel on a styled sales-report fixture at 1600×800, the shot
+  the README and the Marketplace use.
 - Public screenshots for the README are `docs/viewer.png`, `docs/diff.png` and `docs/merge.png`
   and are tracked. `docs/marketplace/` (raw shots and normalized 1600×800 Marketplace images) is
   gitignored and lives only locally.
@@ -597,6 +844,101 @@ Only when explicitly asked to release:
     from the result pane's active cell (the sources feed it through the sync), and
     `XlsMergePanel.dispose` has to remove the per-pane viewport listeners it registered -
     `MergePane.dispose` only drops the header sync listener.
+- Search pitfalls:
+  - never fix `preferredSize` on an empty `JBLabel`: a `JLabel` with an empty text has a
+    `preferredSize` of (0,0), so freezing `Dimension(scale(...), preferredSize.height)` keeps the
+    height at 0 and makes every later status ("1 of N", "Not found", "Searching…") invisible
+    while still reserving the width (a real defect in the search counter, fixed 2026-12);
+  - `search.WorkbookSearch` is pure and runs on any thread: it matches `CellModel.text`, skips
+    sparse rows (`rows[r] == null`) and hidden rows/columns without touching the lazy merge
+    indexes of `SheetModel`, so a background scan cannot initialize a cache under another
+    thread. Never call anything that initializes `SheetModel` lazily from the scan;
+  - areas up to `WorkbookSearch.BACKGROUND_CELL_THRESHOLD` (250 000 estimated cells) are
+    scanned synchronously on the calling thread; larger areas run in a `Task.Backgroundable`
+    with progress and cancel (`XlsEditorPanel.backgroundSearchThreshold` is an internal test
+    hook that defaults to the constant). Every new query, document replacement, close and
+    dispose bumps the volatile `searchGeneration` and cancels the old indicator; the background
+    task checks the generation before it starts scanning, while scanning (`isCanceled`), in
+    `onSuccess` and in `onThrowable`, so a stale result is never applied. The registered task is
+    an immutable `ActiveSearch(generation, indicator)` (volatile `activeSearch`): `run` records
+    it and re-checks the generation right after, so a cancel or a newer query that raced with
+    the registration cancels the indicator and returns; `clearActive(generation)` drops the
+    entry only when it is still that task's. Cancelling a running search (the task's Cancel
+    button, dispose) reaches `clearSearch()` through `onCancel`, `onSuccess` with
+    `result == null` and `onThrowable(ProcessCanceledException)` - when the generation still
+    matches - so the counter is empty, navigation is off, the marks are dropped and the query
+    text stays in the field. A non-cancellation failure in the background task resets the status
+    the same way: `onThrowable` logs with `LOG.warn` and then calls `clearSearch()`
+    unconditionally, so the bar is never left on "Searching…". No test pins that branch on
+    purpose - `WorkbookSearch` is pure and does not throw, the branch is defense-in-depth and
+    no seam was added for it. A new query supersedes the old task through the generation check
+    itself and manages its own status. `backgroundSearchStartedForTests`
+    (`((ProgressIndicator) -> Unit)?`, volatile in `SearchController`, delegated by
+    `XlsEditorPanel.backgroundSearchStartedForTests`) runs on the background thread right after
+    the indicator is registered and before the scan, so a test can cancel deterministically.
+    In unit-test mode `Task.Backgroundable.queue()` runs the task synchronously on the calling
+    thread (in the real IDE it is asynchronous), so the latch-based tests block inside the hook
+    and rely on that real-background shape. `MAX_MATCHES = 100 000`
+    is a hard cap: `SearchResult.truncated` is set only when one more match exists past the
+    limit, so a result that fills the limit exactly is complete (`m/N`, not `m/N+`); a
+    `limit <= 0` returns the shared empty result;
+  - the find shortcut is `XlsKeyBindings.fromPlatform().find`: `IdeActions.ACTION_FIND` from the
+    active keymap, fallback `Ctrl+F`/`⌘F`, filtered against undo/redo/copy/paste strokes, the
+    sheet navigation strokes (`Ctrl+PgDn`/`Ctrl+PgUp`) and Alt/two-stroke bindings. It is bound
+    on the panel (`WHEN_ANCESTOR_OF_FOCUSED_COMPONENT`) and
+    re-installed when the grid gains focus (the active keymap can change while the editor is
+    open), and lazily on the grid: the `onFind` setter binds/unbinds `xls-find` (ignored while
+    the in-place cell editor is open), so the diff and merge grids, where `onFind` stays null,
+    leave the stroke unbound instead of swallowing it. Never hardcode `CTRL_DOWN_MASK` for it;
+  - find next/previous are `XlsKeyBindings.fromPlatform().findNext` / `.findPrevious`:
+    `IdeActions.ACTION_FIND_NEXT` / `ACTION_FIND_PREVIOUS` from the active keymap, falling back
+    to `F3` / `Shift+F3` regardless of the platform menu modifier (the fallback is the same on
+    Windows, Linux and macOS), filtered against undo/redo/copy/paste/find strokes, the sheet
+    navigation strokes (`Ctrl+PgDn`/`Ctrl+PgUp`) and Alt-based
+    or two-stroke bindings, and `findPrevious` also drops the `findNext` stroke (a collision
+    check, `occupiedFind` in `XlsKeyBindings`). `SearchController.installSearchKeys()` binds
+    them on the panel's `WHEN_ANCESTOR_OF_FOCUSED_COMPONENT` input map (actions
+    `xls-search-next` / `xls-search-previous`, which call `navigateSearch(1)` / `(-1)` with no
+    guard of their own - the `!chrome.grid.isEditing` guard lives in `navigateSearch` alone)
+    **only while `chrome.searchBar.isVisible`** - the
+    strokes are installed in `open()` and dropped by `reset()` (called by `close()`), and
+    re-installed when the grid or the query field gains focus, so a keymap change applies and a
+    plain workbook view never steals `F3` from the platform. The focus listeners are removed in
+    `dispose()`. In the query field `Up` / `Down` map to previous/next (see `XlsSearchBar`).
+    The diff and merge views create no `SearchController` at all, so they have no search keys
+    either;
+  - every search entry point ignores the action while the in-place cell editor is open, and the
+    edit is neither committed nor cancelled: `open()` (the find shortcut, the toolbar button
+    and `xls-open-search`), `onSearchInputChanged()` (typing a query in the field) and
+    `navigateSearch()` (find next/previous keys, the `‹`/`›` buttons). The two toggles are
+    guarded one level earlier, in the bar: a user click checks `XlsSearchBar.canToggle`
+    (`SearchController` sets it to `{ !chrome.grid.isEditing }`), and a refused click puts
+    `isSelected` back inside the same EDT dispatch without calling `onChanged` (no flicker,
+    the toggle never flips while the search keeps the old mode); the programmatic
+    `matchCase`/`entireBook` setters are not guarded. The controller guard in
+    `onSearchInputChanged()` stays the second level and also covers typing in the query field.
+    `jumpToMatch()` carries the same guard as an invariant, so a late background result is
+    recorded - marks, counter and current hit are updated - without moving the selection or
+    switching the sheet while a cell is being edited;
+  - editing a cell, paste, undo/redo, a structural render or a save re-runs the search with
+    `jump = false`, so the selection does not move; the previous match key is taken from the old
+    result before it is replaced, so a recompute whose earlier match disappeared keeps the
+    selection on the same hit instead of jumping to whatever sits at the old index. A sheet
+    switch goes through `SheetController.selectSheet(..., notifySearch = true): Boolean`, which
+    calls the search hook (`search.onShownSheetChanged()`): a whole-book search re-applies its
+    marks, a scoped one re-runs on the new sheet and jumps to its first hit. The return value is
+    true only when the sheet was really shown (false on the early exits: a pending cell edit
+    that could not be committed, no document, no such sheet). `searchJumping` keeps the sheet
+    hook from re-running the search on the way into a search jump. The goto path is the other
+    case: the panel's goto wiring calls `selectSheet(..., notifySearch = false)` and then
+    `search.onShownSheetChanged(keepSelection = true)`, so a scoped search re-runs with
+    `jump = false` - highlights and counter update while the goto target stays selected (no
+    matches leaves the selection alone as well). `load()` (reload, external write) and
+    `dispose()` call `resetSearch()`, which hides the bar and drops the marks;
+  - search is not added to the diff or merge views and is not configurable: no regex, no replace,
+    no search in formulas (only the displayed result), sheet names or comments, and neither the
+    query nor the toggles are persisted between sessions. Do not extend `WorkbookSearch` or the
+    bar into `XlsDiffPanel`/`XlsMergePanel` without a separate design.
 - Editing pitfalls:
   - the editor model keeps one empty spare row and column beyond the parsed extent and the
     content (`EditSession(spareTail = true)` -> `XlsDocument.padded()`): writing into them is an
@@ -709,7 +1051,7 @@ Only when explicitly asked to release:
     persisted. A plain refresh only re-reads attributes, which match the disk (the failed write
     reset the timestamp), so neither `VfsUtil.markDirtyAndRefresh` nor "Reload All from Disk"
     drops that copy. Therefore:
-    - `XlsEditorPanel.writeBytes` probes the file with a write-only `FileChannel` (no
+    - `SaveController.writeBytes` probes the file with a write-only `FileChannel` (no
       `TRUNCATE_EXISTING`) and shows `edit.save.locked.*` instead of writing;
     - `XlsEditorPanel.load` distinguishes a stale cached copy from a damaged file by parsing
       the disk copy and shows `error.staleCache.*` with the "Try to repair" button, which

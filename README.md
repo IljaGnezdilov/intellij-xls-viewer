@@ -80,6 +80,70 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
 - "Reload" and "Open in System" buttons;
 - clear messages for password-protected files and unsupported formats.
 
+**Search** (workbook viewer only — the diff and merge views have no search)
+- `Ctrl+F` (`⌘F` on macOS — the shortcut follows the IDE keymap, like undo, copy and paste) or
+  the magnifier button in the toolbar opens the search bar under the toolbar;
+- the bar has the query field, the "whole workbook, including hidden sheets" toggle (off by
+  default: only the current sheet is searched), the "match case" toggle (off by default: case
+  is ignored), the `‹` / `›` navigation buttons (they use the IDE find bar's own arrow icons),
+  the `m of N` counter between them (`m of N+` only when matches remain past the 100 000 limit;
+  the counter disappears when there is no status) and a close button (`×`); the bar stays on
+  one row while it fits and moves the actions below the query field when the editor gets narrow;
+- search runs as you type: every match on the shown sheet gets a light tint, the active match
+  a stronger tint and an outline;
+- the query is matched against the displayed cell text — formatted numbers and dates, booleans
+  and cached formula results — never against the formula source; hidden rows and columns are
+  skipped;
+- `Enter` / `Down` / `›` and `Shift+Enter` / `Up` / `‹` move to the next/previous match,
+  wrapping at the ends; `F3` / `Shift+F3` do the same while the bar is open (they follow the IDE
+  keymap like `Ctrl+F`, with `F3` / `Shift+F3` as the fallback); the diff and merge views have
+  no search, so their shortcuts are untouched;
+  jumping to a match on another sheet (a hidden one included) switches to that sheet. "No
+  matches" appears in the counter, and a large workbook shows "Searching…" while the
+  background scan runs (it is cancelled by a new query, closing the bar, a reload or closing
+  the tab);
+- opening the bar prefills the query with the active cell's text; an empty active cell keeps
+  the previous query. Opening it again while it is visible only returns the focus and keeps the
+  typed query;
+- `Esc` or the close button hides the bar and clears the highlight; the query is not reset, so
+  the next open keeps it only when the active cell is empty — a non-empty active cell prefills
+  its text again;
+- a cell edit, undo/redo, paste or save re-runs the search without moving the selection; a
+  reload or a write made outside the IDE closes the search only when the editor has no unsaved
+  changes — with unsaved changes the journal is kept, the status bar reports the conflict and
+  the search stays open;
+- the toggles are not remembered between sessions; regular expressions, replace, and searching
+  formulas, sheet names or comments are not supported.
+
+**Go to cell** (workbook viewer only — the diff and merge views have no go to cell)
+- `Ctrl+G` (`⌘L` on macOS — the `GotoLine` action from the IDE keymap, so the shortcut is
+  configurable; the fallback is `Ctrl+G` / `⌘G`) opens a small field over the bottom of the
+  grid, prefilled with the active cell's address (the whole text is selected, so typing
+  replaces it);
+- the address format is `[Sheet]B5` — an optional single-bracket sheet block followed by an
+  optional bare coordinate (spaces around the block and before the token are allowed): the
+  block is always a sheet — a 1-based sheet number (`[2]`, hidden sheets included), a name
+  matched case-insensitively (`[House]`), or a quoted name, which is always a name (`["6"]`);
+  a numeric block is always a sheet, so a row on its own is a bare token (`5`), and an
+  unresolved block is an invalid address (there are no bracketed coordinates and no fallback);
+- coordinates are only bare tokens: a row (`5`), a column (`C`) or a merged cell (`B8`,
+  `AB12`); a sheet block combines with any of them, for example `[House]C` or `[House]T10`,
+  and partial input keeps the active cell's other coordinate; a token followed by a bracket
+  block (`B[8]`) or a space inside the token is not accepted. `[B]8` is a sheet block plus a
+  row token: valid only as row 8 of a sheet literally named `B`, and an invalid address when
+  no such sheet exists;
+- a sheet name or column letters typed in the wrong keyboard layout are still recognized:
+  `[jnxtn]` finds a sheet named «Отчет», `[<.l;tn]` finds «Бюджет» (the seven punctuation keys
+  map to the Cyrillic letters that have no Latin key, and their case follows Shift), and `С5`
+  means `C5`; a literal name wins when both readings match; the punctuation-key pairs apply
+  to sheet names only; since `]` types `ъ`, the block runs to the LAST `]` of the input, so
+  `[c]tcnm]` finds «съесть» (an empty block such as `[]x]` stays invalid);
+- an out-of-range column or row selects the last cell of the sheet; a sheet-only address
+  (`[House]`) keeps the active cell when it fits on that sheet and falls back to `A1`
+  otherwise; an invalid address leaves you where you are and keeps the field open for
+  correction;
+- `Enter` applies the address, `Esc` or clicking elsewhere closes the field.
+
 `.xlsx` files additionally use colors and tints from the workbook theme,
 inline and shared strings, and the 1904 date system.
 
@@ -414,8 +478,8 @@ The offscreen renderer puts PNGs into `build/reports/render/`:
 `formatting.png`, `formatting-xlsx.png`, `formatting-scrolled.png`, `large.png`,
 `diff.png`, `diff-xlsx.png`, `diff-selection.png`, `diff-collapsed.png`,
 `diff-collapsed-gaps.png`, `diff-150.png`, `merge.png`, `merge-resolved.png`,
-`merge-three-way.png`, `paste-cross-workbook.png` — handy for checking the rendering without
-launching the IDE.
+`merge-three-way.png`, `search-highlight.png`, `paste-cross-workbook.png` — handy for checking
+the rendering without launching the IDE.
 
 ## Architecture
 
@@ -430,11 +494,15 @@ model/   XlsDocument, SheetModel, CellModel, CellStyleModel, CellRange,
          SheetDiffMarks (diff marks), SheetTab
 ui/      GridGeometry       prefix sums of heights/widths, binary search for a cell
          XlsGridComponent   owner-drawn virtualized grid (merge, freeze, borders,
-                            diff tint and outlines, filler hatching)
+                            diff tint and outlines, search tints, filler hatching)
          XlsHeaders         row/column headers, marker dots, corner
          XlsSheetTabs       sheet tabs with dots and tab colors
-         XlsTheme           colors matching the IDE theme, "Excel colors", diff colors
+         XlsToggleButton    flat toggle button with a selected state (search filters)
+         XlsKeyBindings     undo/redo/copy/paste/find/next/previous strokes from the IDE keymap
+         XlsTheme           colors matching the IDE theme, "Excel colors", diff and search colors
 editor/  XlsFileEditorProvider / XlsFileEditor / XlsEditorPanel
+         XlsSearchBar       the query bar under the editor toolbar (platform icons, auto-width counter)
+search/  WorkbookSearch     substring search over displayed cell text (pure, thread-safe)
 edit/    WorkbookWriter / WorkbookFileWriter   POI journal replay + guarded file write
          PortableStyles                     cell style description -> POI style record
          ClipboardBlock                     copied cells + portable styles, clipboard codec
