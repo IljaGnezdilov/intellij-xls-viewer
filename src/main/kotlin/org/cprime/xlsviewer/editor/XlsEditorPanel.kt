@@ -8,6 +8,7 @@ import com.intellij.openapi.ui.Messages
 import com.intellij.openapi.vfs.VirtualFile
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.editor.edit.EditController
+import org.cprime.xlsviewer.editor.goto.GotoCellController
 import org.cprime.xlsviewer.editor.load.LoadController
 import org.cprime.xlsviewer.editor.menu.ContextMenus
 import org.cprime.xlsviewer.editor.save.SaveController
@@ -63,6 +64,12 @@ class XlsEditorPanel(
         edits = edits,
         search = search,
     )
+    private val goto: GotoCellController = GotoCellController(
+        keysHost = this,
+        state = state,
+        chrome = chrome,
+        onSelectSheet = { sheet, row, col -> sheets.selectSheet(sheet, row, col) },
+    )
     private val loader = LoadController(
         host = this,
         state = state,
@@ -71,6 +78,7 @@ class XlsEditorPanel(
         file = file,
         search = search,
         sheets = sheets,
+        goto = goto,
     )
     private val saver = SaveController(
         host = this,
@@ -157,6 +165,14 @@ class XlsEditorPanel(
     internal fun currentSearchForTests(): Int = search.current()
 
     internal fun searchQueryForTests(): String = chrome.searchBar.query
+
+    internal fun gotoFieldForTests(): XlsGotoField = chrome.gotoField
+
+    internal fun openGotoForTests() = goto.open()
+
+    internal fun closeGotoForTests() = goto.close()
+
+    internal fun submitGotoForTests(): Boolean = goto.submit()
 
     init {
         chrome.grid.onSelectionChanged = { updateStatus() }
@@ -416,6 +432,7 @@ class XlsEditorPanel(
         chrome.tabs.onPopup = null
         chrome.tabs.onRenameCommitted = null
         search.dispose()
+        goto.dispose()
         onModifiedStateChanged = null
     }
 }

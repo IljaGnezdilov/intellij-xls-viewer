@@ -107,6 +107,17 @@ class GridKeyBindingsTest {
     }
 
     @Test
+    fun `the grid leaves the goto cell strokes free`() {
+        val grid = XlsGridComponent()
+        grid.installKeyBindings(XlsKeyBindings.fromPlatform())
+
+        val inputMap = grid.getInputMap(JComponent.WHEN_FOCUSED)
+        for (stroke in XlsKeyBindings.fromPlatform().gotoCell) {
+            assertNull(inputMap.get(stroke), "the grid must not swallow $stroke")
+        }
+    }
+
+    @Test
     fun `find does not fire while a cell is being edited`() {
         val grid = XlsGridComponent()
         grid.editingEnabled = true

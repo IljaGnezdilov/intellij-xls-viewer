@@ -115,6 +115,33 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
 - the toggles are not remembered between sessions; regular expressions, replace, and searching
   formulas, sheet names or comments are not supported.
 
+**Go to cell** (workbook viewer only — the diff and merge views have no go to cell)
+- `Ctrl+G` (`⌘L` on macOS — the `GotoLine` action from the IDE keymap, so the shortcut is
+  configurable; the fallback is `Ctrl+G` / `⌘G`) opens a small field over the bottom of the
+  grid, prefilled with the active cell's address (the whole text is selected, so typing
+  replaces it);
+- the address format is `[Sheet]B5` — an optional single-bracket sheet block followed by an
+  optional bare coordinate (spaces around the block and before the token are allowed): the
+  block is always a sheet — a 1-based sheet number (`[2]`, hidden sheets included), a name
+  matched case-insensitively (`[House]`), or a quoted name, which is always a name (`["6"]`);
+  a numeric block is always a sheet, so a row on its own is a bare token (`5`), and an
+  unresolved block is an invalid address (there are no bracketed coordinates and no fallback);
+- coordinates are only bare tokens: a row (`5`), a column (`C`) or a merged cell (`B8`,
+  `AB12`); a sheet block combines with any of them, for example `[House]C` or `[House]T10`,
+  and partial input keeps the active cell's other coordinate; a mix of a token with brackets
+  (`B[8]`, `[B]8`) or spaces inside the token is not accepted;
+- a sheet name or column letters typed in the wrong keyboard layout are still recognized:
+  `[jnxtn]` finds a sheet named «Отчет», `[<.l;tn]` finds «Бюджет» (the seven punctuation keys
+  map to the Cyrillic letters that have no Latin key, and their case follows Shift), and `С5`
+  means `C5`; a literal name wins when both readings match; the punctuation-key pairs apply
+  to sheet names only; since `]` types `ъ`, the block runs to the LAST `]` of the input, so
+  `[c]tcnm]` finds «съесть» (an empty block such as `[]x]` stays invalid);
+- an out-of-range column or row selects the last cell of the sheet; a sheet-only address
+  (`[House]`) keeps the active cell when it fits on that sheet and falls back to `A1`
+  otherwise; an invalid address leaves you where you are and keeps the field open for
+  correction;
+- `Enter` applies the address, `Esc` or clicking elsewhere closes the field.
+
 `.xlsx` files additionally use colors and tints from the workbook theme,
 inline and shared strings, and the 1904 date system.
 

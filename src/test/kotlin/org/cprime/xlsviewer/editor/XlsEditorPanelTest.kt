@@ -13,6 +13,7 @@ import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.XlsViewerSettings
 import org.cprime.xlsviewer.edit.TsvCodec
+import org.cprime.xlsviewer.editor.goto.GotoCellParser
 import org.cprime.xlsviewer.model.CellKind
 import org.cprime.xlsviewer.model.CellRange
 import org.cprime.xlsviewer.parse.WorkbookParser
@@ -28,6 +29,7 @@ import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
 import java.awt.datatransfer.Transferable
 import java.awt.event.ActionEvent
+import java.awt.event.FocusEvent
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
 import java.io.ByteArrayOutputStream
@@ -1084,6 +1086,300 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
         panel.openSearchForTests()
         panel.searchBarForTests().queryField.text = "товар"
         assertEquals(1, panel.searchCountForTests())
+        panel.dispose()
+    }
+
+    fun testGotoCellShortcutIsBoundOnTheWholeEditor() {
+        val panel = loadFormattingPanel("goto-shortcut.xls")
+        val field = panel.gotoFieldForTests()
+        assertFalse(field.isVisible)
+
+        val bindings = XlsKeyBindings.fromPlatform()
+        assertFalse("the test keymap must provide a goto stroke", bindings.gotoCell.isEmpty())
+        val inputMap = panel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        for (stroke in bindings.gotoCell) {
+            assertEquals("$stroke must open the goto field", "xls-open-goto", inputMap.get(stroke))
+        }
+        val action = panel.actionMap[inputMap[bindings.gotoCell.first()]]
+        assertNotNull(action)
+        action!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "goto"))
+        assertTrue("the goto stroke must show the field", field.isVisible)
+        panel.dispose()
+    }
+
+    fun testGotoFieldDoesNotCloseWhileTheGridLosesFocusToIt() {
+        val panel = loadFormattingPanel("goto-focus.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        panel.openGotoForTests()
+        assertTrue("the field must open", field.isVisible)
+
+        // Opening the field moves the focus from the grid to the input: the grid gets a
+        // focusLost whose opposite component is inside the field, and that must not close it.
+        assertTrue("the grid must carry the goto focus listener", grid.focusListeners.isNotEmpty())
+        for (listener in grid.focusListeners) {
+            listener.focusLost(FocusEvent(grid, FocusEvent.FOCUS_LOST, false, field.inputField))
+        }
+        assertTrue("focus moving from the grid into the field must keep it open", field.isVisible)
+
+        // A focusLost without an opposite component leaves the field subtree as well.
+        for (listener in grid.focusListeners) {
+            listener.focusLost(FocusEvent(grid, FocusEvent.FOCUS_LOST, false, null))
+        }
+        assertFalse("focus lost to nowhere must close the field", field.isVisible)
+
+        // A click outside moves the focus from the input to the grid: the field closes.
+        panel.openGotoForTests()
+        assertTrue(field.isVisible)
+        assertTrue("the input must carry the goto focus listener", field.inputField.focusListeners.isNotEmpty())
+        for (listener in field.inputField.focusListeners) {
+            listener.focusLost(FocusEvent(field.inputField, FocusEvent.FOCUS_LOST, false, grid))
+        }
+        assertFalse("focus leaving the field must close it", field.isVisible)
+
+        // A move inside the field subtree (wrapper or child) keeps it open.
+        panel.openGotoForTests()
+        assertTrue(field.isVisible)
+        for (listener in field.inputField.focusListeners) {
+            listener.focusLost(FocusEvent(field.inputField, FocusEvent.FOCUS_LOST, false, field))
+        }
+        assertTrue("focus moving inside the field subtree must keep it open", field.isVisible)
+        panel.dispose()
+    }
+
+    fun testGotoFieldPrefillsTheActiveCellAddress() {
+        val panel = loadFormattingPanel("goto-prefill.xls")
+        val grid = panel.gridForTests()
+        grid.selectCell(4, 2)
+        panel.openGotoForTests()
+        val field = panel.gotoFieldForTests()
+        assertTrue(field.isVisible)
+        val expected = GotoCellParser.format(grid.sheet!!.name, 4, 2)
+        assertEquals(expected, field.text)
+        assertEquals(field.text, field.inputField.selectedText)
+        panel.dispose()
+    }
+
+    fun testGotoReopenKeepsTheTypedText() {
+        val panel = loadFormattingPanel("goto-reopen.xls")
+        val field = panel.gotoFieldForTests()
+        panel.openGotoForTests()
+        field.setText("[zzz]")
+        panel.openGotoForTests()
+        assertTrue(field.isVisible)
+        assertEquals("a reopen must not overwrite the typed text", "[zzz]", field.text)
+        panel.dispose()
+    }
+
+    fun testGotoSubmitMovesTheSelectionAndHidesTheField() {
+        val panel = loadFormattingPanel("goto-submit.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        val sheetIndex = grid.sheet!!.index
+        panel.openGotoForTests()
+        field.setText("D10")
+        assertTrue(panel.submitGotoForTests())
+        assertFalse("a valid address hides the field", field.isVisible)
+        assertEquals(9, grid.activeRow)
+        assertEquals(3, grid.activeCol)
+        assertEquals("the current sheet must not change", sheetIndex, grid.sheet!!.index)
+        assertTrue("the status line reports the target cell", panel.statusTextForTests().startsWith("D10"))
+        panel.dispose()
+    }
+
+    fun testGotoSubmitKeepsTheFieldOpenOnInvalidInput() {
+        val panel = loadFormattingPanel("goto-invalid.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        grid.selectCell(2, 1)
+        panel.openGotoForTests()
+
+        field.setText("[NoSuch]A1")
+        assertFalse("an unknown sheet is rejected", panel.submitGotoForTests())
+        assertTrue("invalid input keeps the field open", field.isVisible)
+        assertEquals(2, grid.activeRow)
+        assertEquals(1, grid.activeCol)
+
+        field.setText("тотальный мусор")
+        assertFalse("junk is rejected", panel.submitGotoForTests())
+        assertTrue(field.isVisible)
+        assertEquals(2, grid.activeRow)
+        assertEquals(1, grid.activeCol)
+        panel.dispose()
+    }
+
+    fun testGotoEscClosesWithoutMoving() {
+        val panel = loadFormattingPanel("goto-esc.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        grid.selectCell(3, 2)
+        panel.openGotoForTests()
+        field.setText("D10")
+        panel.closeGotoForTests()
+        assertFalse("Esc hides the field", field.isVisible)
+        assertEquals(3, grid.activeRow)
+        assertEquals(2, grid.activeCol)
+        panel.dispose()
+    }
+
+    fun testGotoJumpToAnotherSheetByNameAndNumber() {
+        val panel = loadFormattingPanel("goto-sheets.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+
+        panel.openGotoForTests()
+        field.setText("[пРиМеЧаНиЯ]A1")
+        assertTrue(panel.submitGotoForTests())
+        assertEquals("the sheet name is matched case-insensitively", 1, grid.sheet!!.index)
+        assertEquals(0, grid.activeRow)
+        assertEquals(0, grid.activeCol)
+
+        // The hidden third sheet still counts in the one-based numbering.
+        panel.openGotoForTests()
+        field.setText("[3]A1")
+        assertTrue(panel.submitGotoForTests())
+        assertEquals(2, grid.sheet!!.index)
+        assertEquals(0, grid.activeRow)
+        assertEquals(0, grid.activeCol)
+        panel.dispose()
+    }
+
+    fun testGotoClampsOutOfRangeAndKeepsSheetOnlyAsymmetry() {
+        val panel = loadFormattingPanel("goto-clamp.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        val sheet = grid.sheet!!
+
+        // The fixture gives every sheet the same 50x12 padded extent, so the sheet-only
+        // asymmetry (A1 only when the active cell does not fit a smaller sheet) stays covered by
+        // GotoCellParserTest; here only the clamp of explicit coordinates is exercised.
+        panel.openGotoForTests()
+        field.setText("ZZZ999999")
+        assertTrue(panel.submitGotoForTests())
+        assertEquals("an out-of-range row clamps to the last row", sheet.rowCount - 1, grid.activeRow)
+        assertEquals("an out-of-range column clamps to the last column", sheet.colCount - 1, grid.activeCol)
+        panel.dispose()
+    }
+
+    fun testGotoMergedTargetSelectsTheAnchor() {
+        val panel = loadFormattingPanel("goto-merged.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        panel.openGotoForTests()
+        // B11 lies inside the merged A11:C11 range of the formatting fixture.
+        field.setText("[Форматирование]B11")
+        assertTrue(panel.submitGotoForTests())
+        assertEquals("a merged target snaps to its anchor row", 10, grid.activeRow)
+        assertEquals("a merged target snaps to its anchor column", 0, grid.activeCol)
+        panel.dispose()
+    }
+
+    fun testGotoSubmitAcceptsBareMergedToken() {
+        val panel = loadFormattingPanel("goto-bare-token.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        val sheetIndex = grid.sheet!!.index
+        panel.openGotoForTests()
+        field.setText("C7")
+        assertTrue(panel.submitGotoForTests())
+        assertFalse("a valid address hides the field", field.isVisible)
+        assertEquals(6, grid.activeRow)
+        assertEquals(2, grid.activeCol)
+        assertEquals("the current sheet must not change", sheetIndex, grid.sheet!!.index)
+        panel.dispose()
+    }
+
+    fun testGotoSubmitResolvesWrongLayoutSheetName() {
+        val panel = loadFormattingPanel("goto-layout-sheet.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        panel.openGotoForTests()
+        // "ghbvtxfybz" is "Примечания" typed on the QWERTY layout for the Russian one.
+        field.setText("[ghbvtxfybz]A1")
+        assertTrue(panel.submitGotoForTests())
+        assertEquals("the swapped sheet name resolves to Примечания", 1, grid.sheet!!.index)
+        assertEquals(0, grid.activeRow)
+        assertEquals(0, grid.activeCol)
+        panel.dispose()
+    }
+
+    fun testGotoDisposedWithOpenFieldDoesNotThrow() {
+        val panel = loadFormattingPanel("goto-dispose.xls")
+        panel.openGotoForTests()
+        assertTrue(panel.gotoFieldForTests().isVisible)
+        panel.dispose()
+        assertFalse("dispose hides the open field", panel.gotoFieldForTests().isVisible)
+    }
+
+    fun testGotoShortcutDoesNotFireWhileACellIsBeingEdited() {
+        val panel = loadFormattingPanel("goto-edit-guard.xls")
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+        assertFalse(field.isVisible)
+
+        // A distinct file name: the last viewed position is persisted per file path, and a
+        // re-used fixture name would leak the caret of a previous test into this load.
+        val bindings = XlsKeyBindings.fromPlatform()
+        val inputMap = panel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        val action = panel.actionMap[inputMap[bindings.gotoCell.first()]]
+        assertNotNull(action)
+
+        // The stroke is bound on the whole editor, so the isEditing guard must live in the action.
+        grid.beginEdit(grid.activeRow, grid.activeCol)
+        assertTrue("the cell editor must be open for the guard", grid.isEditing)
+        action!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "goto"))
+        assertFalse("the guarded shortcut must not open the field while a cell is edited", field.isVisible)
+
+        // open() carries the same guard on its own, so a direct call is refused too.
+        panel.openGotoForTests()
+        assertFalse("open() must refuse to open while a cell is edited", field.isVisible)
+
+        grid.cancelEdit()
+        assertFalse(grid.isEditing)
+        action!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "goto"))
+        assertTrue("after the edit is cancelled the field opens", field.isVisible)
+        panel.dispose()
+    }
+
+    fun testGotoFieldResetsOnReload() {
+        val file = myFixture.tempDirFixture.createFile("goto-reload.xls")
+        ApplicationManager.getApplication().runWriteAction {
+            file.setBinaryContent(createFormattingSample())
+        }
+        val panel = XlsEditorPanel(project, file)
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the workbook was not loaded" },
+            { panel.currentSessionForTests() != null },
+            10,
+            null,
+        )
+        val grid = panel.gridForTests()
+        val field = panel.gotoFieldForTests()
+
+        // (1, 1) exists in both the big fixture (every sheet is padded to at least 2x2) and the
+        // single-cell sheet the reload brings in, so the clamp of a smaller sheet cannot hide a
+        // selection regression. persist() stores it, and the reload restores the persisted view.
+        grid.selectCell(1, 1)
+        panel.persist()
+        panel.openGotoForTests()
+        assertTrue("the field must open", field.isVisible)
+
+        // A plain VFS write without the notifier, like a revert in the Local Changes window.
+        ApplicationManager.getApplication().runWriteAction {
+            file.setBinaryContent(simpleWorkbook("the rewritten workbook"))
+        }
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the viewer did not re-read the file" },
+            {
+                panel.currentSessionForTests()?.document?.sheets?.firstOrNull()?.cell(0, 0)?.text ==
+                    "the rewritten workbook"
+            },
+            30,
+            null,
+        )
+        assertFalse("the reload must hide the open field", field.isVisible)
+        assertEquals("the reload must restore the caret row", 1, grid.activeRow)
+        assertEquals("the reload must restore the caret column", 1, grid.activeCol)
         panel.dispose()
     }
 

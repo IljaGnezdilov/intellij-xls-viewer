@@ -268,4 +268,64 @@ class XlsKeyBindingsTest {
         assertEquals(listOf(stroke(KeyEvent.VK_G, ctrl)), collideNext.findNext)
         assertTrue(collideNext.findPrevious.isEmpty(), "find previous must not reuse the find next stroke")
     }
+
+    @Test
+    fun `goto cell falls back to the platform G shortcut`() {
+        assertEquals("GotoLine", XlsKeyBindings.ACTION_GOTO_LINE)
+        assertEquals(listOf(stroke(KeyEvent.VK_G, ctrl)), XlsKeyBindings.forMenuMask(ctrl).gotoCell)
+        assertEquals(listOf(stroke(KeyEvent.VK_G, meta)), XlsKeyBindings.forMenuMask(meta).gotoCell)
+    }
+
+    @Test
+    fun `a rebound goto shortcut is honoured`() {
+        val bindings = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId == XlsKeyBindings.ACTION_GOTO_LINE) {
+                listOf(shortcut(KeyEvent.VK_L, meta))
+            } else {
+                emptyList()
+            }
+        }
+
+        assertEquals(listOf(stroke(KeyEvent.VK_L, meta)), bindings.gotoCell)
+    }
+
+    @Test
+    fun `alt based and two stroke goto shortcuts fall back to G`() {
+        val bindings = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId != XlsKeyBindings.ACTION_GOTO_LINE) {
+                emptyList()
+            } else {
+                listOf(
+                    shortcut(KeyEvent.VK_G, InputEvent.ALT_DOWN_MASK),
+                    KeyboardShortcut(stroke(KeyEvent.VK_G, ctrl), stroke(KeyEvent.VK_L, ctrl)),
+                )
+            }
+        }
+
+        assertEquals(listOf(stroke(KeyEvent.VK_G, ctrl)), bindings.gotoCell)
+    }
+
+    @Test
+    fun `goto cell drops a stroke another command already uses`() {
+        // the user bound GotoLine to the copy stroke
+        val collideCopy = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId == XlsKeyBindings.ACTION_GOTO_LINE) {
+                listOf(shortcut(KeyEvent.VK_C, ctrl))
+            } else {
+                emptyList()
+            }
+        }
+        assertTrue(collideCopy.gotoCell.isEmpty(), "goto must not shadow the grid copy")
+
+        // GotoLine bound to the find stroke
+        val collideFind = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId == XlsKeyBindings.ACTION_GOTO_LINE) {
+                listOf(shortcut(KeyEvent.VK_F, ctrl))
+            } else {
+                emptyList()
+            }
+        }
+        assertEquals(listOf(stroke(KeyEvent.VK_F, ctrl)), collideFind.find)
+        assertTrue(collideFind.gotoCell.isEmpty(), "goto must not shadow find")
+    }
 }

@@ -11,6 +11,7 @@ import com.intellij.openapi.util.Computable
 import com.intellij.openapi.vfs.VirtualFile
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.editor.XlsEditorPanel
+import org.cprime.xlsviewer.editor.goto.GotoCellController
 import org.cprime.xlsviewer.editor.search.SearchController
 import org.cprime.xlsviewer.editor.sheets.SheetController
 import org.cprime.xlsviewer.editor.state.EditorPanelState
@@ -40,6 +41,7 @@ internal class LoadController(
     private val project: Project,
     private val file: VirtualFile,
     private val search: SearchController,
+    private val goto: GotoCellController,
     private val sheets: SheetController,
 ) {
     private val LOG = Logger.getInstance(XlsEditorPanel::class.java)
@@ -51,6 +53,9 @@ internal class LoadController(
     fun load() {
         val generation = ++loadGeneration
         search.reset()
+        // Hide the goto field on a reload or an external write: its prefilled coordinates and the
+        // shown sheet may belong to the previous document.
+        goto.reset()
         state.editSession = null
         state.document = null
         chrome.grid.workbookId = null

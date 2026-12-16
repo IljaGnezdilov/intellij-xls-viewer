@@ -9,6 +9,7 @@ import com.intellij.util.ui.JBUI
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.XlsViewerSettings
 import org.cprime.xlsviewer.editor.XlsEditorPanel
+import org.cprime.xlsviewer.editor.XlsGotoField
 import org.cprime.xlsviewer.editor.XlsSearchBar
 import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.ui.XlsColumnHeader
@@ -35,6 +36,7 @@ import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.JScrollPane
 import javax.swing.SwingConstants
+import javax.swing.SwingUtilities
 import javax.swing.UIManager
 import javax.swing.event.ChangeListener
 import kotlin.math.roundToInt
@@ -68,8 +70,11 @@ internal class EditorChrome(private val host: XlsEditorPanel) {
     val reloadButton = XlsToolbarButton(square = true)
     val searchButton = XlsToolbarButton(square = true)
     val searchBar = XlsSearchBar()
+    /** "Go to cell" overlay anchored to the bottom edge of the viewport; shown by GotoCellController. */
+    val gotoField = XlsGotoField()
     lateinit var toolbarPanel: JComponent
     var headerPanel: JComponent? = null
+    private lateinit var gridCard: JComponent
     private var updatingUi = false
     private val headerSync = ChangeListener { syncHeaders() }
     val header: JComponent = createHeader()
@@ -187,15 +192,54 @@ internal class EditorChrome(private val host: XlsEditorPanel) {
         scrollPane.border = JBUI.Borders.empty()
         scrollPane.viewport.addChangeListener(headerSync)
 
-        val gridCard = JPanel(BorderLayout())
-        gridCard.add(scrollPane, BorderLayout.CENTER)
-        gridCard.add(createStatusBar(), BorderLayout.SOUTH)
+        val card = object : JPanel(BorderLayout()) {
+            init {
+                // The goto field is an overlay child: register it outside BorderLayout so the
+                // layout manager neither positions nor sizes it; doLayout places it over the viewport.
+                addImpl(gotoField, null, -1)
+            }
+
+            // The goto field is a lightweight child overlapping the scrollPane: the JComponent
+            // default (isOptimizedDrawingEnabled() = true) promises children never overlap and
+            // lets Swing skip the sibling-overlap repaint checks, so the override returns false.
+            override fun isOptimizedDrawingEnabled(): Boolean = false
+
+            override fun doLayout() {
+                super.doLayout()
+                layoutGotoField()
+            }
+        }
+        gridCard = card
+        gotoField.isVisible = false
+        card.add(scrollPane, BorderLayout.CENTER)
+        card.add(createStatusBar(), BorderLayout.SOUTH)
 
         cards.add(createLoadingCard(), CARD_LOADING)
         cards.add(createErrorCard(), CARD_ERROR)
-        cards.add(gridCard, CARD_GRID)
+        cards.add(card, CARD_GRID)
         showCard(CARD_LOADING)
         return cards
+    }
+
+    /** Centers the goto field horizontally over the viewport, leaving a scaled margin below it. */
+    private fun layoutGotoField() {
+        val viewport = scrollPane.viewport
+        if (viewport.width <= 0 || viewport.height <= 0) return
+        val origin = SwingUtilities.convertPoint(viewport, 0, 0, gridCard)
+        val margin = JBUI.scale(8)
+        val preferred = gotoField.preferredSize
+        val width = minOf(preferred.width, (viewport.width - 2 * margin).coerceAtLeast(0))
+        val x = origin.x + (viewport.width - width) / 2
+        val y = origin.y + viewport.height - margin - preferred.height
+        gotoField.setBounds(x, y, width, preferred.height)
+    }
+
+    /** Shows or hides the goto field overlay and relayouts the grid card. */
+    fun setGotoFieldVisible(visible: Boolean) {
+        if (gotoField.isVisible == visible) return
+        gotoField.isVisible = visible
+        gridCard.revalidate()
+        gridCard.repaint()
     }
 
     private fun createLoadingCard(): JComponent {

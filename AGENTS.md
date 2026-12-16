@@ -195,6 +195,87 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     remains) - never fix its preferred width/height. `Up` / `Down` in the query field move to
     the previous/next match (like `Shift+Enter` / `Enter`). The editor/diff/merge headers keep
     the default right-aligned `XlsHeaderLayout`.
+  - "Go to cell" exists in the workbook viewer only, like search: its `GotoCellController` is
+    created by `XlsEditorPanel` alone and the grid binds no goto stroke (`GridKeyBindingsTest`
+    pins that), so the diff and merge views leave the shortcut free. The field (`XlsGotoField`)
+    is an overlay child of the `EditorChrome` grid card, registered outside `BorderLayout`
+    (`addImpl`) and placed by `doLayout` centered horizontally over the viewport, `8 * scale`
+    above the viewport's bottom edge; the grid is never squeezed, and the card overrides
+    `isOptimizedDrawingEnabled() = false` so a lightweight overlay over the `scrollPane`
+    repaints when the grid scrolls underneath. Opening prefills the canonical address
+    (`GotoCellParser.format`, e.g. `[Sheet]B5`) with the whole text selected; opening
+    again while the field is visible only returns focus and the selection and keeps the typed
+    text. `Enter` parses the address: a valid target hides the field, switches the sheet
+    through `onSelectSheet` (or calls `grid.selectCell` on the shown one) and returns focus to
+    the grid; invalid input keeps the field open and focused and leaves the selection alone.
+    `Esc` and a focus loss close the field, and `close()` hides it before
+    `requestFocusInWindow`; the focus listener closes only when the focus leaves the field's
+    subtree (`SwingUtilities.isDescendingFrom(oppositeComponent, gotoField)`), because opening
+    the field moves focus from the grid to the field and that grid `focusLost` must not close
+    it. `reset()` hides the field without touching focus and is called by `LoadController.load()`
+    next to `search.reset()`, because the prefilled address belongs to the old document;
+    `dispose()` clears the callbacks, removes the grid and field focus listeners and unbinds
+    the strokes. The shortcut comes from the keymap action id `GotoLine`
+    (`XlsKeyBindings.ACTION_GOTO_LINE`, a string: `IdeActions` has no such constant - read
+    through the public `KeymapManager.getShortcuts`), falls back to `menuMask+G` (`Ctrl+G` on
+    Windows and Linux, `⌘G` on macOS; the stock macOS keymap binds `⌘L`) and is filtered
+    against every grid stroke and the find family (`occupiedGoto = occupiedFind + findNext +
+    findPrevious`); Alt-based and two-stroke bindings are dropped. Unlike the search
+    next/previous strokes it is installed on the panel
+    (`WHEN_ANCESTOR_OF_FOCUSED_COMPONENT`) always - the whole editor, not only while a bar is
+    visible - re-read on grid and field focus gains, and guarded by `!grid.isEditing`. It is
+    navigation only: nothing is written to the workbook or the edit session, so it works in
+    read-only views too.
+  - the "go to cell" grammar (`GotoCellParser`, input trimmed first; single square brackets
+    only, never doubled): an optional leading sheet block `[sheet]` followed by an optional
+    bare coordinate token. The block is the only place brackets may appear and is ALWAYS a
+    sheet selector - there is no coordinate fallback for an unresolved block. The block spans
+    from the leading `[` to the LAST `]` of the input; its content is everything between
+    (trimmed, except a quoted name kept verbatim). In the wrong layout `ъ` is typed as `]`,
+    so the sheet `съесть` is entered as `[c]tcnm]` and still resolves; an empty or
+    whitespace-only block (`[]`, `[ ]`) is an error. Content is interpreted as follows:
+    content quoted with `"` on both sides (at least two
+    characters) is always a sheet name, one pair of quotes is stripped and the inner text is
+    taken verbatim (a numeric sheet name is addressed only this way, `["6"]`; an empty inner
+    text is an error); content of ASCII digits only is a one-based sheet position in document
+    order (hidden sheets included; `0` and positions outside 1..N are parse errors - a numeric
+    block is always a sheet, never a row or a column); any other content is a sheet name
+    matched case-insensitively (Cyrillic included). After the block
+    only an optional bare token is allowed (spaces around the block, around its content and
+    before the token are trimmed); a second block, a mixed form and a token with spaces inside
+    are parse errors: `[House]C7` and `[House]7` work, while `[House][B]`, `[A][5]`, `[B][5]`,
+    `[B][8]`, `[Данные][7]`, `[NoSuch]`, `[NoSuch]A1`, `B[8]`, `B8[5]` and `[[...]]` are
+    errors; `[B]` is the sheet named `B` (an unresolved block when no such sheet exists - a
+    parse error, not a column). A bare token is ASCII letters only (a column, the row is
+    inherited), ASCII digits only (a row, the column is inherited), or letters immediately
+    followed by digits (`B8`, `AB12`, letters case-insensitive); no brackets and no spaces
+    inside, any other character is an error; non-ASCII letters take part only through the
+    layout swap (`С5` -> `C5`, `й` -> `q`). Numbers saturate at `NUMBER_CAP` (10 000 000) so
+    long inputs never overflow `Int` and still clamp; an explicit row of `0` is a parse error,
+    not a clamp. Layout fallback (ЙЦУКЕН vs QWERTY): the literal reading is always tried
+    first; sheet names (quoted content after unquoting) and column letters are checked once
+    more after replacing characters by their counterpart on the other layout: the 26 letter
+    pairs `q/й` .. `m/ь` are bidirectional, preserve the case of the input (unpaired
+    characters and digits stay unchanged) and apply to sheet names and to column letters /
+    bare tokens; the 14 sign-key pairs (7 keys whose case is fixed by shift - no shift is the
+    lower-case Cyrillic letter, shift the upper-case one: `` ` `` -> `ё`, `~` -> `Ё`,
+    `[` -> `х`, `{` -> `Х`, `]` -> `ъ`, `}` -> `Ъ`, `;` -> `ж`, `:` -> `Ж`, `'` -> `э`,
+    `"` -> `Э`, `,` -> `б`, `<` -> `Б`, `.` -> `ю`, `>` -> `Ю`) are bidirectional and apply
+    to sheet names only - including a quoted name after unquoting - never to column letters
+    or bare tokens. Quote syntax wins over the swap: the outer quotes are stripped before the
+    swap, so inside an unquoted name `"` is an ordinary character (swapped to `Э`, and `Э`
+    back to `"`). A literal match (case-insensitive) always wins over a swapped one. A missing
+    column or row inherits the active cell's coordinate; with at least one coordinate
+    expression (explicit or inherited) the result is clamped to the target sheet, including
+    an inherited coordinate on a smaller sheet. A sheet-only query (a resolved sheet block
+    without a coordinate expression) is deliberately different: it keeps the active cell when
+    it fits the target sheet and otherwise falls back to A1, never clamping to the last cell.
+    An unknown or out-of-range sheet, an unresolved block, malformed syntax and empty input
+    yield `null` (stay put). Merged regions are resolved by the grid (the parser returns raw
+    coordinates; the anchor is the grid's job). `format` emits the canonical `[Name]B5`
+    (one sheet block plus the merged coordinate, no spaces) and quotes the name when it is
+    all ASCII digits, has leading/trailing whitespace or already starts and ends with a quote
+    (`["6"]B5`).
   - the sheet strip (`XlsSheetTabs`) puts the `+` tab *after the last sheet* (it scrolls with
     the tabs) and draws it flat: `ActionButton.hoverBackground` on hover, the accent color for
     the glyph. Double-click starts an inline `JTextField` over the tab (Enter commits, Esc
@@ -286,8 +367,10 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsToolbarButton      flat header button with hover/pressed feedback
          XlsToggleButton       flat toggle button with a selected state (search filters)
          XlsHeaderLayout       one-row header that wraps actions on narrow editors
-         XlsKeyBindings        undo/redo/copy/paste/find and find next/previous strokes from the
-                               IDE keymap (plus Shift/Alt paste variants), macOS-aware
+         XlsKeyBindings        undo/redo/copy/paste/find, find next/previous and goto cell
+                               strokes from the IDE keymap (plus Shift/Alt paste variants),
+                               macOS-aware; goto uses the string id `GotoLine`, fallback
+                               `menuMask+G`
          XlsTheme              IDE-theme colors, "Excel colors", diff colors, search colors
 editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorState
          XlsEditorPanel         thin coordinator: callback wiring, refresh/status/action updates,
@@ -299,6 +382,9 @@ editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorState
                                 PreviousOccurence/NextOccurence navigation buttons,
                                 Esc/Enter/Shift+Enter and Up/Down; wraps actions below the field
                                 when narrow
+         XlsGotoField           "go to cell" overlay field: JBTextField (`columns = 20`), Enter
+                                submits, Esc cancels, setText/focusField select all, tooltip
+                                and accessible name from `goto.tooltip`
          XlsSaveAllAction      Save All wrapper: saves workbooks, then delegates to the platform
          XlsClosePolicy        applies Settings | Tools | XLS Viewer on a tab or project close
          XlsClosePrompt        applies the same policy to closes that skip the pre-close check
@@ -308,17 +394,33 @@ editor/state/   EditorPanelState    shared document state: document/editSession/
                                     readOnly and size-limit flags, saving/busy, external-write
                                     flags, disposed, locale, isModified, editableNow()
 editor/ui/      EditorChrome        Swing chrome: grid, headers, tabs, sheet picker, toolbar,
-                                    cards, search bar, status, zoom; theme/settings apply, combo
-                                    guard and SheetItem (contains no document logic)
+                                    cards, search bar, goto field overlay, status, zoom;
+                                    theme/settings apply, combo guard and SheetItem (contains no
+                                    document logic)
 editor/search/  SearchController    search state, bar callbacks, synchronous and background scan,
                                     highlights, navigation, find/Esc and find next/previous
                                     bindings
+editor/goto/    GotoCellParser      "go to cell" address parser and formatter: `[sheet]B5`
+                                    grammar where the sheet block is the only bracket form
+                                    and always selects the sheet (one-based number or
+                                    case-insensitive name, unresolved = parse error; the
+                                    block spans to the last `]` of the input, names typed
+                                    in the wrong layout keep their `ъ`-as-`]` harmless),
+                                    followed by an optional bare coordinate token; partial
+                                    input inherits the active coordinate, clamp, sheet-only
+                                    asymmetry, row 0 is an error, ЙЦУКЕН / QWERTY layout
+                                    fallback for sheet names (26 letter + 14 sign-key pairs,
+                                    sign case fixed by shift; literals first) and column
+                                    letters (letters only)
+                GotoCellController  overlay field callbacks, parse-and-navigate submit, `GotoLine`
+                                    binding on the whole editor, focus-loss close, reset/dispose
 editor/edit/    EditController      cell commit, clear contents/formatting, paste (clipboard/HTML),
                                     undo/redo, structural render, discardChanges
 editor/sheets/  SheetController     sheet selection and tab/picker sync, add/rename/delete sheet,
                                     zoom, persist/capture/restore state, applyLoadedView
 editor/load/    LoadController      load in a background task, parse, stale-cache check and
-                                    "Try to repair", LFS errors, onDocumentLoaded spare tail
+                                    "Try to repair", LFS errors, onDocumentLoaded spare tail;
+                                    resets search and the goto field on every load
 editor/save/    SaveController      requestSave/saveBlocking, rewrite confirm, writability and
                                     external-change checks, writeBytes (origin = panel), write
                                     listener and file watcher, reload, applyPendingExternalWrite
@@ -486,7 +588,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 520 tests, 130 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 591 tests, 130 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
@@ -529,7 +631,44 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   moving the selection, the recompute keeping the current match when an earlier one disappears, a
   new query cancelling the background search and its stale results, next/previous keys being bound
   only while the bar is open (and navigating through the actions), the next/previous keys not
-  firing while the in-place cell editor is open, and dispose. Merge tests:
+  firing while the in-place cell editor is open, and dispose. Go to cell tests:
+  `GotoCellParserTest` (bare row/column and merged tokens (`5`, `C`, `B8`, `AB12`) and
+  case-insensitive column letters, sheet block combined with bare tokens (`C`, `7`, `B8`),
+  inherited column/row, sheet names matched case-insensitively including Cyrillic, one-based
+  sheet numbers with hidden sheets, a lone numeric block as a sheet and out-of-range, empty or
+  quoted-empty blocks as parse errors, quoted names taken literally, unknown/out-of-range
+  sheets, legacy bracketed coordinate forms rejected (`[A][5]`, `[B][5]`, `[B][8]`, `[B]`, `[C]`,
+  `[Данные][7]`, `[NoSuch]`, `B[8]`), a sheet named like a column letter winning over the
+  coordinate reading (`[B]5` selects a sheet named `B`, an unresolved `[B]` is null), mixed
+  coordinate forms and spaces inside a bare token rejected, clamping of oversized rows,
+  columns and huge numbers, an inherited coordinate clamped on a smaller sheet, row 0 as a
+  parse error, the sheet-only same-cell-or-A1 asymmetry, malformed input, doubled square
+  brackets rejected, whitespace around blocks, the layout fallback for sheet names and column
+  letters with a literal match winning over the swapped one, the 26 letter pairs and the 14
+  sign-key pairs in both directions and shifts (including signs mixed with letters, `[<.l;tn]`
+  for the sheet `Бюджет`), quotes stripped before the sign swap and signs never acting as a
+  column or bare token, a wrong-layout name containing `ъ` resolving as the whole block
+  (sheet `съесть` via `[c]tcnm]`, with a token `[c]tcnm]B5` and a quoted `["c]tcnm"]`),
+  the block ending at the last bracket (with sheets `c` and `съесть`, `[c]` selects `c` and
+  `[c]tcnm]` selects `съесть`), and unresolvable content with stray brackets (`[zz]qq]`) or
+  trailing brackets after an empty block (`[]x]`) returning null, and the canonical
+  `[Name]B5` format round-trip with quoting),
+  `XlsGotoFieldTest` (Enter/Esc callbacks, whole-text selection, the bundle tooltip and
+  accessible name), the goto cases of
+  `XlsKeyBindingsTest` (fallback `Ctrl+G`/`⌘G`, a rebound shortcut, Alt/two-stroke fallback,
+  collisions with copy/find) and `GridKeyBindingsTest` (the grid leaves the goto strokes free),
+  and `XlsEditorPanelTest` (the shortcut bound on the whole editor, the focus regression of
+  grid -> field versus leaving the field, prefill with full selection, reopen keeping the
+  typed text, submit (`D10`), a bare merged token (`C7`), a jump by sheet name (including a
+  mixed-case Cyrillic name `[пРиМеЧаНиЯ]A1` and a name typed in the wrong layout,
+  `[ghbvtxfybz]A1`) and by hidden sheet number (`[3]A1`), invalid input (`[NoSuch]A1`, junk)
+  keeping the field and the selection, Esc, clamping (`ZZZ999999`), a merged target selecting
+  its anchor (`[Форматирование]B11`), the
+  in-place editor guard (the shortcut and `open()` do not open the field while a cell is being
+  edited and open it after the edit is cancelled), the field being reset by a document reload
+  (a write made outside the IDE), dispose with the field open; the sheet-only asymmetry is
+  covered by `GotoCellParserTest` because the fixture gives every sheet the same padded
+  extent). Merge tests:
   `MergeEngineTest` (the cell rules, sheet and line alignment, inserted/dropped sheets,
   structural conflicts, the base index of every sheet kind), `MergeWriterTest` (journal plan and
   render in both containers, values and number formats from theirs, formatting kept from

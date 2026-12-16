@@ -22,6 +22,9 @@ import javax.swing.KeyStroke
  * actions and fall back to `F3` / `Shift+F3` (the default on Windows, Linux and macOS, so the
  * fallback ignores the platform menu modifier) and are dropped when another grid command or find
  * already uses the stroke; find previous additionally never reuses the stroke of find next.
+ * Go to cell follows the keymap's `GotoLine` action (`Ctrl+G` on Windows and Linux, `⌘L` on
+ * macOS) and falls back to `Ctrl+G` (`⌘G` on macOS) when the action has no single-stroke binding;
+ * it is dropped when any grid command or find command already uses the stroke.
  * Without a platform (plain unit tests) or without a binding for an action, the fallback is used.
  */
 internal class XlsKeyBindings(
@@ -34,8 +37,10 @@ internal class XlsKeyBindings(
     val find: List<KeyStroke>,
     val findNext: List<KeyStroke>,
     val findPrevious: List<KeyStroke>,
+    val gotoCell: List<KeyStroke>,
 ) {
     companion object {
+        const val ACTION_GOTO_LINE = "GotoLine"
         fun fromPlatform(): XlsKeyBindings = forMenuMask(menuShortcutMask()) { actionId ->
             if (ApplicationManager.getApplication() == null) {
                 emptyList()
@@ -60,6 +65,7 @@ internal class XlsKeyBindings(
             val keymapFind = singleStrokes(ideShortcuts(IdeActions.ACTION_FIND))
             val keymapFindNext = singleStrokes(ideShortcuts(IdeActions.ACTION_FIND_NEXT))
             val keymapFindPrevious = singleStrokes(ideShortcuts(IdeActions.ACTION_FIND_PREVIOUS))
+            val keymapGoto = singleStrokes(ideShortcuts(ACTION_GOTO_LINE))
 
             val undo = keymapUndo.ifEmpty { listOf(KeyStroke.getKeyStroke(KeyEvent.VK_Z, menuMask)) }
             val redo = buildList {
@@ -89,8 +95,13 @@ internal class XlsKeyBindings(
                 listOf(KeyStroke.getKeyStroke(KeyEvent.VK_F3, InputEvent.SHIFT_DOWN_MASK))
             }
             val findPrevious = findPreviousBase.filter { it !in occupiedFind && it !in findNext }.distinct()
+            val gotoBase = keymapGoto.ifEmpty { listOf(KeyStroke.getKeyStroke(KeyEvent.VK_G, menuMask)) }
+            val occupiedGoto = occupiedFind + findNext + findPrevious
+            val gotoCell = gotoBase.filter { it !in occupiedGoto }.distinct()
 
-            return XlsKeyBindings(undo, redo, copy, paste, pasteValues, pasteFormat, find, findNext, findPrevious)
+            return XlsKeyBindings(
+                undo, redo, copy, paste, pasteValues, pasteFormat, find, findNext, findPrevious, gotoCell,
+            )
         }
 
         /** Paste with one more modifier, skipping combinations another grid command already uses. */
