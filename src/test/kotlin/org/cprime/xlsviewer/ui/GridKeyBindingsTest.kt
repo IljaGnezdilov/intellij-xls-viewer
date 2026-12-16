@@ -94,6 +94,19 @@ class GridKeyBindingsTest {
     }
 
     @Test
+    fun `the grid leaves the find next stroke free`() {
+        val grid = XlsGridComponent()
+        grid.onFind = {}
+        grid.installKeyBindings(XlsKeyBindings.fromPlatform())
+
+        val inputMap = grid.getInputMap(JComponent.WHEN_FOCUSED)
+        val bindings = XlsKeyBindings.fromPlatform()
+        for (stroke in bindings.findNext + bindings.findPrevious) {
+            assertNull(inputMap.get(stroke), "the grid must not swallow $stroke")
+        }
+    }
+
+    @Test
     fun `find does not fire while a cell is being edited`() {
         val grid = XlsGridComponent()
         grid.editingEnabled = true

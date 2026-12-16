@@ -9,7 +9,6 @@ import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.ui.XlsHeaderLayout
 import org.cprime.xlsviewer.ui.XlsToggleButton
 import org.cprime.xlsviewer.ui.XlsToolbarButton
-import java.awt.Dimension
 import java.awt.event.ActionEvent
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
@@ -18,7 +17,6 @@ import javax.swing.BorderFactory
 import javax.swing.JComponent
 import javax.swing.JPanel
 import javax.swing.KeyStroke
-import javax.swing.SwingConstants
 import javax.swing.UIManager
 import javax.swing.event.DocumentEvent
 import javax.swing.event.DocumentListener
@@ -34,8 +32,10 @@ import javax.swing.event.DocumentListener
  *
  * The bar owns no search state: the host wires [onChanged], [onNext], [onPrevious] and [onClose]
  * and pushes the status back with [showResult], [showNoMatches], [showSearching] and
- * [clearStatus]. Enter jumps to the next match, Shift+Enter to the previous one and Esc closes
- * the bar.
+ * [clearStatus]. Enter or Down jumps to the next match, Shift+Enter or Up to the previous one and
+ * Esc closes the bar. The counter takes the width of its text only, so with an empty status the
+ * ‹ › buttons sit right next to each other; the ‹ › buttons carry the platform's
+ * PreviousOccurence/NextOccurence icons, like the IDE's own find bar.
  */
 class XlsSearchBar : JPanel(XlsHeaderLayout(leftCount = 1, actionsRightAligned = false)) {
 
@@ -54,9 +54,9 @@ class XlsSearchBar : JPanel(XlsHeaderLayout(leftCount = 1, actionsRightAligned =
     internal val queryField = JBTextField()
     internal val scopeToggle = XlsToggleButton(AllIcons.Actions.Find, AllIcons.Actions.FindEntireFile)
     internal val matchCaseToggle = XlsToggleButton(AllIcons.Actions.MatchCase, AllIcons.Actions.MatchCaseSelected)
-    internal val prevButton = XlsToolbarButton("\u2039", square = true)
+    internal val prevButton = XlsToolbarButton(square = true)
     internal val counterLabel = JBLabel()
-    internal val nextButton = XlsToolbarButton("\u203A", square = true)
+    internal val nextButton = XlsToolbarButton(square = true)
     internal val closeButton = XlsToolbarButton(square = true)
 
     /** The current query text. */
@@ -106,12 +106,8 @@ class XlsSearchBar : JPanel(XlsHeaderLayout(leftCount = 1, actionsRightAligned =
         matchCaseToggle.addActionListener { onChanged?.invoke() }
         styleNavButton(prevButton, "search.prev") { onPrevious?.invoke() }
         styleNavButton(nextButton, "search.next") { onNext?.invoke() }
-        // Fixed preferred width: XlsHeaderLayout measures preferred sizes only, so a stable
-        // width keeps ‹ › from shifting when the status text swaps between "Searching…",
-        // "m of N", "No matches" and the truncated variants; the width covers the longest
-        // status of both bundles at any UI scale.
-        counterLabel.horizontalAlignment = SwingConstants.CENTER
-        counterLabel.preferredSize = Dimension(JBUI.scale(140), counterLabel.preferredSize.height)
+        prevButton.icon = AllIcons.Actions.PreviousOccurence
+        nextButton.icon = AllIcons.Actions.NextOccurence
         closeButton.icon = AllIcons.Actions.Close
         styleNavButton(closeButton, "search.close") { onClose?.invoke() }
 
@@ -207,6 +203,8 @@ class XlsSearchBar : JPanel(XlsHeaderLayout(leftCount = 1, actionsRightAligned =
             KeyStroke.getKeyStroke(KeyEvent.VK_ENTER, InputEvent.SHIFT_DOWN_MASK),
             "xls-search-previous",
         )
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_UP, 0), "xls-search-previous")
+        inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_DOWN, 0), "xls-search-next")
         inputMap.put(KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0), "xls-search-close")
         actionMap.put("xls-search-next", object : AbstractAction() {
             override fun actionPerformed(event: ActionEvent) {

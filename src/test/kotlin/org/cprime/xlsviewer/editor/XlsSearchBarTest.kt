@@ -1,9 +1,11 @@
 package org.cprime.xlsviewer.editor
 
+import com.intellij.icons.AllIcons
 import com.intellij.util.ui.JBUI
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.awt.Dimension
@@ -76,6 +78,19 @@ class XlsSearchBarTest {
     }
 
     @Test
+    fun `Up and Down in the query field fire previous and next`() {
+        val bar = XlsSearchBar()
+        var next = 0
+        var previous = 0
+        bar.onNext = { next++ }
+        bar.onPrevious = { previous++ }
+        fireQueryKey(bar, KeyStroke.getKeyStroke(KeyEvent.VK_DOWN, 0))
+        fireQueryKey(bar, KeyStroke.getKeyStroke(KeyEvent.VK_UP, 0))
+        assertEquals(1, next)
+        assertEquals(1, previous)
+    }
+
+    @Test
     fun `the buttons fire the same callbacks as the keys`() {
         val bar = XlsSearchBar()
         var next = 0
@@ -115,6 +130,52 @@ class XlsSearchBarTest {
         bar.clearStatus()
         assertEquals("", bar.counterLabel.text)
         assertFalse(bar.nextButton.isEnabled)
+    }
+
+    @Test
+    fun `the status text is visible and the counter shrinks to its text width`() {
+        val bar = XlsSearchBar()
+        assertEquals(0, bar.counterLabel.preferredSize.width)
+
+        bar.showResult(1, 3, false)
+        val shown = bar.counterLabel.preferredSize
+        assertTrue(shown.width > 0, "the counter of a shown status must have a width: $shown")
+        assertTrue(shown.height > 0, "the counter of a shown status must have a height: $shown")
+
+        bar.size = Dimension(JBUI.scale(1000), JBUI.scale(200))
+        bar.doLayout()
+        val bounds = bar.counterLabel.bounds
+        assertTrue(bounds.width > 0 && bounds.height > 0, "the counter must get real bounds: $bounds")
+
+        bar.clearStatus()
+        assertEquals(0, bar.counterLabel.preferredSize.width)
+        bar.doLayout()
+        val hgap = JBUI.scale(4)
+        val gap = bar.nextButton.bounds.x - (bar.prevButton.bounds.x + bar.prevButton.width)
+        assertTrue(gap <= 2 * hgap, "an empty counter must collapse the gap between ‹ ›: $gap")
+    }
+
+    @Test
+    fun `no matches and searching statuses have a visible height`() {
+        val bar = XlsSearchBar()
+        bar.showNoMatches()
+        assertEquals(XlsViewerBundle.message("search.notFound"), bar.counterLabel.text)
+        val noMatches = bar.counterLabel.preferredSize
+        assertTrue(noMatches.width > 0 && noMatches.height > 0, "No matches must be visible: $noMatches")
+
+        bar.showSearching()
+        assertEquals(XlsViewerBundle.message("search.searching"), bar.counterLabel.text)
+        val searching = bar.counterLabel.preferredSize
+        assertTrue(searching.width > 0 && searching.height > 0, "Searching must be visible: $searching")
+    }
+
+    @Test
+    fun `the navigation buttons carry the platform occurrence icons`() {
+        val bar = XlsSearchBar()
+        assertSame(AllIcons.Actions.PreviousOccurence, bar.prevButton.icon)
+        assertSame(AllIcons.Actions.NextOccurence, bar.nextButton.icon)
+        assertEquals("", bar.prevButton.text)
+        assertEquals("", bar.nextButton.text)
     }
 
     @Test

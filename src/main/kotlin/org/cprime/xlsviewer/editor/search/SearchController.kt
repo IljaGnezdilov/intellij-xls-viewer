@@ -53,6 +53,8 @@ internal class SearchController(
      */
     var backgroundSearchThreshold: Long = WorkbookSearch.BACKGROUND_CELL_THRESHOLD
     private var findStrokes: List<KeyStroke> = emptyList()
+    private var nextStrokes: List<KeyStroke> = emptyList()
+    private var previousStrokes: List<KeyStroke> = emptyList()
     private var escStroke: KeyStroke? = null
     private var searchKeyFocusListener: FocusListener? = null
     private val LOG = Logger.getInstance(XlsEditorPanel::class.java)
@@ -64,9 +66,9 @@ internal class SearchController(
         chrome.searchBar.onClose = { close() }
         chrome.grid.onFind = { open() }
         // The active keymap can change while the editor is open; re-reading the find strokes
-        // when the grid gets its focus back keeps the panel bindings in step (the grid rebinds
-        // its own there). The panel itself never becomes the focus owner, so the listener
-        // lives on the grid.
+        // when the grid or the query field gets its focus back keeps the panel bindings in step
+        // (the grid rebinds its own there). The panel itself never becomes the focus owner, so
+        // the listener lives on both components that can hold the focus inside it.
         val focusListener = object : FocusAdapter() {
             override fun focusGained(event: FocusEvent) {
                 installSearchKeys()
@@ -74,11 +76,22 @@ internal class SearchController(
         }
         searchKeyFocusListener = focusListener
         chrome.grid.addFocusListener(focusListener)
+        chrome.searchBar.queryField.addFocusListener(focusListener)
         keysHost.actionMap.put("xls-open-search", object : AbstractAction() {
             override fun actionPerformed(event: ActionEvent) = open()
         })
         keysHost.actionMap.put("xls-search-close", object : AbstractAction() {
             override fun actionPerformed(event: ActionEvent) = close()
+        })
+        keysHost.actionMap.put("xls-search-next", object : AbstractAction() {
+            override fun actionPerformed(event: ActionEvent) {
+                if (!chrome.grid.isEditing) navigateSearch(1)
+            }
+        })
+        keysHost.actionMap.put("xls-search-previous", object : AbstractAction() {
+            override fun actionPerformed(event: ActionEvent) {
+                if (!chrome.grid.isEditing) navigateSearch(-1)
+            }
         })
         installSearchKeys()
     }
@@ -104,6 +117,7 @@ internal class SearchController(
         chrome.searchBar.isVisible = true
         chrome.headerPanel?.revalidate()
         installSearchEscape(true)
+        installSearchKeys()
         chrome.searchBar.focusQuery(selectAll = true)
         if (chrome.searchBar.query.isNotEmpty()) scheduleSearch(jump = true) else clearSearch()
     }
@@ -133,6 +147,7 @@ internal class SearchController(
         clearSearch()
         chrome.searchBar.isVisible = false
         installSearchEscape(false)
+        installSearchKeys()
         chrome.headerPanel?.revalidate()
     }
 
@@ -326,18 +341,39 @@ internal class SearchController(
         scheduleSearch(jump = false)
     }
 
-    /** Binds the IDE find strokes on the panel; re-installing removes the previous ones first. */
+    /**
+     * Binds the IDE find strokes on the panel; re-installing removes the previous ones first.
+     * The find next/previous strokes exist only while the bar is open, so they never steal the
+     * platform shortcuts from anything else in a plain workbook view. The keymap is re-read on
+     * every call, which is why the grid and the query field re-install it when they gain focus.
+     */
     private fun installSearchKeys() {
         val inputMap = keysHost.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
         for (stroke in findStrokes) inputMap.remove(stroke)
-        findStrokes = XlsKeyBindings.fromPlatform().find
+        for (stroke in nextStrokes) inputMap.remove(stroke)
+        for (stroke in previousStrokes) inputMap.remove(stroke)
+        val bindings = XlsKeyBindings.fromPlatform()
+        findStrokes = bindings.find
         for (stroke in findStrokes) inputMap.put(stroke, "xls-open-search")
+        if (chrome.searchBar.isVisible) {
+            nextStrokes = bindings.findNext
+            previousStrokes = bindings.findPrevious
+            for (stroke in nextStrokes) inputMap.put(stroke, "xls-search-next")
+            for (stroke in previousStrokes) inputMap.put(stroke, "xls-search-previous")
+        } else {
+            nextStrokes = emptyList()
+            previousStrokes = emptyList()
+        }
     }
 
     private fun uninstallSearchKeys() {
         val inputMap = keysHost.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
         for (stroke in findStrokes) inputMap.remove(stroke)
+        for (stroke in nextStrokes) inputMap.remove(stroke)
+        for (stroke in previousStrokes) inputMap.remove(stroke)
         findStrokes = emptyList()
+        nextStrokes = emptyList()
+        previousStrokes = emptyList()
         installSearchEscape(false)
     }
 
@@ -355,7 +391,10 @@ internal class SearchController(
         chrome.searchBar.onPrevious = null
         chrome.searchBar.onClose = null
         chrome.grid.onFind = null
-        searchKeyFocusListener?.let { chrome.grid.removeFocusListener(it) }
+        searchKeyFocusListener?.let {
+            chrome.grid.removeFocusListener(it)
+            chrome.searchBar.queryField.removeFocusListener(it)
+        }
         searchKeyFocusListener = null
         uninstallSearchKeys()
     }

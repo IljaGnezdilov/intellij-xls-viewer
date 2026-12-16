@@ -85,15 +85,19 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
   the magnifier button in the toolbar opens the search bar under the toolbar;
 - the bar has the query field, the "whole workbook, including hidden sheets" toggle (off by
   default: only the current sheet is searched), the "match case" toggle (off by default: case
-  is ignored), `‹` / `›` navigation, the `m of N` counter (`m of N+` only when matches remain
-  past the 100 000 limit) and a close button (`×`); the bar stays on one row while it fits and
-  moves the actions below the query field when the editor gets narrow;
+  is ignored), the `‹` / `›` navigation buttons (they use the IDE find bar's own arrow icons),
+  the `m of N` counter between them (`m of N+` only when matches remain past the 100 000 limit;
+  the counter disappears when there is no status) and a close button (`×`); the bar stays on
+  one row while it fits and moves the actions below the query field when the editor gets narrow;
 - search runs as you type: every match on the shown sheet gets a light tint, the active match
   a stronger tint and an outline;
 - the query is matched against the displayed cell text — formatted numbers and dates, booleans
   and cached formula results — never against the formula source; hidden rows and columns are
   skipped;
-- `Enter` / `›` and `Shift+Enter` / `‹` move to the next/previous match, wrapping at the ends;
+- `Enter` / `Down` / `›` and `Shift+Enter` / `Up` / `‹` move to the next/previous match,
+  wrapping at the ends; `F3` / `Shift+F3` do the same while the bar is open (they follow the IDE
+  keymap like `Ctrl+F`, with `F3` / `Shift+F3` as the fallback); the diff and merge views have
+  no search, so their shortcuts are untouched;
   jumping to a match on another sheet (a hidden one included) switches to that sheet. "No
   matches" appears in the counter, and a large workbook shows "Searching…" while the
   background scan runs (it is cancelled by a new query, closing the bar, a reload or closing
@@ -465,10 +469,10 @@ ui/      GridGeometry       prefix sums of heights/widths, binary search for a c
          XlsHeaders         row/column headers, marker dots, corner
          XlsSheetTabs       sheet tabs with dots and tab colors
          XlsToggleButton    flat toggle button with a selected state (search filters)
-         XlsKeyBindings     undo/redo/copy/paste/find strokes from the IDE keymap
+         XlsKeyBindings     undo/redo/copy/paste/find/next/previous strokes from the IDE keymap
          XlsTheme           colors matching the IDE theme, "Excel colors", diff and search colors
 editor/  XlsFileEditorProvider / XlsFileEditor / XlsEditorPanel
-         XlsSearchBar       the query bar under the editor toolbar
+         XlsSearchBar       the query bar under the editor toolbar (platform icons, auto-width counter)
 search/  WorkbookSearch     substring search over displayed cell text (pure, thread-safe)
 edit/    WorkbookWriter / WorkbookFileWriter   POI journal replay + guarded file write
          PortableStyles                     cell style description -> POI style record

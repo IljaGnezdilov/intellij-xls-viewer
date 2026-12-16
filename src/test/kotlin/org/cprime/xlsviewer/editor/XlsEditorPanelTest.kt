@@ -18,6 +18,7 @@ import org.cprime.xlsviewer.model.CellRange
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createFormattingSample
 import org.cprime.xlsviewer.ui.XlsClipboard
+import org.cprime.xlsviewer.ui.XlsKeyBindings
 import org.cprime.xlsviewer.ui.XlsToolbarButton
 import java.awt.Component
 import java.awt.Container
@@ -988,6 +989,93 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
             panel.searchCountForTests(),
         )
         assertTrue("the stale marks must be gone", panel.gridForTests().searchMatches.isEmpty())
+        panel.dispose()
+    }
+
+    fun testSearchNextAndPreviousKeysAreBoundOnlyWhileTheBarIsOpen() {
+        val panel = loadFormattingPanel("search-next.xls")
+        val bar = panel.searchBarForTests()
+        val inputMap = panel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        val bindings = XlsKeyBindings.fromPlatform()
+        val nextStroke = bindings.findNext.first()
+        val previousStroke = bindings.findPrevious.first()
+        assertNull("the find next stroke must stay free while the bar is closed", inputMap.get(nextStroke))
+        assertNull(
+            "the find previous stroke must stay free while the bar is closed",
+            inputMap.get(previousStroke),
+        )
+
+        panel.openSearchForTests()
+        bar.queryField.text = "Logitech"
+        assertEquals(3, panel.searchCountForTests())
+        assertEquals(0, panel.currentSearchForTests())
+        assertEquals("xls-search-next", inputMap.get(nextStroke))
+        assertEquals("xls-search-previous", inputMap.get(previousStroke))
+
+        val nextAction = panel.actionMap[inputMap[nextStroke]]
+        assertNotNull(nextAction)
+        nextAction!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "next"))
+        assertEquals(1, panel.currentSearchForTests())
+        assertEquals(5, panel.gridForTests().activeRow)
+
+        val previousAction = panel.actionMap[inputMap[previousStroke]]
+        assertNotNull(previousAction)
+        previousAction!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "previous"))
+        assertEquals(0, panel.currentSearchForTests())
+        assertEquals(4, panel.gridForTests().activeRow)
+
+        panel.closeSearchForTests()
+        assertNull("closing the bar unbinds find next", inputMap.get(nextStroke))
+        assertNull("closing the bar unbinds find previous", inputMap.get(previousStroke))
+
+        panel.openSearchForTests()
+        assertEquals("reopening the bar restores find next", "xls-search-next", inputMap.get(nextStroke))
+        assertEquals(
+            "reopening the bar restores find previous",
+            "xls-search-previous",
+            inputMap.get(previousStroke),
+        )
+        panel.closeSearchForTests()
+        panel.dispose()
+    }
+
+    fun testSearchNextAndPreviousKeysDoNotFireWhileACellIsBeingEdited() {
+        // A distinct file name: the last viewed position is persisted per file path, and a
+        // re-used fixture name would leak the caret of a previous test into this load.
+        val panel = loadFormattingPanel("search-edit-guard.xls")
+        val grid = panel.gridForTests()
+        panel.openSearchForTests()
+        panel.searchBarForTests().queryField.text = "Logitech"
+        assertEquals(3, panel.searchCountForTests())
+        assertEquals(0, panel.currentSearchForTests())
+        assertEquals("the search must land on the first match", 4, grid.activeRow)
+
+        val inputMap = panel.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT)
+        val bindings = XlsKeyBindings.fromPlatform()
+        val nextAction = panel.actionMap[inputMap[bindings.findNext.first()]]
+        val previousAction = panel.actionMap[inputMap[bindings.findPrevious.first()]]
+        assertNotNull(nextAction)
+        assertNotNull(previousAction)
+
+        grid.beginEdit(grid.activeRow, grid.activeCol)
+        assertTrue("the cell editor must be open for the guard", grid.isEditing)
+
+        nextAction!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "next"))
+        previousAction!!.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "previous"))
+        assertEquals(
+            "find next must not move while a cell is being edited",
+            0,
+            panel.currentSearchForTests(),
+        )
+        assertEquals("find previous must not move either", 4, grid.activeRow)
+
+        grid.cancelEdit()
+        assertFalse(grid.isEditing)
+        nextAction.actionPerformed(ActionEvent(panel, ActionEvent.ACTION_PERFORMED, "next"))
+        assertEquals("the editing guard was the only barrier", 1, panel.currentSearchForTests())
+        assertEquals(5, grid.activeRow)
+
+        panel.closeSearchForTests()
         panel.dispose()
     }
 

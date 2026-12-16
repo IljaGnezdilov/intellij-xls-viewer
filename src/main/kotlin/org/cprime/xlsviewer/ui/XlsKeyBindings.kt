@@ -18,8 +18,11 @@ import javax.swing.KeyStroke
  * derived from the paste shortcut by adding Shift or Alt: `Ctrl+Shift+V` / `Ctrl+Alt+V` on
  * Windows and Linux, `⌘⇧V` / `⌘⌥V` on macOS, and the same letters if the user rebound paste.
  * Find falls back to `Ctrl+F` (`⌘F` on macOS) and is dropped when another grid command already
- * uses its stroke. Without a platform (plain unit tests) or without a binding for the action, the
- * platform menu modifier is used.
+ * uses its stroke. Find next and find previous follow the keymap's `FindNext` / `FindPrevious`
+ * actions and fall back to `F3` / `Shift+F3` (the default on Windows, Linux and macOS, so the
+ * fallback ignores the platform menu modifier) and are dropped when another grid command or find
+ * already uses the stroke; find previous additionally never reuses the stroke of find next.
+ * Without a platform (plain unit tests) or without a binding for an action, the fallback is used.
  */
 internal class XlsKeyBindings(
     val undo: List<KeyStroke>,
@@ -29,6 +32,8 @@ internal class XlsKeyBindings(
     val pasteValues: List<KeyStroke>,
     val pasteFormat: List<KeyStroke>,
     val find: List<KeyStroke>,
+    val findNext: List<KeyStroke>,
+    val findPrevious: List<KeyStroke>,
 ) {
     companion object {
         fun fromPlatform(): XlsKeyBindings = forMenuMask(menuShortcutMask()) { actionId ->
@@ -53,6 +58,8 @@ internal class XlsKeyBindings(
             val keymapCopy = singleStrokes(ideShortcuts(IdeActions.ACTION_COPY))
             val keymapPaste = singleStrokes(ideShortcuts(IdeActions.ACTION_PASTE))
             val keymapFind = singleStrokes(ideShortcuts(IdeActions.ACTION_FIND))
+            val keymapFindNext = singleStrokes(ideShortcuts(IdeActions.ACTION_FIND_NEXT))
+            val keymapFindPrevious = singleStrokes(ideShortcuts(IdeActions.ACTION_FIND_PREVIOUS))
 
             val undo = keymapUndo.ifEmpty { listOf(KeyStroke.getKeyStroke(KeyEvent.VK_Z, menuMask)) }
             val redo = buildList {
@@ -75,8 +82,15 @@ internal class XlsKeyBindings(
             val pasteFormat = derive(paste, InputEvent.ALT_DOWN_MASK, occupied)
             val allOccupied = occupied + pasteValues + pasteFormat
             val find = findBase.filter { it !in allOccupied }.distinct()
+            val occupiedFind = allOccupied + find
+            val findNextBase = keymapFindNext.ifEmpty { listOf(KeyStroke.getKeyStroke(KeyEvent.VK_F3, 0)) }
+            val findNext = findNextBase.filter { it !in occupiedFind }.distinct()
+            val findPreviousBase = keymapFindPrevious.ifEmpty {
+                listOf(KeyStroke.getKeyStroke(KeyEvent.VK_F3, InputEvent.SHIFT_DOWN_MASK))
+            }
+            val findPrevious = findPreviousBase.filter { it !in occupiedFind && it !in findNext }.distinct()
 
-            return XlsKeyBindings(undo, redo, copy, paste, pasteValues, pasteFormat, find)
+            return XlsKeyBindings(undo, redo, copy, paste, pasteValues, pasteFormat, find, findNext, findPrevious)
         }
 
         /** Paste with one more modifier, skipping combinations another grid command already uses. */

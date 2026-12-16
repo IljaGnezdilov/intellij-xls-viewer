@@ -200,4 +200,72 @@ class XlsKeyBindingsTest {
             collidePaste.pasteValues,
         )
     }
+
+    @Test
+    fun `find next and previous fall back to F3 and Shift+F3`() {
+        val windows = XlsKeyBindings.forMenuMask(ctrl)
+        assertEquals(listOf(stroke(KeyEvent.VK_F3)), windows.findNext)
+        assertEquals(listOf(stroke(KeyEvent.VK_F3, InputEvent.SHIFT_DOWN_MASK)), windows.findPrevious)
+
+        val mac = XlsKeyBindings.forMenuMask(meta)
+        assertEquals(listOf(stroke(KeyEvent.VK_F3)), mac.findNext)
+        assertEquals(listOf(stroke(KeyEvent.VK_F3, InputEvent.SHIFT_DOWN_MASK)), mac.findPrevious)
+    }
+
+    @Test
+    fun `a rebound find next and previous shortcut is honoured`() {
+        val bindings = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            when (actionId) {
+                IdeActions.ACTION_FIND_NEXT -> listOf(shortcut(KeyEvent.VK_N, ctrl))
+                IdeActions.ACTION_FIND_PREVIOUS -> listOf(shortcut(KeyEvent.VK_P, ctrl))
+                else -> emptyList()
+            }
+        }
+
+        assertEquals(listOf(stroke(KeyEvent.VK_N, ctrl)), bindings.findNext)
+        assertEquals(listOf(stroke(KeyEvent.VK_P, ctrl)), bindings.findPrevious)
+    }
+
+    @Test
+    fun `alt based and two stroke find next shortcuts fall back to F3`() {
+        val bindings = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId != IdeActions.ACTION_FIND_NEXT) {
+                emptyList()
+            } else {
+                listOf(
+                    shortcut(KeyEvent.VK_F3, InputEvent.ALT_DOWN_MASK),
+                    KeyboardShortcut(stroke(KeyEvent.VK_G, ctrl), stroke(KeyEvent.VK_N, ctrl)),
+                )
+            }
+        }
+
+        assertEquals(listOf(stroke(KeyEvent.VK_F3)), bindings.findNext)
+    }
+
+    @Test
+    fun `find next and previous drop a stroke another command already uses`() {
+        // the user bound FindNext to the copy stroke
+        val collideCopy = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId == IdeActions.ACTION_FIND_NEXT) listOf(shortcut(KeyEvent.VK_C, ctrl)) else emptyList()
+        }
+        assertTrue(collideCopy.findNext.isEmpty(), "find next must not shadow the grid copy")
+
+        // FindPrevious bound to the find stroke
+        val collideFind = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId == IdeActions.ACTION_FIND_PREVIOUS) listOf(shortcut(KeyEvent.VK_F, ctrl)) else emptyList()
+        }
+        assertEquals(listOf(stroke(KeyEvent.VK_F, ctrl)), collideFind.find)
+        assertTrue(collideFind.findPrevious.isEmpty(), "find previous must not shadow find")
+
+        // FindPrevious bound to the same stroke as FindNext
+        val collideNext = XlsKeyBindings.forMenuMask(ctrl) { actionId ->
+            if (actionId == IdeActions.ACTION_FIND_NEXT || actionId == IdeActions.ACTION_FIND_PREVIOUS) {
+                listOf(shortcut(KeyEvent.VK_G, ctrl))
+            } else {
+                emptyList()
+            }
+        }
+        assertEquals(listOf(stroke(KeyEvent.VK_G, ctrl)), collideNext.findNext)
+        assertTrue(collideNext.findPrevious.isEmpty(), "find previous must not reuse the find next stroke")
+    }
 }
