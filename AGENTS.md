@@ -281,7 +281,10 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsKeyBindings        undo/redo/copy/paste/find strokes from the IDE keymap (plus
                                Shift/Alt paste variants), macOS-aware
          XlsTheme              IDE-theme colors, "Excel colors", diff colors, search colors
-editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorPanel, XlsEditorState
+editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorState
+         XlsEditorPanel         thin coordinator: callback wiring, refresh/status/action updates,
+                                dispose order, delegating to the zone controllers below (the
+                                *ForTests hooks stay on the panel; external API is unchanged)
          XlsFileStatusProvider  modified file status for the tab and the project view (no writing)
          XlsSearchBar           query bar under the editor toolbar on XlsHeaderLayout: query
                                 field, scope and match-case toggles, counter, ‹ › navigation,
@@ -291,6 +294,25 @@ editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorPanel, XlsEditorState
          XlsClosePrompt        applies the same policy to closes that skip the pre-close check
          XlsEditorLifecycle    pre-close check and project-close veto
          WorkbookEditors       workbook editors of one file across every open project
+editor/state/   EditorPanelState    shared document state: document/editSession/loadedStamp,
+                                    readOnly and size-limit flags, saving/busy, external-write
+                                    flags, disposed, locale, isModified, editableNow()
+editor/ui/      EditorChrome        Swing chrome: grid, headers, tabs, sheet picker, toolbar,
+                                    cards, search bar, status, zoom; theme/settings apply, combo
+                                    guard and SheetItem (contains no document logic)
+editor/search/  SearchController    search state, bar callbacks, synchronous and background scan,
+                                    highlights, navigation, find/Esc handling
+editor/edit/    EditController      cell commit, clear contents/formatting, paste (clipboard/HTML),
+                                    undo/redo, structural render, discardChanges
+editor/sheets/  SheetController     sheet selection and tab/picker sync, add/rename/delete sheet,
+                                    zoom, persist/capture/restore state, applyLoadedView
+editor/load/    LoadController      load in a background task, parse, stale-cache check and
+                                    "Try to repair", LFS errors, onDocumentLoaded spare tail
+editor/save/    SaveController      requestSave/saveBlocking, rewrite confirm, writability and
+                                    external-change checks, writeBytes (origin = panel), write
+                                    listener and file watcher, reload, applyPendingExternalWrite
+editor/menu/    ContextMenus        context menus for cells, rows, columns and sheet tabs (no
+                                    own state)
 diff/    XlsDiffTool, XlsDiffToolRegistrar, XlsDiffViewer, XlsDiffPanel
          SheetDiffer           sheet pairing by name/position/similarity, row/column alignment,
                                patience diff
@@ -783,7 +805,7 @@ Only when explicitly asked to release:
     persisted. A plain refresh only re-reads attributes, which match the disk (the failed write
     reset the timestamp), so neither `VfsUtil.markDirtyAndRefresh` nor "Reload All from Disk"
     drops that copy. Therefore:
-    - `XlsEditorPanel.writeBytes` probes the file with a write-only `FileChannel` (no
+    - `SaveController.writeBytes` probes the file with a write-only `FileChannel` (no
       `TRUNCATE_EXISTING`) and shows `edit.save.locked.*` instead of writing;
     - `XlsEditorPanel.load` distinguishes a stale cached copy from a damaged file by parsing
       the disk copy and shows `error.staleCache.*` with the "Try to repair" button, which
