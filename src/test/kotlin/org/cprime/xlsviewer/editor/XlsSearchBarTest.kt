@@ -208,6 +208,35 @@ class XlsSearchBarTest {
     }
 
     @Test
+    fun `canToggle false keeps both toggles as they are and silences onChanged`() {
+        val bar = XlsSearchBar()
+        var changes = 0
+        bar.onChanged = { changes++ }
+        bar.canToggle = { false }
+
+        // A refused click from the unselected state: the click reaches the button model, which
+        // swaps isSelected before the action fires; the guard must swap it back inside the same
+        // EDT dispatch, so only the original state is ever observable and onChanged stays quiet.
+        bar.scopeToggle.doClick()
+        assertFalse(bar.scopeToggle.isSelected, "the refused scope click must leave the toggle unselected")
+        bar.matchCaseToggle.doClick()
+        assertFalse(bar.matchCaseToggle.isSelected, "the refused match-case click must leave the toggle unselected")
+        assertEquals(0, changes, "a refused click must not schedule a search")
+
+        // The programmatic setters are deliberately NOT guarded, so they set the selected state
+        // (and keep reporting) while clicks on both toggles stay refused in the other direction.
+        bar.matchCase = true
+        bar.entireBook = true
+        assertEquals(2, changes, "the programmatic setters stay unguarded and keep reporting")
+
+        bar.scopeToggle.doClick()
+        bar.matchCaseToggle.doClick()
+        assertTrue(bar.scopeToggle.isSelected, "the refused scope click must keep the toggle selected")
+        assertTrue(bar.matchCaseToggle.isSelected, "the refused match-case click must keep the toggle selected")
+        assertEquals(2, changes, "the refused clicks must not schedule a search")
+    }
+
+    @Test
     fun `a narrow bar keeps every component in bounds and wraps the actions below the field`() {
         val bar = XlsSearchBar()
         bar.size = Dimension(JBUI.scale(320), JBUI.scale(200))

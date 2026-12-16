@@ -77,6 +77,10 @@ internal class SearchController(
         chrome.searchBar.onNext = { navigateSearch(1) }
         chrome.searchBar.onPrevious = { navigateSearch(-1) }
         chrome.searchBar.onClose = { close() }
+        // A toggle click must not change its state while the in-place cell editor is open:
+        // the bar swaps isSelected back in the same EDT dispatch and drops onChanged, so
+        // onSearchInputChanged stays a second level (it also covers field input).
+        chrome.searchBar.canToggle = { !chrome.grid.isEditing }
         chrome.grid.onFind = { open() }
         // The active keymap can change while the editor is open; re-reading the find strokes
         // when the grid or the query field gets its focus back keeps the panel bindings in step
@@ -253,11 +257,10 @@ internal class SearchController(
             override fun onThrowable(error: Throwable) {
                 clearActive(generation)
                 if (generation != searchGeneration || state.disposed) return
-                if (error is ProcessCanceledException) {
-                    clearSearch()
-                    return
-                }
-                LOG.warn("XLS editor: search failed for ${file.path}", error)
+                if (error !is ProcessCanceledException) LOG.warn("XLS editor: search failed for ${file.path}", error)
+                // A failed or cancelled search drops its marks and the "Searching…" status,
+                // exactly like onCancel does.
+                clearSearch()
             }
         }.queue()
     }

@@ -602,7 +602,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 601 tests, 130 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 603 tests, 130 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
@@ -631,8 +631,9 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   exactly, a non-positive limit, cancellation and `estimatedCells`), `XlsSearchBarTest`
   (callbacks, the programmatic query guard, the status states, Enter/Shift+Enter/Esc, Up/Down in
   the query field, the status text being visible and the counter shrinking to its text width, the
-  platform occurrence icons, the buttons, `doClick` toggles and the narrow layout with the actions
-  wrapped below the field),
+  platform occurrence icons, the buttons, `doClick` toggles, `canToggle` refusing a click in
+  both directions (state kept, `onChanged` silent, programmatic setters unguarded) and the narrow
+  layout with the actions wrapped below the field),
   `GridSearchMarkTest` (hit tints, the active outline, the search outline kept when the hit is
   the active cell, the plain-frame guarantee and cleanup on setSheet/updateSheet/updateCellValues),
   `XlsToggleButtonTest` (standard icon slots, `doClick` state swap, selected background, square
@@ -648,7 +649,10 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   new query cancelling the background search and its stale results, next/previous keys being bound
   only while the bar is open (and navigating through the actions), the next/previous keys not
   firing while the in-place cell editor is open, the search shortcut, toolbar and bar controls
-  (buttons, toggles, a new query) being ignored while a cell is being edited, a late background
+  (buttons, programmatic toggles, a new query) being ignored while a cell is being edited, a
+  real click on either toggle being refused by the bar while a cell is edited (both keep
+  `isSelected`, the marks and the counter stay from the old mode, the edit stays open and
+  uncommitted) and working again after `cancelEdit()`, a late background
   result not moving the selection while a cell is being edited, cancelling a background search
   clearing the "Searching…" status (empty counter, disabled navigation, no stored result, query
   text kept, the next query reporting normally), the sheet navigation shortcuts using the shared
@@ -863,7 +867,11 @@ Only when explicitly asked to release:
     button, dispose) reaches `clearSearch()` through `onCancel`, `onSuccess` with
     `result == null` and `onThrowable(ProcessCanceledException)` - when the generation still
     matches - so the counter is empty, navigation is off, the marks are dropped and the query
-    text stays in the field. A new query supersedes the old task through the generation check
+    text stays in the field. A non-cancellation failure in the background task resets the status
+    the same way: `onThrowable` logs with `LOG.warn` and then calls `clearSearch()`
+    unconditionally, so the bar is never left on "Searching…". No test pins that branch on
+    purpose - `WorkbookSearch` is pure and does not throw, the branch is defense-in-depth and
+    no seam was added for it. A new query supersedes the old task through the generation check
     itself and manages its own status. `backgroundSearchStartedForTests`
     (`((ProgressIndicator) -> Unit)?`, volatile in `SearchController`, delegated by
     `XlsEditorPanel.backgroundSearchStartedForTests`) runs on the background thread right after
@@ -901,11 +909,17 @@ Only when explicitly asked to release:
     either;
   - every search entry point ignores the action while the in-place cell editor is open, and the
     edit is neither committed nor cancelled: `open()` (the find shortcut, the toolbar button
-    and `xls-open-search`), `onSearchInputChanged()` (typing a query, the toggles) and
-    `navigateSearch()` (find next/previous keys, the `‹`/`›` buttons). `jumpToMatch()` carries
-    the same guard as an invariant, so a late background result is recorded - marks, counter
-    and current hit are updated - without moving the selection or switching the sheet while a
-    cell is being edited;
+    and `xls-open-search`), `onSearchInputChanged()` (typing a query in the field) and
+    `navigateSearch()` (find next/previous keys, the `‹`/`›` buttons). The two toggles are
+    guarded one level earlier, in the bar: a user click checks `XlsSearchBar.canToggle`
+    (`SearchController` sets it to `{ !chrome.grid.isEditing }`), and a refused click puts
+    `isSelected` back inside the same EDT dispatch without calling `onChanged` (no flicker,
+    the toggle never flips while the search keeps the old mode); the programmatic
+    `matchCase`/`entireBook` setters are not guarded. The controller guard in
+    `onSearchInputChanged()` stays the second level and also covers typing in the query field.
+    `jumpToMatch()` carries the same guard as an invariant, so a late background result is
+    recorded - marks, counter and current hit are updated - without moving the selection or
+    switching the sheet while a cell is being edited;
   - editing a cell, paste, undo/redo, a structural render or a save re-runs the search with
     `jump = false`, so the selection does not move; the previous match key is taken from the old
     result before it is replaced, so a recompute whose earlier match disappeared keeps the

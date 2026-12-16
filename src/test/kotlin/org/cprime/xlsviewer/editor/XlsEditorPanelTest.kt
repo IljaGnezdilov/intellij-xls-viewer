@@ -1482,6 +1482,68 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
     }
 
     /**
+     * The original PR #2 complaint: a user editing a cell clicks the "whole book" toggle and
+     * sees it switch on while the search keeps running in the old mode (stale marks and counter).
+     * A REAL click (doClick, not the programmatic setter) on either toggle while the in-place
+     * cell editor is open must be refused by the bar itself: both toggles keep isSelected, the
+     * search state and the marks stay from the old mode, the edit is neither committed nor
+     * cancelled, and the same clicks act normally again once the edit is cancelled.
+     */
+    fun testToggleClicksAreIgnoredWhileACellIsBeingEdited() {
+        val panel = loadFormattingPanel("search-edit-toggle-guard.xls")
+        val grid = panel.gridForTests()
+        val bar = panel.searchBarForTests()
+        panel.openSearchForTests()
+        bar.queryField.text = "Logitech"
+        assertEquals(3, panel.searchCountForTests())
+        assertEquals(0, panel.currentSearchForTests())
+        val marksBefore = grid.searchMatches.copyOf()
+        assertTrue("the first search must leave marks", marksBefore.isNotEmpty())
+
+        grid.beginEdit(4, 0)
+        assertTrue("the cell editor must be open for the guard", grid.isEditing)
+
+        // A real click reaches the toggle model, which swaps isSelected BEFORE the action
+        // fires: the refused guard has to swap it back inside the same EDT dispatch.
+        bar.scopeToggle.doClick()
+        bar.matchCaseToggle.doClick()
+
+        assertFalse("the refused scope click must leave the toggle as it was", bar.scopeToggle.isSelected)
+        assertFalse("the refused match-case click must leave the toggle as it was", bar.matchCaseToggle.isSelected)
+        assertEquals("the refused toggles must not restart the search", 3, panel.searchCountForTests())
+        assertEquals("the refused toggles must not move the current hit", 0, panel.currentSearchForTests())
+        assertEquals("the refused toggles must keep the old marks", marksBefore.toList(), grid.searchMatches.toList())
+        assertTrue("the refused toggles must not close the cell editor", grid.isEditing)
+        assertFalse("the refused toggles must not commit the edit", panel.isModified)
+        assertEquals("the refused toggles must not move the selection", 4, grid.activeRow)
+
+        grid.cancelEdit()
+        assertFalse(grid.isEditing)
+        assertFalse("cancelling the untouched edit must not modify the panel", panel.isModified)
+
+        // The same clicks act normally again. The query switches to one only the notes and the
+        // hidden sheet answer, so the whole-book mode has an observable effect.
+        bar.queryField.text = "лист"
+        assertEquals("the scoped search must not see the notes sheet", 0, panel.searchCountForTests())
+        bar.scopeToggle.doClick()
+        assertTrue("the scope click must work after the edit is cancelled", bar.scopeToggle.isSelected)
+        assertEquals("the whole-book search must find the notes and hidden sheet hits", 2, panel.searchCountForTests())
+        assertEquals("the jump must land on the first match of the notes sheet", 1, grid.sheet!!.index)
+
+        // Match case resumes the same way: the lowercase query only matches "MX Keys"
+        // case-insensitively, so the switch to the case-sensitive mode empties the result.
+        bar.queryField.text = "mx keys"
+        assertEquals(1, panel.searchCountForTests())
+        bar.matchCaseToggle.doClick()
+        assertTrue("the match-case click must work after the edit is cancelled", bar.matchCaseToggle.isSelected)
+        assertEquals("the case-sensitive search must drop the 'MX Keys' hit", 0, panel.searchCountForTests())
+        assertEquals(-1, panel.currentSearchForTests())
+
+        panel.closeSearchForTests()
+        panel.dispose()
+    }
+
+    /**
      * Major 2 (review fix): switching to another sheet by a goto submit under an open scoped
      * search must keep the goto target selected - the search re-points at the new sheet without
      * a jump (the target wins over the first hit), so the selection is NOT yanked to (0,0).

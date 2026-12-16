@@ -51,6 +51,15 @@ class XlsSearchBar : JPanel(XlsHeaderLayout(leftCount = 1, actionsRightAligned =
     /** Esc on the query field or the close button. */
     var onClose: (() -> Unit)? = null
 
+    /**
+     * Whether a user click on the two toggles may change their state. When false the click is
+     * ignored: the toggle keeps the state it had before the click and [onChanged] is not
+     * called - an ignored click neither commits nor cancels an in-place edit, like the guards
+     * of the other search entry points. The programmatic [matchCase]/[entireBook] setters are
+     * not guarded.
+     */
+    var canToggle: () -> Boolean = { true }
+
     internal val queryField = JBTextField()
     internal val scopeToggle = XlsToggleButton(AllIcons.Actions.Find, AllIcons.Actions.FindEntireFile)
     internal val matchCaseToggle = XlsToggleButton(AllIcons.Actions.MatchCase, AllIcons.Actions.MatchCaseSelected)
@@ -102,8 +111,8 @@ class XlsSearchBar : JPanel(XlsHeaderLayout(leftCount = 1, actionsRightAligned =
 
         configureToggle(scopeToggle, "search.scope.tooltip")
         configureToggle(matchCaseToggle, "search.matchCase.tooltip")
-        scopeToggle.addActionListener { onChanged?.invoke() }
-        matchCaseToggle.addActionListener { onChanged?.invoke() }
+        scopeToggle.addActionListener { toggleClicked(scopeToggle) }
+        matchCaseToggle.addActionListener { toggleClicked(matchCaseToggle) }
         styleNavButton(prevButton, "search.prev") { onPrevious?.invoke() }
         styleNavButton(nextButton, "search.next") { onNext?.invoke() }
         prevButton.icon = AllIcons.Actions.PreviousOccurence
@@ -174,6 +183,19 @@ class XlsSearchBar : JPanel(XlsHeaderLayout(leftCount = 1, actionsRightAligned =
 
     private fun fieldChanged() {
         if (!settingQuery) onChanged?.invoke()
+    }
+
+    /**
+     * Handles a user click on [toggle]. The button model has already swapped [isSelected] when
+     * the action fires; when [canToggle] refuses the click we swap it back inside this same EDT
+     * dispatch, so nothing but the final state is ever painted and [onChanged] is not called.
+     */
+    private fun toggleClicked(toggle: XlsToggleButton) {
+        if (!canToggle()) {
+            toggle.isSelected = !toggle.isSelected
+            return
+        }
+        onChanged?.invoke()
     }
 
     private fun setNavEnabled(enabled: Boolean) {
