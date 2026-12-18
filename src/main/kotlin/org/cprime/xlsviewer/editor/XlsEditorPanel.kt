@@ -146,6 +146,8 @@ class XlsEditorPanel(
 
     internal fun tabsForTests(): XlsSheetTabs = chrome.tabs
 
+    internal fun menusForTests(): ContextMenus = menus
+
     /** Status bar text, used to check the "changed on disk" conflict marker. */
     internal fun statusTextForTests(): String = chrome.statusLabel.text
 
@@ -196,22 +198,14 @@ class XlsEditorPanel(
         chrome.grid.onClipboardWarning = { edits.showClipboardLimit() }
         chrome.grid.onUndo = { edits.undo() }
         chrome.grid.onRedo = { edits.redo() }
-        chrome.grid.onRowHeaderClick = { row ->
-            chrome.grid.selectRow(row)
-            updateStatus()
-        }
-        chrome.grid.onColumnHeaderClick = { col ->
-            chrome.grid.selectColumn(col)
-            updateStatus()
-        }
         chrome.grid.onPopup = { row, col, event -> menus.showCellMenu(row, col, event) }
         chrome.rowHeader.onPopup = { row, event ->
-            chrome.grid.selectRow(row)
+            chrome.grid.selectRowForMenu(row)
             updateStatus()
             menus.showRowMenu(row, event)
         }
         chrome.columnHeader.onPopup = { col, event ->
-            chrome.grid.selectColumn(col)
+            chrome.grid.selectColumnForMenu(col)
             updateStatus()
             menus.showColumnMenu(col, event)
         }
@@ -436,8 +430,6 @@ class XlsEditorPanel(
         chrome.grid.onClipboardWarning = null
         chrome.grid.onUndo = null
         chrome.grid.onRedo = null
-        chrome.grid.onRowHeaderClick = null
-        chrome.grid.onColumnHeaderClick = null
         chrome.grid.onPopup = null
         chrome.rowHeader.onPopup = null
         chrome.columnHeader.onPopup = null

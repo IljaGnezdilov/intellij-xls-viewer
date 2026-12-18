@@ -15,6 +15,7 @@ import org.cprime.xlsviewer.model.CellStyleModel
 import org.cprime.xlsviewer.model.DiffMark
 import org.cprime.xlsviewer.model.FontModel
 import org.cprime.xlsviewer.model.HAlign
+import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.model.MergeMark
 import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.model.VAlign
@@ -78,15 +79,29 @@ class XlsGridComponent : JComponent(), Scrollable {
     var activeCol: Int = 0
         private set
 
+    /**
+     * Header selection of whole rows or columns, or `null` when a plain rectangular cell block
+     * is selected. While set, [selection] is the bounding rectangle of the selected rows or
+     * columns and the cell-level queries follow the header ranges instead.
+     */
+    var headerSelection: HeaderSelection? = null
+        private set
+
+    /**
+     * Enables header-click multi-selection in this grid. The merge panel turns it off because
+     * its panes resolve per cell and never select whole rows or columns.
+     */
+    var headerSelectionEnabled: Boolean = true
+
+    private var headerDragAxis: HeaderSelection.Axis? = null
+    private var headerAnchor = 0
+
     private var anchorRow = 0
     private var anchorCol = 0
     private var dragging = false
 
+    /** Called whenever the selection (cell block or header selection) changes. */
     var onSelectionChanged: ((CellRange) -> Unit)? = null
-
-    /** Invoked when the user clicks a row header / column header. */
-    var onRowHeaderClick: ((Int) -> Unit)? = null
-    var onColumnHeaderClick: ((Int) -> Unit)? = null
 
     /** Context-menu callback for the grid body. */
     var onPopup: ((row: Int, col: Int, event: MouseEvent) -> Unit)? = null
@@ -350,7 +365,7 @@ class XlsGridComponent : JComponent(), Scrollable {
         val region = sheet?.anchorOf(cell.first, cell.second) ?: return
         // Right-clicking inside the current selection keeps it: "Clear formatting", "Clear
         // contents" and paste then act on the whole selected block, as in Excel.
-        if (!selection.contains(cell.first, cell.second)) {
+        if (!isCellInSelection(cell.first, cell.second)) {
             anchorRow = region.startRow
             anchorCol = region.startCol
             selectRange(anchorRow, anchorCol, region.startRow, region.startCol, false)
@@ -392,6 +407,7 @@ class XlsGridComponent : JComponent(), Scrollable {
         this.zoom = zoom
         fontCache.clear()
         rebuildGeometry()
+        clearHeaderSelection()
         anchorRow = 0
         anchorCol = 0
         selection = CellRange.single(0, 0)
@@ -405,6 +421,7 @@ class XlsGridComponent : JComponent(), Scrollable {
     fun updateSheet(newSheet: SheetModel) {
         cancelEdit()
         clearSearchMarks()
+        clearHeaderSelection()
         this.sheet = newSheet
         fontCache.clear()
         rebuildGeometry()
@@ -432,9 +449,22 @@ class XlsGridComponent : JComponent(), Scrollable {
         // geometry here keeps the scroll extent and hit testing correct even if the caller
         // missed the size change.
         if (newSheet.rowCount != geometryValue.rowCount || newSheet.colCount != geometryValue.colCount) {
+            clearHeaderSelection()
             fontCache.clear()
             rebuildGeometry()
             revalidate()
+            activeRow = activeRow.coerceIn(0, newSheet.rowCount - 1)
+            activeCol = activeCol.coerceIn(0, newSheet.colCount - 1)
+            anchorRow = anchorRow.coerceIn(0, newSheet.rowCount - 1)
+            anchorCol = anchorCol.coerceIn(0, newSheet.colCount - 1)
+            selection = selection.normalized().let {
+                CellRange(
+                    it.startRow.coerceIn(0, newSheet.rowCount - 1),
+                    it.startCol.coerceIn(0, newSheet.colCount - 1),
+                    it.endRow.coerceIn(0, newSheet.rowCount - 1),
+                    it.endCol.coerceIn(0, newSheet.colCount - 1),
+                )
+            }
         }
         repaint()
     }
@@ -458,6 +488,7 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     fun selectCell(row: Int, col: Int) {
         val sheet = sheet ?: return
+        clearHeaderSelection()
         val region = sheet.anchorOf(
             row.coerceIn(0, sheet.rowCount - 1),
             col.coerceIn(0, sheet.colCount - 1),
@@ -471,6 +502,7 @@ class XlsGridComponent : JComponent(), Scrollable {
         scrollToActive()
     }
 
+    /** Selects the whole row [row]. Leaves the header selection unset while [headerSelectionEnabled] is false. */
     fun selectRow(row: Int) {
         if (isEditing && !commitEdit()) return
         val sheet = sheet ?: return
@@ -479,11 +511,15 @@ class XlsGridComponent : JComponent(), Scrollable {
         anchorCol = 0
         activeRow = index
         activeCol = 0
+        headerSelection = if (headerSelectionEnabled) HeaderSelection.single(HeaderSelection.Axis.ROWS, index) else null
+        headerAnchor = index
+        headerDragAxis = null
         selection = CellRange(index, 0, index, sheet.colCount - 1)
         notifySelection(true)
         requestFocusInWindow()
     }
 
+    /** Selects the whole column [col]. Leaves the header selection unset while [headerSelectionEnabled] is false. */
     fun selectColumn(col: Int) {
         if (isEditing && !commitEdit()) return
         val sheet = sheet ?: return
@@ -492,9 +528,168 @@ class XlsGridComponent : JComponent(), Scrollable {
         activeRow = activeRow.coerceIn(0, sheet.rowCount - 1)
         anchorRow = activeRow
         anchorCol = index
+        headerSelection = if (headerSelectionEnabled) HeaderSelection.single(HeaderSelection.Axis.COLUMNS, index) else null
+        headerAnchor = index
+        headerDragAxis = null
         selection = CellRange(0, index, sheet.rowCount - 1, index)
         notifySelection(true)
         requestFocusInWindow()
+    }
+
+    /**
+     * Copies the selection state of [other] into this grid: the cell selection, the header
+     * selection, the active cell and the selection anchors. Drag state is dropped and the
+     * viewport is not scrolled; [onSelectionChanged] and [repaint] run as for a local change.
+     * Used by the diff to mirror one pane's selection in the other while it holds its own guard.
+     */
+    fun copySelectionFrom(other: XlsGridComponent) {
+        headerSelection = other.headerSelection
+        selection = other.selection
+        activeRow = other.activeRow
+        activeCol = other.activeCol
+        anchorRow = other.anchorRow
+        anchorCol = other.anchorCol
+        headerAnchor = other.headerAnchor
+        headerDragAxis = null
+        onSelectionChanged?.invoke(selection)
+        repaint()
+    }
+
+    // ------------------------------------------------------------------ header selection
+
+    /**
+     * Handles a press on a row or column header of [axis] at [index].
+     *
+     * A plain press starts a single-index selection and arms dragging. With [shift] the range
+     * grows from the current anchor while [headerSelection] stays on [axis]; a selection of the
+     * other axis or no selection starts a new single selection instead. With [toggle] the index
+     * is toggled in the current selection and dragging stays off. A header operation on the
+     * other axis replaces the previous axis selection. Does nothing while
+     * [headerSelectionEnabled] is false.
+     */
+    fun headerPressed(axis: HeaderSelection.Axis, index: Int, shift: Boolean, toggle: Boolean) {
+        if (!headerSelectionEnabled) return
+        if (isEditing && !commitEdit()) return
+        val sheet = sheet ?: return
+        val target = when (axis) {
+            HeaderSelection.Axis.ROWS -> index.coerceIn(0, sheet.rowCount - 1)
+            HeaderSelection.Axis.COLUMNS -> index.coerceIn(0, sheet.colCount - 1)
+        }
+        val current = headerSelection
+        if (toggle) {
+            headerSelection = HeaderSelection.toggle(current, axis, target)
+            headerAnchor = target
+            headerDragAxis = null
+        } else if (shift && current != null && current.axis == axis) {
+            headerSelection = HeaderSelection.span(axis, headerAnchor, target)
+            headerDragAxis = axis
+        } else {
+            headerAnchor = target
+            headerDragAxis = axis
+            headerSelection = HeaderSelection.single(axis, target)
+        }
+        syncSelectionFromHeader(target)
+    }
+
+    /**
+     * Extends an armed header drag of [axis] to [index]. Ignored while no drag is active or the
+     * drag belongs to the other axis; toggling a header does not arm a drag.
+     */
+    fun headerDragged(axis: HeaderSelection.Axis, index: Int) {
+        if (headerDragAxis != axis) return
+        val sheet = sheet ?: return
+        val target = when (axis) {
+            HeaderSelection.Axis.ROWS -> index.coerceIn(0, sheet.rowCount - 1)
+            HeaderSelection.Axis.COLUMNS -> index.coerceIn(0, sheet.colCount - 1)
+        }
+        headerSelection = HeaderSelection.span(axis, headerAnchor, target)
+        syncSelectionFromHeader(target)
+    }
+
+    /** Ends the active header drag; a following [headerDragged] is ignored until the next press. */
+    fun headerReleased() {
+        headerDragAxis = null
+    }
+
+    /** Selects every cell of the sheet. Does nothing while [headerSelectionEnabled] is false. */
+    fun selectAllCells() {
+        if (!headerSelectionEnabled) return
+        if (isEditing && !commitEdit()) return
+        val sheet = sheet ?: return
+        clearHeaderSelection()
+        selection = CellRange(0, 0, sheet.rowCount - 1, sheet.colCount - 1)
+        anchorRow = 0
+        anchorCol = 0
+        activeRow = 0
+        activeCol = 0
+        notifySelection(false)
+        requestFocusInWindow()
+    }
+
+    /**
+     * Called before a context menu opens on the row header at [row]: keeps the current row
+     * header selection when [row] is already part of it, otherwise collapses to that single row.
+     */
+    fun selectRowForMenu(row: Int) {
+        val sheet = sheet ?: return
+        val index = row.coerceIn(0, sheet.rowCount - 1)
+        val current = headerSelection
+        if (current != null && current.axis == HeaderSelection.Axis.ROWS && current.contains(index)) {
+            requestFocusInWindow()
+            return
+        }
+        headerPressed(HeaderSelection.Axis.ROWS, index, shift = false, toggle = false)
+        headerReleased()
+        requestFocusInWindow()
+    }
+
+    /**
+     * Called before a context menu opens on the column header at [col]: keeps the current column
+     * header selection when [col] is already part of it, otherwise collapses to that single column.
+     */
+    fun selectColumnForMenu(col: Int) {
+        val sheet = sheet ?: return
+        val index = col.coerceIn(0, sheet.colCount - 1)
+        val current = headerSelection
+        if (current != null && current.axis == HeaderSelection.Axis.COLUMNS && current.contains(index)) {
+            requestFocusInWindow()
+            return
+        }
+        headerPressed(HeaderSelection.Axis.COLUMNS, index, shift = false, toggle = false)
+        headerReleased()
+        requestFocusInWindow()
+    }
+
+    private fun clearHeaderSelection() {
+        headerSelection = null
+        headerDragAxis = null
+        headerAnchor = 0
+    }
+
+    private fun syncSelectionFromHeader(activeIndex: Int) {
+        val sheet = sheet ?: return
+        val header = headerSelection ?: return
+        selection = when (header.axis) {
+            HeaderSelection.Axis.ROWS -> CellRange(header.start, 0, header.end, sheet.colCount - 1)
+            HeaderSelection.Axis.COLUMNS -> CellRange(0, header.start, sheet.rowCount - 1, header.end)
+        }
+        when (header.axis) {
+            HeaderSelection.Axis.ROWS -> {
+                val row = activeIndex.coerceIn(0, sheet.rowCount - 1)
+                activeRow = row
+                activeCol = 0
+                anchorRow = row
+                anchorCol = 0
+            }
+            HeaderSelection.Axis.COLUMNS -> {
+                val col = activeIndex.coerceIn(0, sheet.colCount - 1)
+                activeCol = col
+                activeRow = activeRow.coerceIn(0, sheet.rowCount - 1)
+                anchorRow = activeRow
+                anchorCol = col
+            }
+        }
+        notifySelection(true)
     }
 
     // ------------------------------------------------------------------ in-place editing
@@ -609,6 +804,81 @@ class XlsGridComponent : JComponent(), Scrollable {
         return geometry.colAt(toAbsoluteX(x)).coerceIn(0, sheet.colCount - 1)
     }
 
+    /**
+     * Selected areas as cell rectangles: the single normalized cell block when no header
+     * selection is active, or one full-width row band (full-height column band) per selected
+     * range of a header selection.
+     */
+    fun selectionRanges(): List<CellRange> {
+        val header = headerSelection
+        if (header == null) return listOf(selection.normalized())
+        val sheet = sheet ?: return emptyList()
+        return when (header.axis) {
+            HeaderSelection.Axis.ROWS -> header.ranges.map { CellRange(it.first, 0, it.last, sheet.colCount - 1) }
+            HeaderSelection.Axis.COLUMNS -> header.ranges.map { CellRange(0, it.first, sheet.rowCount - 1, it.last) }
+        }
+    }
+
+    /**
+     * Ranges of selected rows: the ranges of a row header selection, the row span of a plain
+     * cell block, or no rows when columns are selected.
+     */
+    fun selectedRowRanges(): List<IntRange> {
+        val header = headerSelection
+        if (header != null) {
+            return if (header.axis == HeaderSelection.Axis.ROWS) header.ranges else emptyList()
+        }
+        val range = selection.normalized()
+        return listOf(range.startRow..range.endRow)
+    }
+
+    /**
+     * Ranges of selected columns: the ranges of a column header selection, the column span of a
+     * plain cell block, or no columns when rows are selected.
+     */
+    fun selectedColumnRanges(): List<IntRange> {
+        val header = headerSelection
+        if (header != null) {
+            return if (header.axis == HeaderSelection.Axis.COLUMNS) header.ranges else emptyList()
+        }
+        val range = selection.normalized()
+        return listOf(range.startCol..range.endCol)
+    }
+
+    /** True when the cell at [row], [col] belongs to the current selection, header selections included. */
+    fun isCellInSelection(row: Int, col: Int): Boolean {
+        val header = headerSelection
+        if (header == null) return selection.contains(row, col)
+        return when (header.axis) {
+            HeaderSelection.Axis.ROWS -> header.contains(row)
+            HeaderSelection.Axis.COLUMNS -> header.contains(col)
+        }
+    }
+
+    /** True when [row] belongs to the current row header selection. */
+    fun isHeaderRowSelected(row: Int): Boolean = rowHeaderRange(row) != null
+
+    /** True when [col] belongs to the current column header selection. */
+    fun isHeaderColumnSelected(col: Int): Boolean = columnHeaderRange(col) != null
+
+    /** The selected row range containing [row], or `null` when [row] is not selected through row headers. */
+    fun rowHeaderRange(row: Int): IntRange? {
+        val header = headerSelection ?: return null
+        if (header.axis != HeaderSelection.Axis.ROWS) return null
+        return header.ranges.firstOrNull { row in it }
+    }
+
+    /** The selected column range containing [col], or `null` when [col] is not selected through column headers. */
+    fun columnHeaderRange(col: Int): IntRange? {
+        val header = headerSelection ?: return null
+        if (header.axis != HeaderSelection.Axis.COLUMNS) return null
+        return header.ranges.firstOrNull { col in it }
+    }
+
+    /** True when a header selection spans more than one row or column. */
+    val hasMultiHeaderSelection: Boolean
+        get() = headerSelection.let { it != null && !it.isSingle }
+
     fun copySelection() {
         val block = selectionBlock() ?: return
         val text = TsvCodec.encode(block.rows.map { row -> row.map { it.text } })
@@ -618,10 +888,13 @@ class XlsGridComponent : JComponent(), Scrollable {
     /**
      * The copied area. A selection made by clicking a row or column header covers the whole
      * sheet dimension, so it is trimmed to the used range; otherwise an `.xlsx` column would
-     * copy more than a million cells.
+     * copy more than a million cells. A multi-range header selection reports its first range;
+     * [selectionBlock] builds the whole block.
      */
     internal fun copyRange(): CellRange? {
         val sheet = sheet ?: return null
+        val header = headerSelection
+        if (header != null) return firstHeaderCopyRange(sheet, header)
         var range = selection.normalized()
         val fullRows = range.startRow == 0 && range.endRow >= sheet.rowCount - 1
         val fullCols = range.startCol == 0 && range.endCol >= sheet.colCount - 1
@@ -642,10 +915,52 @@ class XlsGridComponent : JComponent(), Scrollable {
         return range
     }
 
+    private fun firstHeaderCopyRange(sheet: SheetModel, header: HeaderSelection): CellRange {
+        val first = header.ranges.first()
+        return when (header.axis) {
+            HeaderSelection.Axis.ROWS -> {
+                if (sheet.usedRows <= 0 || sheet.usedCols <= 0) return CellRange.single(first.first, 0)
+                val endRow = min(first.last, sheet.usedRows - 1)
+                val endCol = min(sheet.colCount - 1, sheet.usedCols - 1)
+                if (endRow < first.first || endCol < 0) CellRange.single(first.first, 0)
+                else CellRange(first.first, 0, endRow, endCol)
+            }
+            HeaderSelection.Axis.COLUMNS -> {
+                if (sheet.usedRows <= 0 || sheet.usedCols <= 0) return CellRange.single(0, first.first)
+                val endRow = min(sheet.rowCount - 1, sheet.usedRows - 1)
+                val endCol = min(first.last, sheet.usedCols - 1)
+                if (endCol < first.first || endRow < 0) CellRange.single(0, first.first)
+                else CellRange(0, first.first, endRow, endCol)
+            }
+        }
+    }
+
     internal fun selectionBlock(): ClipboardBlock? {
         val sheet = sheet ?: return null
-        val range = copyRange() ?: return null
-        if (range.rowCount.toLong() * range.colCount > ClipboardBlock.MAX_CELLS) {
+        val header = headerSelection
+        val rowRanges: List<IntRange>
+        val colRanges: List<IntRange>
+        if (header == null) {
+            val range = copyRange() ?: return null
+            rowRanges = listOf(range.startRow..range.endRow)
+            colRanges = listOf(range.startCol..range.endCol)
+        } else {
+            when (header.axis) {
+                HeaderSelection.Axis.ROWS -> {
+                    val cols = if (sheet.usedCols <= 0) 1 else min(sheet.usedCols, sheet.colCount)
+                    rowRanges = header.ranges
+                    colRanges = listOf(0 until cols)
+                }
+                HeaderSelection.Axis.COLUMNS -> {
+                    val rows = if (sheet.usedRows <= 0) 1 else min(sheet.usedRows, sheet.rowCount)
+                    rowRanges = listOf(0 until rows)
+                    colRanges = header.ranges
+                }
+            }
+        }
+        val rowCount = rowRanges.sumOf { it.last - it.first + 1 }
+        val colCount = colRanges.sumOf { it.last - it.first + 1 }
+        if (rowCount.toLong() * colCount > ClipboardBlock.MAX_CELLS) {
             onClipboardWarning?.invoke()
             return null
         }
@@ -663,21 +978,25 @@ class XlsGridComponent : JComponent(), Scrollable {
         }
         fun styleIndexOf(styleId: Int): Int =
             indexesByStyleId.getOrPut(styleId) { register(styleId) }
-        val rows = ArrayList<List<ClipboardCell>>(range.rowCount)
-        for (row in range.startRow..range.endRow) {
-            val cells = ArrayList<ClipboardCell>(range.colCount)
-            for (col in range.startCol..range.endCol) {
-                val cell = sheet.cell(row, col)
-                cells += ClipboardCell(
-                    text = cell?.text ?: "",
-                    kind = cell?.kind ?: CellKind.BLANK,
-                    numeric = cell?.numericValue,
-                    styleId = cell?.styleId ?: 0,
-                    formatOverride = cell?.formatOverride,
-                    styleIndex = styleIndexOf(cell?.styleId ?: 0),
-                )
+        val rows = ArrayList<List<ClipboardCell>>(rowCount)
+        for (rowRange in rowRanges) {
+            for (row in rowRange) {
+                val cells = ArrayList<ClipboardCell>(colCount)
+                for (colRange in colRanges) {
+                    for (col in colRange) {
+                        val cell = sheet.cell(row, col)
+                        cells += ClipboardCell(
+                            text = cell?.text ?: "",
+                            kind = cell?.kind ?: CellKind.BLANK,
+                            numeric = cell?.numericValue,
+                            styleId = cell?.styleId ?: 0,
+                            formatOverride = cell?.formatOverride,
+                            styleIndex = styleIndexOf(cell?.styleId ?: 0),
+                        )
+                    }
+                }
+                rows += cells
             }
-            rows += cells
         }
         return ClipboardBlock(workbookId, rows, date1904, styles)
     }
@@ -685,6 +1004,7 @@ class XlsGridComponent : JComponent(), Scrollable {
     /** Selects a whole area, used after a paste to show what was written. */
     fun selectArea(range: CellRange) {
         val sheet = sheet ?: return
+        clearHeaderSelection()
         val r0 = range.startRow.coerceIn(0, sheet.rowCount - 1)
         val c0 = range.startCol.coerceIn(0, sheet.colCount - 1)
         val r1 = range.endRow.coerceIn(r0, sheet.rowCount - 1)
@@ -709,6 +1029,7 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     private fun selectRange(anchorR: Int, anchorC: Int, row: Int, col: Int, extend: Boolean) {
         val sheet = sheet ?: return
+        clearHeaderSelection()
         anchorRow = anchorR.coerceIn(0, sheet.rowCount - 1)
         anchorCol = anchorC.coerceIn(0, sheet.colCount - 1)
         activeRow = row.coerceIn(0, sheet.rowCount - 1)
@@ -732,6 +1053,8 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     private fun move(deltaRow: Int, deltaCol: Int, extend: Boolean) {
         val sheet = sheet ?: return
+        val hadHeaderSelection = headerSelection != null
+        clearHeaderSelection()
         val region = sheet.regionAt(activeRow, activeCol)
         val startRow = region?.startRow ?: activeRow
         val endRow = region?.endRow ?: activeRow
@@ -747,7 +1070,13 @@ class XlsGridComponent : JComponent(), Scrollable {
             deltaCol < 0 -> startCol + deltaCol
             else -> activeCol
         }.coerceIn(0, sheet.colCount - 1)
-        if (targetRow == activeRow && targetCol == activeCol) return
+        if (targetRow == activeRow && targetCol == activeCol) {
+            if (hadHeaderSelection) {
+                selection = sheet.regionAt(activeRow, activeCol) ?: CellRange.single(activeRow, activeCol)
+                notifySelection(false)
+            }
+            return
+        }
         val targetRegion = sheet.regionAt(targetRow, targetCol)
         val newRow = targetRegion?.startRow ?: targetRow
         val newCol = targetRegion?.startCol ?: targetCol
@@ -758,6 +1087,7 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     private fun moveTo(row: Int, col: Int, extend: Boolean) {
         val sheet = sheet ?: return
+        clearHeaderSelection()
         val anchorR = if (extend) anchorRow else row
         val anchorC = if (extend) anchorCol else col
         selectRange(anchorR, anchorC, row.coerceIn(0, sheet.rowCount - 1), col.coerceIn(0, sheet.colCount - 1), extend)
@@ -1016,7 +1346,8 @@ class XlsGridComponent : JComponent(), Scrollable {
             g2.fillRect(rect.x, rect.y, rect.width, rect.height)
         }
 
-        if (isSelected(row, col, region)) {
+        val selectedBlock = selectionBlockFor(row, col, region)
+        if (selectedBlock != null) {
             g2.color = theme.selectionFill
             g2.fillRect(rect.x, rect.y, rect.width, rect.height)
         }
@@ -1054,15 +1385,11 @@ class XlsGridComponent : JComponent(), Scrollable {
 
         // Full rectangle around the selected range, drawn only for cells that actually belong to
         // it (otherwise the sides would run along the whole column/row outside the selection).
-        val selectedRegion = region != null &&
-            !(selection.endRow < region.startRow || selection.startRow > region.endRow ||
-                selection.endCol < region.startCol || selection.startCol > region.endCol)
-        val insideSelection = selection.contains(row, col) || selectedRegion
-        if (selection.rowCount * selection.colCount > 1 && insideSelection) {
-            val topEdge = row == selection.startRow
-            val bottomEdge = endRow == selection.endRow
-            val leftEdge = col == selection.startCol
-            val rightEdge = endCol == selection.endCol
+        if (selectedBlock != null && selectedBlock.rowCount * selectedBlock.colCount > 1) {
+            val topEdge = row == selectedBlock.startRow
+            val bottomEdge = endRow == selectedBlock.endRow
+            val leftEdge = col == selectedBlock.startCol
+            val rightEdge = endCol == selectedBlock.endCol
             if (topEdge || bottomEdge || leftEdge || rightEdge) {
                 g2.color = theme.activeCellOutline
                 g2.stroke = BasicStroke(1.5f)
@@ -1114,11 +1441,34 @@ class XlsGridComponent : JComponent(), Scrollable {
         }
     }
 
-    private fun isSelected(row: Int, col: Int, region: CellRange?): Boolean {        if (region == null) return selection.contains(row, col)
-        return !(selection.endRow < region.startRow ||
-            selection.startRow > region.endRow ||
-            selection.endCol < region.startCol ||
-            selection.startCol > region.endCol)
+    /**
+     * Selection rectangle that paints this cell: the plain cell block, or for a header selection
+     * the full row (column) band of the selected range touching [region]. `null` means the cell
+     * is not painted as selected.
+     */
+    private fun selectionBlockFor(row: Int, col: Int, region: CellRange?): CellRange? {
+        val header = headerSelection
+        if (header == null) {
+            if (region == null) return if (selection.contains(row, col)) selection else null
+            val overlaps = !(selection.endRow < region.startRow || selection.startRow > region.endRow ||
+                selection.endCol < region.startCol || selection.startCol > region.endCol)
+            return if (overlaps) selection else null
+        }
+        val sheet = sheet ?: return null
+        return when (header.axis) {
+            HeaderSelection.Axis.ROWS -> {
+                val start = region?.startRow ?: row
+                val end = region?.endRow ?: row
+                val range = header.ranges.firstOrNull { it.first <= end && it.last >= start } ?: return null
+                CellRange(range.first, 0, range.last, sheet.colCount - 1)
+            }
+            HeaderSelection.Axis.COLUMNS -> {
+                val start = region?.startCol ?: col
+                val end = region?.endCol ?: col
+                val range = header.ranges.firstOrNull { it.first <= end && it.last >= start } ?: return null
+                CellRange(0, range.first, sheet.rowCount - 1, range.last)
+            }
+        }
     }
 
     private fun sameRegion(r1: Int, c1: Int, r2: Int, c2: Int): Boolean {

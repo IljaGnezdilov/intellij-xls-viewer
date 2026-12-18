@@ -6,3 +6,4 @@ out/
 local.properties
 .intellijPlatform/
 docs/marketplace/
+artifacts/

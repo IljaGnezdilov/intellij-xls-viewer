@@ -158,7 +158,35 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     selects the clicked cell. Windows reports the popup trigger on *release*, so the
     right-button press in `XlsGridComponent.mousePressed` must not fall through to
     `selectRange` - `showPopup` decides on the release. A row/column header right-click still
-    selects that row/column, as in Excel.
+    selects that row/column, as in Excel - unless the clicked header is already part of the
+    current header selection, which is then kept (`selectRowForMenu`/`selectColumnForMenu`).
+  - header selection of whole rows or columns (`model.HeaderSelection(axis, ranges)`): clicking
+    a row/column header selects it, dragging extends from the pressed header, `Shift`+click
+    spans from the anchor, `Ctrl`/`⌘`+click toggles one index (adjacent ranges merge; removing
+    the only selected index is ignored), and a press on the corner selects every cell of the
+    sheet (`selectAllCells`, which clears the header selection and leaves a plain whole-sheet
+    cell block). Only one axis is selected at a time: any header operation on the other axis
+    replaces the selection. `HeaderSelection` validates its ranges in `init`: non-empty, sorted,
+    disjoint, non-adjacent, `first <= last`; an empty selection is not representable. While
+    `grid.headerSelection != null`, `grid.selection` is only the **bounding rectangle** of the
+    selected rows/columns (`syncSelectionFromHeader`), so do not use `selection` as the edited
+    area in header mode: consumers go through `selectionRanges()` (one full-width row band /
+    full-height column band per range), `selectedRowRanges()`/`selectedColumnRanges()` (empty
+    for the other axis; a plain cell block reports its row or column span),
+    `isCellInSelection(row, col)` and `rowHeaderRange`/`columnHeaderRange` (header painting).
+    `hasMultiHeaderSelection` is true for a header selection that is not a single index. Any
+    cell-level operation (`selectCell`, `selectRange`, `move`/`moveTo`, `selectArea`,
+    `setSheet`, `updateSheet`, `updateCellValues` when the size changes) clears the header
+    selection; `updateCellValues` keeps it when the sheet size is unchanged. A header press
+    commits a pending cell edit first and does nothing when the edit cannot be committed. The
+    headers of the selected axis are highlighted, with a 1px accent frame around the outer
+    edges of every contiguous range; the grid paints each range's band as selected, and the
+    headers of the other axis are not highlighted. `XlsMergePanel` sets
+    `grid.headerSelectionEnabled = false` (with it off the header presses and `selectAllCells`
+    are no-ops and `selectRow`/`selectColumn` leave the header selection unset): the merge
+    resolves per cell and mirrors one selection across four panes, which is a separate design.
+    `XlsGridComponent.copySelectionFrom(other)` mirrors the cell selection, header selection,
+    active cell and anchors between the diff panes and drops the drag state.
   - buttons in the editor and diff headers are flat `XlsToolbarButton`s: transparent at rest,
     `ActionButton.hoverBackground` on hover, `ActionButton.pressedBackground` while pressed.
     They carry their own `disabledIcon`, because the flat look removes the background difference
@@ -345,7 +373,7 @@ parse/   WorkbookParser      content sniffing: BIFF8 (HSSF) or OOXML (XSSF) -> i
          CellTextFormatter    DataFormatter, cached formula results, 1900/1904 dates
          WorkbookFormats      extensions claimed by the editor and the diff tool
          LfsPointer           Git LFS pointer detection for diff sides
-model/   XlsDocument, SheetModel, CellModel, CellStyleModel, CellRange,
+model/   XlsDocument, SheetModel, CellModel, CellStyleModel, CellRange, HeaderSelection,
          SheetDiffMarks, SheetTab (tab color included)
 edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands and input parsing
          EditSession           current model, journal, undo/redo, dirty state
@@ -368,9 +396,10 @@ edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands and in
 ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsGridComponent      owner-drawn virtualized grid (merges, freeze, borders,
                                diff tint/outlines, search tints, filler hatching, selection,
-                               cell editor)
+                               header multi-selection, cell editor)
          XlsClipboard          clipboard flavors: rich block, HTML table (CF_HTML), TSV text
-         XlsHeaders            row/column headers, marker dots, tab colors
+         XlsHeaders            row/column headers, multi-selection drag/shift/toggle and
+                               accent range frames, marker dots, tab colors
          XlsSheetTabs          sheet tabs with dots, inline rename and the trailing "+" tab
          XlsNavPad             hand-drawn 2x2 navigation pad
          XlsToolbarButton      flat header button with hover/pressed feedback
@@ -445,7 +474,7 @@ diff/    XlsDiffTool, XlsDiffToolRegistrar, XlsDiffViewer, XlsDiffPanel
                                patience diff
          DiffSides             synthetic SheetModel for each pane
          DiffRevert            revert journals for the diff context menus (values + number format,
-                               sheet rename/delete/restore)
+                               multi-range cells/rows/columns plans, sheet rename/delete/restore)
          XlsDiffContents       reading diff sides, OLE2/ZIP/LFS validation
          DiffNavigation        change blocks (4-connected cells) + next/previous navigation
          XlsDiffNavigationActions  wrappers for the platform NextDiff/PreviousDiff actions
@@ -491,16 +520,34 @@ Diff flow: `XlsDiffContents` reads both sides (handling LFS pointers and OLE2 ch
 `XlsParser` → `SheetDiffer` aligns sheets/rows/columns → `DiffSides` builds synthetic models →
 `XlsDiffPanel` renders them.
 
+The diff grids have header selection enabled, exactly like the viewer: clicking a row/column
+header selects that row/column (drag, `Shift`+click, `Ctrl`/`⌘`+click and the corner work the
+same way) and no longer navigates to the first change - `onRowHeaderClick`/
+`onColumnHeaderClick` and `goToRow`/`goToColumn` were removed. `syncSelection` mirrors the whole
+selection through `XlsGridComponent.copySelectionFrom` (cell selection, header selection, active
+cell, anchors; the viewport is not scrolled and the drag state is dropped) while
+`syncingSelection` is set, so the A→B→A callback loop stays broken. Change navigation stays on
+the `▲▼◀▶` buttons, `Alt`+arrows and `F7`/`Shift+F7`.
+
 Revert flow (context menu on a cell, row or column header): `XlsDiffPanel` picks the pane that
 was clicked and checks that its side is a writable local file under 50 MiB, that the file has not
 changed since the diff was read (`modificationStamp`) and that no `XlsFileEditor` has unsaved
-edits → `DiffRevert` maps the aligned row/column/cells to physical indexes and returns a
-`WorkbookEdit` journal → `WorkbookWriter.render` on the file's current bytes → validation parse →
+edits → `DiffRevert.cellsPlan`/`rowsPlan`/`columnsPlan` maps the selected ranges (aligned
+coordinates) to physical indexes and returns a `WorkbookEdit` journal →
+`WorkbookWriter.render` on the file's current bytes → validation parse →
 `WorkbookFileWriter.write` → both sides are re-read, the diff is recomputed and the caret moves to
 the nearest remaining change. An added row/column is removed with `DeleteRows`/`DeleteColumns`, a
 deleted one is restored with `InsertRows`/`InsertColumns` plus values (formatting is not
-restored), and a changed row/column is all of its changed cells. Runs are reverted one row/column
-per click.
+restored), and a changed row/column is all of its changed cells. The commands act on the whole
+selection: a row/column menu keeps a header selection that contains the clicked line
+(`selectRowForMenu`/`selectColumnForMenu`) and collapses to that single line otherwise, and the
+cell menu passes `grid.selectionRanges()`. `rowsPlan`/`columnsPlan` walk the selected aligned
+indexes in ascending order with an accumulated `delta` (a delete shifts subsequent indexes by -1,
+an insert by +1, changed cells are written at `target + delta`), so one journal combines added,
+deleted and changed lines: consecutive deleted lines share an insertion point and `delta` keeps
+them in their original order. A single selected line keeps the old `ADDED_LINE`/`DELETED_LINE`/
+`CHANGED_LINE` kinds and labels; a multi-line selection reports `CELLS` ("Revert change(s)")
+because the menu has one label for the whole selection.
 
 Sheet-level revert (context menu on a sheet tab): the strip is shared by both panes, so the menu
 is built for every writable side (grouped in a submenu when both are writable). `DiffRevert`
@@ -602,19 +649,21 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 603 tests, 130 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 701 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
   fixture one context-menu action at a time (render, re-parse, re-diff) and asserts the workbooks
-  converge;
+  converge, including the multi-range `cellsPlan`/`rowsPlan`/`columnsPlan` delta walk;
   `SheetEditTest` covers sheet create/rename/delete in both containers and their undo/redo;
   `XlsSheetTabsTest` drives the tab strip with synthetic mouse events;
   `WorkbookFileWriterTest` checks the lock, the notification between two editors, the conflict
   state of a modified editor and the reload after a write made outside the IDE (a plain
   `setBinaryContent` without the notifier, which is what a VCS revert does); the same external
-  write is covered for the diff in `XlsDiffRevertTest`; `XlsSaveAllActionTest` proves that the
-  platform's background save does not write a workbook and that Save All does; `XlsClosePolicyTest`
+  write is covered for the diff in `XlsDiffRevertTest`, which also checks header selection
+  mirroring across the two panes and reverting several selected rows in one write;
+  `XlsSaveAllActionTest` proves that the platform's background save does not write a workbook
+  and that Save All does; `XlsClosePolicyTest`
   covers SAVE/DISCARD on close, `XlsFileStatusTest` the modified tab status, and
   `XlsViewerConfigurableTest` the settings page. The clipboard has its own tests:
   `ClipboardBlockTest` (codec v1 and v2, portable styles, broken payloads), `HtmlClipboardTest`
@@ -623,9 +672,22 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   fallback); `PortableStyleTest` (a style description written into `.xls` and `.xlsx`, one record
   per appearance); `XlsClipboardTest` (the per-flavor HTML read, its richness choice and its
   fallback); `EditSessionTest` covers cross-workbook paste, values-only, formatting-only and HTML
-  paste, and `XlsEditorPanelTest` the whole paste -> save -> re-parse path, HTML paste from another
-  application (including the real LibreOffice clipboard fixture in `src/test/resources/clipboard`)
-  and the system-clipboard fallback. Search tests: `WorkbookSearchTest` (displayed text of
+  paste, multi-range clears as one undo step and `PasteTargets` unpack/clip, and
+  `XlsEditorPanelTest` the whole paste -> save -> re-parse path, HTML paste from another
+  application (including the real LibreOffice clipboard fixture in `src/test/resources/clipboard`),
+  the system-clipboard fallback, multi-row/column menu enablement (insert disabled, delete kept,
+  delete rows off for a column-only selection, spare-only selection not deletable) and
+  multi-delete, multi-clear and multi-paste as one undo step. Header selection tests:
+  `HeaderSelectionTest` (single/span/toggle, merging and splitting ranges, the only selected index
+  kept, another axis starting over, constructor validation, count/contains/indices),
+  `HeaderSelectionGridTest` (header press/drag/shift/toggle, other axis replacing the selection,
+  corner select-all, keyboard and cell-selection reset, `updateCellValues` keeping or clearing on
+  a size change, `selectRowForMenu`/`selectColumnForMenu`, disabled mode, selection queries for
+  plain, single-range and multi-range selections, packed copy blocks and the copy-range limit,
+  right-click inside/outside a selected row) and `HeaderMouseInputTest` (synthetic mouse events
+  on row and column headers: press, drag, release, lost release on exit, Shift/Ctrl/Meta, Alt and
+  non-left clicks ignored, corner, disabled mode, `copySelectionFrom`).
+  Search tests: `WorkbookSearchTest` (displayed text of
   numbers, dates, booleans and formula results, the case flag for Latin and Cyrillic, hidden
   rows/columns and hidden sheets, the match limit and truncation, a result that fills the limit
   exactly, a non-positive limit, cancellation and `estimatedCells`), `XlsSearchBarTest`
@@ -714,13 +776,17 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
-  `diff-empty-shown`, `sheet-tabs`, `spare-tail`, `toolbar-states`, `merge`, `merge-resolved`,
-  `merge-three-way`, `merge-marketplace`, `search-highlight`, `paste-cross-workbook`). These are
+  `diff-empty-shown`, `diff-multi-selection`, `sheet-tabs`, `spare-tail`, `toolbar-states`,
+  `merge`, `merge-resolved`, `merge-three-way`, `merge-marketplace`, `search-highlight`,
+  `paste-cross-workbook`, `multi-row-selection`, `multi-column-selection`, `select-all`). These are
   generated offscreen and are the fastest way to check visuals without launching the IDE.
   `merge-three-way` is the whole merge panel - the three sources above the result, placeholders and
   conflict tints included - while `merge` and `merge-resolved` render the result grid alone.
   `merge-marketplace` is the same panel on a styled sales-report fixture at 1600×800, the shot
-  the README and the Marketplace use.
+  the README and the Marketplace use. `diff-multi-selection` is the diff with several row headers
+  selected in both panes; `multi-row-selection`, `multi-column-selection` and `select-all` are the
+  viewer grid with a row header selection, a column header selection and the whole-sheet corner
+  selection.
 - Public screenshots for the README are `docs/viewer.png`, `docs/diff.png` and `docs/merge.png`
   and are tracked. `docs/marketplace/` (raw shots and normalized 1600×800 Marketplace images) is
   gitignored and lives only locally.
@@ -843,7 +909,11 @@ Only when explicitly asked to release:
     is the bare scroller. Only the result pane gets `onPopup`; the status bar is always derived
     from the result pane's active cell (the sources feed it through the sync), and
     `XlsMergePanel.dispose` has to remove the per-pane viewport listeners it registered -
-    `MergePane.dispose` only drops the header sync listener.
+    `MergePane.dispose` only drops the header sync listener;
+  - whole-row/column header selection is off in every merge pane (`grid.headerSelectionEnabled =
+    false` in `MergePane`): the merge resolves per cell and mirrors one selection across four
+    panes, which is a separate design. Do not turn it on there without designing that
+    interaction (and the result-only popup) first.
 - Search pitfalls:
   - never fix `preferredSize` on an empty `JBLabel`: a `JLabel` with an empty text has a
     `preferredSize` of (0,0), so freezing `Dimension(scale(...), preferredSize.height)` keeps the
@@ -953,6 +1023,32 @@ Only when explicitly asked to release:
     the container limit, not by the visible extent. `XlsGridComponent.spareTail` only drives the
     "+" header marker and the disabled insert/delete entries on the spare row/column; the diff
     and read-only workbooks leave it off;
+  - a multi-row/column header selection is edited only through the range-aware APIs:
+    `EditController.clearSelectionContents`/`clearSelectionFormatting` pass the grid's
+    `selectionRanges()` to `EditSession.applyClearValues`/`applyClearFormat` with a list of
+    ranges; they record one journal edit per changed range in coordinate-sorted order
+    (overlapping cells are changed once) as one undo entry. Deleting selected rows/columns
+    builds one `DeleteRows`/`DeleteColumns` per selected range **bottom-up**
+    (`deletableRowRanges`/`deletableColumnRanges` trim the virtual spare row/column and skip
+    ranges that become empty) and calls `EditController.applyStructural(list)`; that plans
+    `Plan.Structural(newEdits, edits)` and records one `AppliedEdit.Structural(edits)`, and
+    `EditSession` removes/appends `edits.size` journal entries on undo/redo, so the whole
+    multi-delete is one undo step. The
+    writer replays the list in order, which is why the caller must pass deletes bottom-up.
+    Insert rows/columns (row, column and cell menus) is disabled while
+    `hasMultiHeaderSelection` is true, as it is for the spare row/column. "Delete rows" uses
+    `selectedRowRanges()` and is disabled for a column-only header selection (and vice versa),
+    so the cell menu never deletes every row when only a column is selected;
+  - copying a multi-row/column selection (`XlsGridComponent.selectionBlock`) packs the selected
+    rows (columns) into one consecutive block in ascending order, the other dimension limited to
+    the used range; a single-index header selection keeps the old trimmed copy range. Pasting
+    onto a header selection unpacks the block through `PasteTargets`: the block row (column) at
+    offset `i` goes to the `i`-th selected row (column) and the other dimension starts at 0;
+    offsets past the selection are ignored (a taller/wider block is clipped, a shorter block
+    leaves the remaining selected rows/columns untouched), and unselected cells are never
+    touched. `EditSession.applyPaste`/`applyHtml`/`applyValues` with `PasteTargets` is the only
+    path; the anchor overloads wrap `PasteTargets.at(...)`, and the whole paste is one `Block`
+    undo step;
   - cell edits update `SheetModel` immediately; structural edits must be rendered by
     `WorkbookWriter` and re-parsed through `WorkbookParser`, otherwise merged ranges, formulas
     and column widths drift from the saved file;
@@ -968,6 +1064,14 @@ Only when explicitly asked to release:
     values, formulas (cached results are recalculated later), comments and hyperlinks; HSSF does
     not expose a setter for row outline level, so grouped-row outlines can be lost. Do not call
     `HSSFSheet.shiftColumns` directly from new code;
+  - deleting a range of rows/columns longer than the tail below it leaves a gap: POI's
+    `shiftRows`/`shiftColumns` moves everything after the removed range, but when fewer rows (or
+    columns) remain below than the range length, the vacated tail is not overwritten and old
+    cells would survive as a "tail". `WorkbookWriter.deleteRows`/`deleteColumns` therefore also
+    remove the leftover rows/cells at `lastRow - count + 1 .. end` (rows) and
+    `lastCellCol - count + 1 .. deletedEnd` (columns) after the shift. Do not "simplify" that
+    cleanup away: `WorkbookWriterTest` covers a multi-row and a multi-column delete at the
+    bottom edge of the data in both containers;
   - formulas are recalculated best-effort on save (50k cell cap); unsupported functions keep
     cached values and are recalculated by Excel;
   - dates entered into General cells get a number format; `CellModel.formatOverride` keeps the

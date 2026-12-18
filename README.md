@@ -68,7 +68,13 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
   adds a new worksheet and starts renaming it.
 
 **User interface**
-- range selection with the mouse and with `Shift`+arrows;
+- range selection with the mouse and with `Shift`+arrows, and whole rows or columns
+  through their headers: click a header to select that row or column, drag to extend,
+  `Shift`+click to extend from the anchor, `Ctrl`/`⌘`+click to add or remove a
+  row/column (adjacent ranges merge), and click the corner to select the whole sheet;
+  only one axis is selected at a time — an operation on the other axis replaces the
+  selection; the selected headers are highlighted and every contiguous range gets an
+  accent frame;
 - `Ctrl+C` copies the selection as TSV, as an HTML table and as a rich block, and
   `Ctrl+V` pastes it back with cell formatting (`⌘C` / `⌘V` on macOS); the HTML
   table also pastes into Excel, LibreOffice and Google Sheets with its
@@ -180,11 +186,23 @@ Writable workbooks open with editing enabled:
   context menu. Formulas are pasted as their computed values, and a block is
   limited to 100 000 cells;
 - right-click a cell, a row or a column header for "Copy", "Paste", "Clear
-  contents" and "Clear formatting". "Clear formatting" resets the cell to the
-  default style and keeps the value (a date then shows its serial number, exactly
-  like Excel);
+  contents" and "Clear formatting". The commands apply to the whole selection,
+  including a multi-row or multi-column header selection; "Clear formatting"
+  resets the cell to the default style and keeps the value (a date then shows its
+  serial number, exactly like Excel);
 - right-click a row or column header (or the grid) to insert a row above/below,
-  insert a column left/right, or delete the selected rows/columns;
+  insert a column left/right, or delete the selected rows/columns. Deleting a
+  multi-row or multi-column selection removes every selected range as one undo
+  step and never removes the empty spare row or column; inserting next to a
+  multi-row or multi-column selection is disabled, because there is no single
+  position it could target. "Delete rows" is offered only when rows are part of the
+  selection and "Delete columns" only when columns are (a column-only header
+  selection disables "Delete rows", and vice versa);
+- copying a multi-row or multi-column selection packs the selected rows or columns
+  into one consecutive block, and pasting onto such a selection unpacks it back:
+  the i-th block row (column) goes to the i-th selected row (column), extra block
+  rows or columns are ignored, and unselected cells stay untouched. The paste is
+  one undo step;
 - an editable sheet always shows one empty row below and one empty column to the
   right of its extent (while the container limit allows it: 65 536 × 256 for
   `.xls`, 1 048 576 × 16 384 for `.xlsx`). Typing a value into such a cell, or
@@ -255,8 +273,10 @@ against an `.xlsx` one) are supported too.
   differences were hidden. Added and deleted rows/columns are always shown, even
   when they contain no values. Enable the checkbox to see the empty differences.
 - Zoom 50–300 % — applied to both panes at once.
-- Clicking a row or column header puts the cursor at the first change in that
-  row/column (for added/deleted ones — at the first marked cell).
+- Clicking a row or column header selects that row or column in both panes; the
+  selection supports the same multi-selection as the viewer (drag, `Shift`+click,
+  `Ctrl`/`⌘`+click, the corner selects the whole sheet), mirrored between the two
+  panes. Navigating changes stays on the buttons and `F7`/`Shift+F7`.
 - `▲` `▼` `◀` `▶` buttons and `Alt+↑` `Alt+↓` `Alt+←` `Alt+→` — jump to the
   previous/next changed row or column.
 - `F7` / `Shift+F7` (the diff toolbar's ↑/↓ arrows) — jump to the next/previous
@@ -267,14 +287,20 @@ against an `.xlsx` one) are supported too.
 ### Reverting changes
 
 Right-click a cell, row header or column header in the diff to undo that change in the
-workbook of the pane you clicked (usually the working copy on the right):
+workbook of the pane you clicked (usually the working copy on the right). The command acts
+on the whole selection — one range or several selected rows or columns:
 
-- **changed cells** — right-click inside a selection; every changed cell of the block
-  gets the value of the other side. Selecting a range reverts the whole block at once.
+- **changed cells** — right-click inside a selection; every changed cell of the selection
+  gets the value of the other side. One range or several selected ranges are reverted at once.
 - **added row/column** — the line exists only on your side, so the revert deletes it.
 - **deleted row/column** — the line exists only on the other side, so the revert inserts
   it back with its values.
 - **changed row/column** — all changed cells of that line.
+
+A selection of several rows or columns (drag across the headers, `Shift`+click or
+`Ctrl`/`⌘`+click) is reverted in one plan and one write: every selected changed line
+transfers its values, every added line is deleted and every deleted line is restored with
+its values in its original order, with the indexes adjusted for the earlier edits.
 
 Right-click a **sheet tab** to revert a change that affects the whole worksheet:
 
@@ -477,9 +503,10 @@ gradlew test
 The offscreen renderer puts PNGs into `build/reports/render/`:
 `formatting.png`, `formatting-xlsx.png`, `formatting-scrolled.png`, `large.png`,
 `diff.png`, `diff-xlsx.png`, `diff-selection.png`, `diff-collapsed.png`,
-`diff-collapsed-gaps.png`, `diff-150.png`, `merge.png`, `merge-resolved.png`,
-`merge-three-way.png`, `search-highlight.png`, `paste-cross-workbook.png` — handy for checking
-the rendering without launching the IDE.
+`diff-collapsed-gaps.png`, `diff-150.png`, `diff-multi-selection.png`, `merge.png`,
+`merge-resolved.png`, `merge-three-way.png`, `search-highlight.png`,
+`paste-cross-workbook.png`, `multi-row-selection.png`, `multi-column-selection.png`,
+`select-all.png` — handy for checking the rendering without launching the IDE.
 
 ## Architecture
 
@@ -491,7 +518,8 @@ parse/   WorkbookParser     BIFF8 (HSSF) and OOXML (XSSF) -> immutable model;
          CellTextFormatter  DataFormatter + cached formula results, 1900/1904 dates
          WorkbookFormats    extensions claimed by the editor and the diff tool
 model/   XlsDocument, SheetModel, CellModel, CellStyleModel, CellRange,
-         SheetDiffMarks (diff marks), SheetTab
+         HeaderSelection (row/column header multi-selection), SheetDiffMarks (diff marks),
+         SheetTab
 ui/      GridGeometry       prefix sums of heights/widths, binary search for a cell
          XlsGridComponent   owner-drawn virtualized grid (merge, freeze, borders,
                             diff tint and outlines, search tints, filler hatching)

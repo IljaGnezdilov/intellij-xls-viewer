@@ -6,9 +6,13 @@ import com.intellij.openapi.util.Computable
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.XlsViewerSettings
 import org.cprime.xlsviewer.editor.XlsEditorPanel
+import org.cprime.xlsviewer.model.CellRange
+import org.cprime.xlsviewer.model.HeaderSelection
+import org.cprime.xlsviewer.model.HeaderSelection.Axis
 import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.WorkbookParser
@@ -16,6 +20,7 @@ import org.cprime.xlsviewer.tools.createCellChangePair
 import org.cprime.xlsviewer.tools.createDeletedSheetPair
 import org.cprime.xlsviewer.tools.createRenamedSheetPair
 import org.cprime.xlsviewer.tools.createRowAddedPair
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 
 class XlsDiffRevertTest : BasePlatformTestCase() {
@@ -197,6 +202,76 @@ class XlsDiffRevertTest : BasePlatformTestCase() {
         }
     }
 
+    fun testRowHeaderSelectionMirrorsAcrossBothGrids() {
+        val (oldBytes, newBytes) = createCellChangePair()
+        val left = writeWorkbook("multi-before.xls", oldBytes)
+        val right = writeWorkbook("multi-after.xls", newBytes)
+        val panel = openPanel(left, right)
+        try {
+            awaitLoaded(panel)
+            val leftGrid = panel.gridForTests(DiffSide.LEFT)
+            val rightGrid = panel.gridForTests(DiffSide.RIGHT)
+
+            leftGrid.headerPressed(Axis.ROWS, 1, shift = false, toggle = false)
+            leftGrid.headerDragged(Axis.ROWS, 3)
+            leftGrid.headerReleased()
+            val dragged = HeaderSelection.span(Axis.ROWS, 1, 3)
+            assertEquals(dragged, leftGrid.headerSelection)
+            assertEquals(dragged, rightGrid.headerSelection)
+
+            leftGrid.headerPressed(Axis.ROWS, 5, shift = false, toggle = true)
+            val toggled = HeaderSelection(Axis.ROWS, listOf(1..3, 5..5))
+            assertEquals(toggled, leftGrid.headerSelection)
+            assertEquals(toggled, rightGrid.headerSelection)
+
+            leftGrid.headerPressed(Axis.COLUMNS, 2, shift = false, toggle = false)
+            val column = HeaderSelection.single(Axis.COLUMNS, 2)
+            assertEquals(column, leftGrid.headerSelection)
+            assertEquals(column, rightGrid.headerSelection)
+
+            leftGrid.selectAllCells()
+            assertNull(leftGrid.headerSelection)
+            assertNull(rightGrid.headerSelection)
+            val sheet = leftGrid.sheet!!
+            val all = CellRange(0, 0, sheet.rowCount - 1, sheet.colCount - 1)
+            assertEquals(all, leftGrid.selection)
+            assertEquals(all, rightGrid.selection)
+        } finally {
+            panel.dispose()
+        }
+    }
+
+    fun testRevertSelectedRowsWritesTheWorkingCopy() {
+        val left = writeWorkbook("rows-multi-before.xls", twoChangedRowsWorkbook(changed = false))
+        val right = writeWorkbook("rows-multi-after.xls", twoChangedRowsWorkbook(changed = true))
+        val panel = openPanel(left, right)
+        try {
+            awaitLoaded(panel)
+            val rightGrid = panel.gridForTests(DiffSide.RIGHT)
+            rightGrid.headerPressed(Axis.ROWS, 1, shift = false, toggle = false)
+            rightGrid.headerPressed(Axis.ROWS, 3, shift = false, toggle = true)
+            assertEquals(HeaderSelection(Axis.ROWS, listOf(1..1, 3..3)), rightGrid.headerSelection)
+            assertTrue(panel.canRevertForTests(DiffSide.RIGHT))
+
+            val plan = panel.rowsRevertForTests(DiffSide.RIGHT, rightGrid.selectedRowRanges())
+            assertNotNull(plan)
+            assertEquals(RevertPlan.Kind.CELLS, plan!!.kind)
+            assertEquals(2, plan.edits.size)
+
+            assertTrue(panel.revertForTests(DiffSide.RIGHT, plan))
+            val sheet = parse(right)
+            assertEquals("old1", sheet.cell(1, 1)?.text)
+            assertEquals("same2", sheet.cell(2, 1)?.text)
+            assertEquals("old3", sheet.cell(3, 1)?.text)
+            assertFalse(
+                "the reverted workbook must match the other side",
+                WorkbookDiffer.compare(document(left), document(right)).sheets.single().hasChanges,
+            )
+        } finally {
+            panel.dispose()
+        }
+    }
+
     private fun openPanel(left: VirtualFile, right: VirtualFile): XlsDiffPanel {
         val factory = DiffContentFactory.getInstance()
         return XlsDiffPanel(
@@ -224,6 +299,25 @@ class XlsDiffRevertTest : BasePlatformTestCase() {
             20,
             null,
         )
+    }
+
+    private fun twoChangedRowsWorkbook(changed: Boolean): ByteArray = HSSFWorkbook().use { workbook ->
+        val sheet = workbook.createSheet("Rows")
+        val rows = listOf(
+            listOf("H", "V"),
+            listOf("r1", if (changed) "new1" else "old1"),
+            listOf("r2", "same2"),
+            listOf("r3", if (changed) "new3" else "old3"),
+            listOf("r4", "same4"),
+        )
+        rows.forEachIndexed { rowIndex, values ->
+            val row = sheet.createRow(rowIndex)
+            values.forEachIndexed { col, text -> row.createCell(col).setCellValue(text) }
+        }
+        ByteArrayOutputStream().use { output ->
+            workbook.write(output)
+            output.toByteArray()
+        }
     }
 
     private fun writeWorkbook(name: String, bytes: ByteArray): VirtualFile {
