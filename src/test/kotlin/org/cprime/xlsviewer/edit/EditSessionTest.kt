@@ -79,6 +79,165 @@ class EditSessionTest {
     }
 
     @Test
+    fun `a structural plan carries a list of journal commands as one undo step`() {
+        val bytes = buildRowsWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val edits = listOf(
+            WorkbookEdit.DeleteRows(0, 4, 2),
+            WorkbookEdit.DeleteRows(0, 1, 2),
+        )
+
+        val plan = session.planStructural(edits)!!
+        assertEquals(edits, plan.newEdits)
+        assertEquals(edits, plan.edits, "the journal was empty before the plan")
+
+        val rendered = WorkbookParser.open(
+            WorkbookWriter.render(session.baselineBytes, plan.edits, Locale.US),
+            Locale.US,
+        )
+        session.commitStructural(plan, rendered)
+        assertEquals(edits, session.journalSnapshot())
+        assertEquals(
+            listOf("r0", "r3", "r6"),
+            session.document.sheets.single().let { sheet -> (0..2).map { sheet.cell(it, 0)?.text } },
+        )
+
+        val undo = session.planUndo() as EditSession.UndoPlan.Render
+        assertTrue(undo.edits.isEmpty())
+        val restored = WorkbookParser.open(
+            WorkbookWriter.render(session.baselineBytes, undo.edits, Locale.US),
+            Locale.US,
+        )
+        session.commitUndoRender(undo.entry, restored)
+        assertTrue(session.journalSnapshot().isEmpty(), "one undo must remove both journal commands")
+        assertFalse(session.canUndo)
+        assertTrue(session.canRedo)
+        assertEquals("r5", session.document.sheets.single().cell(5, 0)?.text)
+
+        val redo = session.planRedo() as EditSession.RedoPlan.Render
+        assertEquals(edits, redo.edits)
+        val redone = WorkbookParser.open(
+            WorkbookWriter.render(session.baselineBytes, redo.edits, Locale.US),
+            Locale.US,
+        )
+        session.commitRedoRender(redo.entry, redone)
+        assertEquals(edits, session.journalSnapshot())
+        assertEquals(
+            listOf("r0", "r3", "r6"),
+            session.document.sheets.single().let { sheet -> (0..2).map { sheet.cell(it, 0)?.text } },
+        )
+    }
+
+    @Test
+    fun `a structural plan is rejected for an empty or invalid list`() {
+        val bytes = buildRowsWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        assertNull(session.planStructural(emptyList()))
+        assertNull(
+            session.planStructural(
+                listOf(
+                    WorkbookEdit.DeleteRows(0, 1, 1),
+                    WorkbookEdit.ClearValues(0, 0, 0, 0, 0),
+                ),
+            ),
+        )
+        assertNull(session.planStructural(listOf(WorkbookEdit.DeleteRows(0, 1, 1), WorkbookEdit.DeleteRows(0, 0, 0))))
+    }
+
+    @Test
+    fun `clearing values over several ranges is one undo step`() {
+        val bytes = buildTwoRowStyledWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val styleId = session.document.sheets.single().cell(0, 0)!!.styleId
+        assertNotEquals(0, styleId)
+
+        assertTrue(
+            session.applyClearValues(
+                0,
+                listOf(CellRange(2, 0, 2, 0), CellRange(0, 0, 0, 0)),
+            ),
+        )
+        val cleared = session.document.sheets.single()
+        assertEquals(CellKind.BLANK, cleared.cell(0, 0)!!.kind)
+        assertEquals(styleId, cleared.cell(0, 0)!!.styleId)
+        assertEquals(CellKind.BLANK, cleared.cell(2, 0)!!.kind)
+        assertEquals("plain", cleared.cell(1, 0)?.text, "a row outside the ranges stays")
+        assertEquals(
+            listOf(
+                WorkbookEdit.ClearValues(0, 0, 0, 0, 0),
+                WorkbookEdit.ClearValues(0, 2, 2, 0, 0),
+            ),
+            session.journalSnapshot(),
+            "journal edits follow ascending coordinates whatever order the ranges came in",
+        )
+
+        val undo = session.planUndo() as EditSession.UndoPlan.Block
+        assertTrue(session.commitUndoBlock(undo.entry))
+        val restored = session.document.sheets.single()
+        assertEquals("styled0", restored.cell(0, 0)!!.text)
+        assertEquals("styled2", restored.cell(2, 0)!!.text)
+        assertFalse(session.isModified)
+        assertFalse(session.canUndo)
+    }
+
+    @Test
+    fun `clearing values over several ranges records nothing when no range changes a cell`() {
+        val bytes = buildTwoRowStyledWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        assertFalse(session.applyClearValues(0, listOf(CellRange(1, 1, 1, 1), CellRange(3, 0, 3, 0))))
+        assertFalse(session.isModified)
+
+        assertTrue(session.applyClearValues(0, listOf(CellRange(2, 1, 2, 1), CellRange(1, 0, 1, 0))))
+        assertEquals(
+            listOf(WorkbookEdit.ClearValues(0, 1, 1, 0, 0)),
+            session.journalSnapshot(),
+            "only the range that changes a cell is recorded",
+        )
+    }
+
+    @Test
+    fun `clearing formatting over several ranges is one undo step`() {
+        val bytes = buildTwoRowStyledWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val styleId = session.document.sheets.single().cell(0, 0)!!.styleId
+        assertNotEquals(0, styleId)
+
+        assertTrue(
+            session.applyClearFormat(
+                0,
+                listOf(CellRange(2, 0, 2, 0), CellRange(0, 0, 0, 0)),
+            ),
+        )
+        val cleared = session.document.sheets.single()
+        assertEquals(0, cleared.cell(0, 0)!!.styleId)
+        assertEquals("styled0", cleared.cell(0, 0)!!.text)
+        assertEquals(0, cleared.cell(2, 0)!!.styleId)
+        assertEquals("styled2", cleared.cell(2, 0)!!.text)
+        assertEquals(
+            listOf(
+                WorkbookEdit.ClearFormat(0, 0, 0, 0, 0),
+                WorkbookEdit.ClearFormat(0, 2, 2, 0, 0),
+            ),
+            session.journalSnapshot(),
+        )
+
+        val undo = session.planUndo() as EditSession.UndoPlan.Block
+        assertTrue(session.commitUndoBlock(undo.entry))
+        val restored = session.document.sheets.single()
+        assertEquals(styleId, restored.cell(0, 0)!!.styleId)
+        assertEquals(styleId, restored.cell(2, 0)!!.styleId)
+        assertFalse(session.canUndo)
+    }
+
+    @Test
+    fun `clearing formatting over several plain ranges records nothing`() {
+        val bytes = buildTwoRowStyledWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        assertFalse(session.applyClearFormat(0, listOf(CellRange(1, 0, 1, 0), CellRange(3, 0, 3, 0))))
+        assertFalse(session.isModified)
+    }
+
+    @Test
     fun `unchanged value is a no-op`() {
         val bytes = buildWorkbook()
         val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
@@ -673,10 +832,271 @@ class EditSessionTest {
         assertEquals(second, sheet.styles[sheet.cell(2, 0)!!.styleId], "the second paste keeps its style")
     }
 
+    @Test
+    fun `a block pasted into a multi row selection is unpacked onto the selected rows`() {
+        val bytes = buildRowsWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val before = session.document.sheets.single()
+        val row2 = before.cell(2, 0)!!.text
+        val row3 = before.cell(3, 0)!!.text
+        val row5 = before.cell(5, 0)!!.text
+        val block = ClipboardBlock(
+            session.id,
+            listOf(
+                listOf(
+                    ClipboardCell("a", CellKind.TEXT),
+                    ClipboardCell("b", CellKind.TEXT),
+                    ClipboardCell("c", CellKind.TEXT),
+                ),
+                listOf(
+                    ClipboardCell("d", CellKind.TEXT),
+                    ClipboardCell("e", CellKind.TEXT),
+                    ClipboardCell("f", CellKind.TEXT),
+                ),
+            ),
+        )
+
+        val result = session.applyPaste(
+            0,
+            PasteTargets(rows = listOf(1, 4), cols = listOf(0, 1, 2)),
+            block,
+            sameWorkbook = true,
+        )!!
+
+        assertEquals(6, result.cellsChanged)
+        assertFalse(result.clipped)
+        val sheet = session.document.sheets.single()
+        assertEquals(listOf("a", "b", "c"), (0..2).map { sheet.cell(1, it)?.text })
+        assertEquals(listOf("d", "e", "f"), (0..2).map { sheet.cell(4, it)?.text })
+        assertEquals(row2, sheet.cell(2, 0)!!.text)
+        assertEquals(row3, sheet.cell(3, 0)!!.text)
+        assertEquals(row5, sheet.cell(5, 0)!!.text)
+        assertEquals("r6", sheet.cell(6, 0)!!.text)
+        assertNull(sheet.cell(2, 1))
+        assertNull(sheet.cell(3, 1))
+        assertNull(sheet.cell(5, 1))
+
+        val undo = session.planUndo() as EditSession.UndoPlan.Block
+        assertTrue(session.commitUndoBlock(undo.entry))
+        val restored = session.document.sheets.single()
+        assertEquals("r1", restored.cell(1, 0)?.text)
+        assertEquals("r4", restored.cell(4, 0)?.text)
+        assertNull(restored.cell(1, 1))
+        assertNull(restored.cell(4, 1))
+        assertFalse(session.isModified)
+        assertFalse(session.canUndo)
+
+        val redo = session.planRedo() as EditSession.RedoPlan.Block
+        assertTrue(session.commitRedoBlock(redo.entry))
+        assertEquals("f", session.document.sheets.single().cell(4, 2)?.text)
+    }
+
+    @Test
+    fun `a block taller than a multi row selection ignores the extra rows`() {
+        val bytes = buildRowsWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val block = ClipboardBlock(
+            session.id,
+            listOf(
+                listOf(ClipboardCell("a", CellKind.TEXT)),
+                listOf(ClipboardCell("b", CellKind.TEXT)),
+                listOf(ClipboardCell("c", CellKind.TEXT)),
+            ),
+        )
+
+        val result = session.applyPaste(
+            0,
+            PasteTargets(rows = listOf(1, 4), cols = listOf(0)),
+            block,
+            sameWorkbook = true,
+        )!!
+
+        assertEquals(2, result.cellsChanged)
+        assertFalse(result.clipped, "ignoring block rows past the selection is not sheet clipping")
+        val sheet = session.document.sheets.single()
+        assertEquals("a", sheet.cell(1, 0)!!.text)
+        assertEquals("b", sheet.cell(4, 0)!!.text)
+        assertEquals("r2", sheet.cell(2, 0)!!.text)
+        assertEquals("r3", sheet.cell(3, 0)!!.text)
+        assertEquals("r5", sheet.cell(5, 0)!!.text)
+        assertEquals("r6", sheet.cell(6, 0)!!.text)
+    }
+
+    @Test
+    fun `a shorter block leaves the remaining selected rows untouched`() {
+        val bytes = buildRowsWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val block = ClipboardBlock(
+            session.id,
+            listOf(listOf(ClipboardCell("only", CellKind.TEXT))),
+        )
+
+        val result = session.applyPaste(
+            0,
+            PasteTargets(rows = listOf(1, 4), cols = listOf(0)),
+            block,
+            sameWorkbook = true,
+        )!!
+
+        assertEquals(1, result.cellsChanged)
+        val sheet = session.document.sheets.single()
+        assertEquals("only", sheet.cell(1, 0)!!.text)
+        assertEquals("r4", sheet.cell(4, 0)!!.text)
+    }
+
+    @Test
+    fun `pasting values only into a multi row selection keeps each target formatting`() {
+        val bytes = buildTwoRowStyledWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val before = session.document.sheets.single()
+        val firstStyle = before.cell(0, 0)!!.styleId
+        val secondStyle = before.cell(2, 0)!!.styleId
+        val block = ClipboardBlock(
+            "another-workbook",
+            listOf(
+                listOf(ClipboardCell("x", CellKind.TEXT, styleIndex = 0)),
+                listOf(ClipboardCell("y", CellKind.TEXT, styleIndex = 0)),
+            ),
+            styles = listOf(CellStyleModel(0, FontModel("Arial", 10f), fillColor = 0xFFFFFF00.toInt())),
+        )
+
+        session.applyPaste(
+            0,
+            PasteTargets(rows = listOf(0, 2), cols = listOf(0)),
+            block,
+            sameWorkbook = false,
+            mode = PasteMode.VALUES_ONLY,
+        )
+
+        val sheet = session.document.sheets.single()
+        assertEquals("x", sheet.cell(0, 0)!!.text)
+        assertEquals("y", sheet.cell(2, 0)!!.text)
+        assertEquals(firstStyle, sheet.cell(0, 0)!!.styleId)
+        assertEquals(secondStyle, sheet.cell(2, 0)!!.styleId)
+        assertEquals("plain", sheet.cell(1, 0)!!.text)
+    }
+
+    @Test
+    fun `pasting formatting only into a multi row selection keeps every target value`() {
+        val bytes = buildTwoRowStyledWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val plainStyle = session.document.sheets.single().cell(1, 0)!!.styleId
+        val block = ClipboardBlock(
+            "another-workbook",
+            listOf(
+                listOf(ClipboardCell("ignored", CellKind.TEXT, styleIndex = 0)),
+                listOf(ClipboardCell("ignored too", CellKind.TEXT, styleIndex = 0)),
+            ),
+            styles = listOf(CellStyleModel(0, FontModel("Arial", 10f), fillColor = 0xFFFFFF00.toInt())),
+        )
+
+        session.applyPaste(
+            0,
+            PasteTargets(rows = listOf(0, 2), cols = listOf(0)),
+            block,
+            sameWorkbook = false,
+            mode = PasteMode.FORMAT_ONLY,
+        )
+
+        val sheet = session.document.sheets.single()
+        assertEquals("styled0", sheet.cell(0, 0)!!.text)
+        assertEquals("styled2", sheet.cell(2, 0)!!.text)
+        assertEquals(0xFFFFFF00.toInt(), sheet.styles[sheet.cell(0, 0)!!.styleId].fillColor)
+        assertEquals(0xFFFFFF00.toInt(), sheet.styles[sheet.cell(2, 0)!!.styleId].fillColor)
+        assertEquals("plain", sheet.cell(1, 0)!!.text)
+        assertEquals(plainStyle, sheet.cell(1, 0)!!.styleId)
+    }
+
+    @Test
+    fun `a block pasted into a multi column selection is unpacked onto the selected columns`() {
+        val bytes = buildRowsWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val before = session.document.sheets.single()
+        val row2Col0 = before.cell(2, 0)!!.text
+        assertNull(before.cell(0, 2))
+        val block = ClipboardBlock(
+            session.id,
+            listOf(
+                listOf(ClipboardCell("a", CellKind.TEXT), ClipboardCell("b", CellKind.TEXT)),
+                listOf(ClipboardCell("c", CellKind.TEXT), ClipboardCell("d", CellKind.TEXT)),
+            ),
+        )
+
+        val result = session.applyPaste(
+            0,
+            PasteTargets(rows = listOf(0, 1), cols = listOf(1, 4)),
+            block,
+            sameWorkbook = true,
+        )!!
+
+        assertEquals(4, result.cellsChanged)
+        val sheet = session.document.sheets.single()
+        assertEquals("a", sheet.cell(0, 1)!!.text)
+        assertEquals("b", sheet.cell(0, 4)!!.text)
+        assertEquals("c", sheet.cell(1, 1)!!.text)
+        assertEquals("d", sheet.cell(1, 4)!!.text)
+        assertNull(sheet.cell(0, 2))
+        assertNull(sheet.cell(0, 3))
+        assertNull(sheet.cell(1, 2))
+        assertNull(sheet.cell(1, 3))
+        assertNull(sheet.cell(2, 1))
+        assertNull(sheet.cell(2, 4))
+        assertEquals(row2Col0, sheet.cell(2, 0)!!.text)
+    }
+
+    @Test
+    fun `typed values pasted into a multi row selection follow the targets`() {
+        val bytes = buildRowsWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val result = session.applyValues(
+            0,
+            PasteTargets(rows = listOf(1, 4), cols = listOf(0, 1)),
+            listOf(
+                listOf(CellValue.Text("a"), CellValue.Text("b")),
+                listOf(CellValue.Text("c"), CellValue.Text("d")),
+            ),
+        )!!
+
+        assertEquals(4, result.cellsChanged)
+        val sheet = session.document.sheets.single()
+        assertEquals("a", sheet.cell(1, 0)!!.text)
+        assertEquals("b", sheet.cell(1, 1)!!.text)
+        assertEquals("c", sheet.cell(4, 0)!!.text)
+        assertEquals("d", sheet.cell(4, 1)!!.text)
+        assertEquals("r2", sheet.cell(2, 0)!!.text)
+    }
+
     private fun buildWorkbook(): ByteArray = HSSFWorkbook().use { workbook ->
         val sheet = workbook.createSheet("Data")
         sheet.createRow(0).createCell(0).setCellValue(1.0)
         sheet.getRow(0).createCell(1).setCellValue("text")
+        ByteArrayOutputStream().use { output ->
+            workbook.write(output)
+            output.toByteArray()
+        }
+    }
+
+    private fun buildRowsWorkbook(): ByteArray = HSSFWorkbook().use { workbook ->
+        val sheet = workbook.createSheet("Data")
+        for (row in 0..6) sheet.createRow(row).createCell(0).setCellValue("r$row")
+        ByteArrayOutputStream().use { output ->
+            workbook.write(output)
+            output.toByteArray()
+        }
+    }
+
+    private fun buildTwoRowStyledWorkbook(): ByteArray = HSSFWorkbook().use { workbook ->
+        val sheet = workbook.createSheet("Data")
+        val style = workbook.createCellStyle().apply {
+            setFont(workbook.createFont().apply { bold = true })
+        }
+        for (rowIndex in listOf(0, 2)) {
+            sheet.createRow(rowIndex).createCell(0).apply {
+                setCellValue("styled$rowIndex")
+                cellStyle = style
+            }
+        }
+        sheet.createRow(1).createCell(0).setCellValue("plain")
         ByteArrayOutputStream().use { output ->
             workbook.write(output)
             output.toByteArray()

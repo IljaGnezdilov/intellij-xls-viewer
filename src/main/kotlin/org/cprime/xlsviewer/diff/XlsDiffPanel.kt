@@ -301,10 +301,6 @@ class XlsDiffPanel(
 
         leftScroll.viewport.addChangeListener(viewportListener(leftScroll))
         rightScroll.viewport.addChangeListener(viewportListener(rightScroll))
-        leftGrid.onRowHeaderClick = { row -> goToRow(row) }
-        leftGrid.onColumnHeaderClick = { col -> goToColumn(col) }
-        rightGrid.onRowHeaderClick = { row -> goToRow(row) }
-        rightGrid.onColumnHeaderClick = { col -> goToColumn(col) }
         leftGrid.onPopup = { row, col, event -> showCellMenu(leftGrid, DiffSide.LEFT, event) }
         rightGrid.onPopup = { row, col, event -> showCellMenu(rightGrid, DiffSide.RIGHT, event) }
         leftRowHeader.onPopup = { row, event -> showRowMenu(DiffSide.LEFT, row, event) }
@@ -475,9 +471,9 @@ class XlsDiffPanel(
         syncingSelection = true
         try {
             if (fromLeft) {
-                rightGrid.selectCell(leftGrid.activeRow, leftGrid.activeCol)
+                rightGrid.copySelectionFrom(leftGrid)
             } else {
-                leftGrid.selectCell(rightGrid.activeRow, rightGrid.activeCol)
+                leftGrid.copySelectionFrom(rightGrid)
             }
         } finally {
             syncingSelection = false
@@ -790,18 +786,6 @@ class XlsDiffPanel(
         selectCell(targetRow, targetCol)
     }
 
-    private fun goToRow(row: Int) {
-        val diff = currentDiff() ?: return
-        val (targetRow, targetCol) = DiffNavigation.cellForRow(diff, row)
-        selectCell(targetRow, targetCol)
-    }
-
-    private fun goToColumn(col: Int) {
-        val diff = currentDiff() ?: return
-        val (targetRow, targetCol) = DiffNavigation.cellForColumn(diff, col)
-        selectCell(targetRow, targetCol)
-    }
-
     private fun selectCell(row: Int, col: Int) {
         leftGrid.selectCell(row, col)
         rightGrid.selectCell(row, col)
@@ -922,10 +906,10 @@ class XlsDiffPanel(
         val diff = currentDiff() ?: return
         val target = targetFor(side) ?: return
         if (!DiffRevert.isRevertible(diff)) return
-        val plan = DiffRevert.cellPlan(
+        val plan = DiffRevert.cellsPlan(
             diff,
             side,
-            grid.selection,
+            grid.selectionRanges(),
             date1904Of(leftDocument),
             date1904Of(rightDocument),
         )
@@ -936,11 +920,12 @@ class XlsDiffPanel(
         val diff = currentDiff() ?: return
         val target = targetFor(side) ?: return
         if (!DiffRevert.isRevertible(diff)) return
-        goToRow(row)
-        val plan = DiffRevert.rowPlan(
+        val grid = if (side == DiffSide.LEFT) leftGrid else rightGrid
+        grid.selectRowForMenu(row)
+        val plan = DiffRevert.rowsPlan(
             diff,
             side,
-            row,
+            grid.selectedRowRanges(),
             date1904Of(leftDocument),
             date1904Of(rightDocument),
         )
@@ -951,11 +936,12 @@ class XlsDiffPanel(
         val diff = currentDiff() ?: return
         val target = targetFor(side) ?: return
         if (!DiffRevert.isRevertible(diff)) return
-        goToColumn(column)
-        val plan = DiffRevert.columnPlan(
+        val grid = if (side == DiffSide.LEFT) leftGrid else rightGrid
+        grid.selectColumnForMenu(column)
+        val plan = DiffRevert.columnsPlan(
             diff,
             side,
-            column,
+            grid.selectedColumnRanges(),
             date1904Of(leftDocument),
             date1904Of(rightDocument),
         )
@@ -1299,6 +1285,13 @@ class XlsDiffPanel(
         return DiffRevert.rowPlan(diff, side, row, date1904Of(leftDocument), date1904Of(rightDocument))
     }
 
+    internal fun rowsRevertForTests(side: DiffSide, rows: List<IntRange>): RevertPlan? {
+        val diff = currentDiff() ?: return null
+        return DiffRevert.rowsPlan(diff, side, rows, date1904Of(leftDocument), date1904Of(rightDocument))
+    }
+
+    internal fun gridForTests(side: DiffSide): XlsGridComponent = if (side == DiffSide.LEFT) leftGrid else rightGrid
+
     internal fun canRevertForTests(side: DiffSide): Boolean = targetFor(side) != null
 
     private fun confirmRewrite(): Boolean {
@@ -1380,6 +1373,10 @@ class XlsDiffPanel(
         val after = shorten(rightGrid.activeCellModel()?.text)
         statusLabel.text = "${cellAddress(row, col)}   ${XlsViewerBundle.message("diff.before")}: $before   " +
             "${XlsViewerBundle.message("diff.after")}: $after"
+        leftRowHeader.repaint()
+        leftColumnHeader.repaint()
+        rightRowHeader.repaint()
+        rightColumnHeader.repaint()
     }
 
     private fun shorten(text: String?): String {

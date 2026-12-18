@@ -331,6 +331,14 @@ object WorkbookWriter {
         val end = row + count - 1
         if (end < lastRow) {
             sheet.shiftRows(end + 1, lastRow, -count)
+            // With fewer rows below the deleted range than its length, the moved rows do not
+            // overwrite every deleted row; the rest would keep their old cells.
+            val leftover = lastRow - count + 1
+            if (leftover <= end) {
+                for (index in leftover..end) {
+                    sheet.getRow(index)?.let { sheet.removeRow(it) }
+                }
+            }
         } else if (row <= lastRow) {
             for (index in min(end, lastRow) downTo row) {
                 sheet.getRow(index)?.let { sheet.removeRow(it) }
@@ -432,6 +440,16 @@ object WorkbookWriter {
             if (lastCellCol >= col) {
                 if (deletedEnd < lastCellCol) {
                     shiftColumnsLeft(sheet, col + count, lastCellCol, count, col)
+                    // Same as row deletes: when the columns below the deleted range are fewer
+                    // than its length, part of the range is not overwritten and keeps its cells.
+                    val leftover = lastCellCol - count + 1
+                    if (leftover <= deletedEnd) {
+                        for (row in sheet) {
+                            for (index in leftover..deletedEnd) {
+                                row.getCell(index)?.let { row.removeCell(it) }
+                            }
+                        }
+                    }
                 } else {
                     for (row in sheet) {
                         for (index in col..lastCellCol) {

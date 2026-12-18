@@ -993,6 +993,9 @@ class XlsMergePanel(
         private val headerSync = ChangeListener { syncHeaders() }
 
         init {
+            // Whole-row/column header selection is deliberately off in the merge: the four panes
+            // resolve per cell and mirror one another, which is a separate design.
+            grid.headerSelectionEnabled = false
             scroll.setRowHeaderView(rowHeader)
             scroll.setColumnHeaderView(columnHeader)
             scroll.setCorner(JScrollPane.UPPER_LEFT_CORNER, corner)

@@ -136,6 +136,49 @@ class WorkbookWriterTest {
     }
 
     @Test
+    fun `deletes several disjoint row ranges and keeps the rest in order`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                for (row in 0..6) sheet.createRow(row).createCell(0).setCellValue("r$row")
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                // Bottom-up, the order the editor context menu builds: the lower range goes
+                // first so deleting it does not shift the rows of the upper one.
+                listOf(
+                    WorkbookEdit.DeleteRows(0, 4, 2),
+                    WorkbookEdit.DeleteRows(0, 1, 2),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals(listOf("r0", "r3", "r6"), (0..2).map { sheet.cell(it, 0)?.text })
+            assertNull(sheet.cell(3, 0))
+        }
+    }
+
+    @Test
+    fun `deletes several disjoint column ranges and keeps the rest in order`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                val row = sheet.createRow(0)
+                for (col in 0..6) row.createCell(col).setCellValue("c$col")
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.DeleteColumns(0, 4, 2),
+                    WorkbookEdit.DeleteColumns(0, 1, 2),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals(listOf("c0", "c3", "c6"), (0..2).map { sheet.cell(0, it)?.text })
+            assertNull(sheet.cell(0, 3))
+        }
+    }
+
+    @Test
     fun `replaces a formula with a value`() {
         for (format in Format.values()) {
             val source = write(format) { workbook, sheet ->

@@ -5,6 +5,7 @@ import org.cprime.xlsviewer.edit.ClipboardBlock
 import org.cprime.xlsviewer.edit.ClipboardCell
 import org.cprime.xlsviewer.edit.EditSession
 import org.cprime.xlsviewer.model.CellKind
+import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createFormattingSample
 import org.cprime.xlsviewer.tools.createFormattingSampleXlsx
@@ -111,6 +112,40 @@ class GridRenderTest {
     }
 
     @Test
+    fun `renders a multi row header selection`() {
+        val document = WorkbookParser.open(createFormattingSample(), Locale.US)
+        val image = render(document.sheets.first(), scrollY = 0) { grid ->
+            grid.headerPressed(HeaderSelection.Axis.ROWS, 2, shift = false, toggle = false)
+            grid.headerDragged(HeaderSelection.Axis.ROWS, 4)
+            grid.headerReleased()
+        }
+        writeImage("multi-row-selection", image)
+        assertTrue(distinctColors(image) > 12, "unexpectedly flat rendering")
+    }
+
+    @Test
+    fun `renders a multi column header selection`() {
+        val document = WorkbookParser.open(createFormattingSample(), Locale.US)
+        val image = render(document.sheets.first(), scrollY = 0) { grid ->
+            grid.headerPressed(HeaderSelection.Axis.COLUMNS, 1, shift = false, toggle = false)
+            grid.headerDragged(HeaderSelection.Axis.COLUMNS, 3)
+            grid.headerReleased()
+        }
+        writeImage("multi-column-selection", image)
+        assertTrue(distinctColors(image) > 12, "unexpectedly flat rendering")
+    }
+
+    @Test
+    fun `renders a whole sheet selection from the corner`() {
+        val document = WorkbookParser.open(createFormattingSample(), Locale.US)
+        val image = render(document.sheets.first(), scrollY = 0) { grid ->
+            grid.selectAllCells()
+        }
+        writeImage("select-all", image)
+        assertTrue(distinctColors(image) > 12, "unexpectedly flat rendering")
+    }
+
+    @Test
     fun `renders a block pasted from another workbook`() {
         val bytes = createFormattingSample()
         val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
@@ -145,11 +180,13 @@ class GridRenderTest {
         spareTail: Boolean = false,
         scrollToEnd: Boolean = false,
         width: Int = WIDTH,
+        configure: (XlsGridComponent) -> Unit = {},
     ): BufferedImage {
         val grid = XlsGridComponent()
         grid.setTheme(XlsTheme.current(false))
         grid.spareTail = spareTail
         grid.setSheet(sheet, 1f)
+        configure(grid)
 
         val rowHeader = XlsRowHeader(grid)
         val columnHeader = XlsColumnHeader(grid)

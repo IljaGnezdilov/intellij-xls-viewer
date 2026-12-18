@@ -2,6 +2,7 @@ package org.cprime.xlsviewer.diff
 
 import com.intellij.ui.components.JBScrollPane
 import org.apache.poi.hssf.usermodel.HSSFWorkbook
+import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.model.SheetTab
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createDiffPair
@@ -103,6 +104,23 @@ class DiffRenderTest {
         )
     }
 
+    @Test
+    fun `renders multiple row selection`() {
+        val (oldBytes, newBytes) = createDiffPair()
+        val diff = WorkbookDiffer.compare(
+            WorkbookParser.open(oldBytes, Locale.US),
+            WorkbookParser.open(newBytes, Locale.US),
+        )
+        renderDiff(
+            diff,
+            zoom = 1f,
+            name = "diff-multi-selection",
+            collapsed = false,
+            context = 1,
+            headerRows = 1..3,
+        )
+    }
+
     private fun render(zoom: Float, name: String, collapsed: Boolean = false, context: Int = 1) {
         val (oldBytes, newBytes) = createDiffPair()
         val diff = WorkbookDiffer.compare(
@@ -119,6 +137,7 @@ class DiffRenderTest {
         collapsed: Boolean,
         context: Int,
         selection: IntArray? = null,
+        headerRows: IntRange? = null,
     ) {
         val sheet = diff.sheets[0]
         val theme = XlsTheme.current(false)
@@ -135,6 +154,10 @@ class DiffRenderTest {
         if (selection != null) {
             selectRange(leftGrid, selection[0], selection[1], selection[2], selection[3])
             selectRange(rightGrid, selection[0], selection[1], selection[2], selection[3])
+        }
+        if (headerRows != null) {
+            selectHeaderRows(leftGrid, headerRows)
+            selectHeaderRows(rightGrid, headerRows)
         }
 
         val split = JPanel(GridLayout(1, 2, 6, 0))
@@ -178,6 +201,12 @@ class DiffRenderTest {
         grid.dispatchEvent(MouseEvent(grid, MouseEvent.MOUSE_PRESSED, now, leftButton, x1, y1, 1, false, MouseEvent.BUTTON1))
         grid.dispatchEvent(MouseEvent(grid, MouseEvent.MOUSE_DRAGGED, now, leftButton, x2, y2, 0, false, MouseEvent.BUTTON1))
         grid.dispatchEvent(MouseEvent(grid, MouseEvent.MOUSE_RELEASED, now, 0, x2, y2, 1, false, MouseEvent.BUTTON1))
+    }
+
+    private fun selectHeaderRows(grid: XlsGridComponent, rows: IntRange) {
+        grid.headerPressed(HeaderSelection.Axis.ROWS, rows.first, shift = false, toggle = false)
+        if (rows.last != rows.first) grid.headerDragged(HeaderSelection.Axis.ROWS, rows.last)
+        grid.headerReleased()
     }
 
     private fun createGapPair(): Pair<ByteArray, ByteArray> = buildGap(changed = false) to buildGap(changed = true)

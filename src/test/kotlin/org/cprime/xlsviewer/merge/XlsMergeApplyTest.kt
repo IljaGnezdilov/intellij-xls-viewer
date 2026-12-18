@@ -11,6 +11,7 @@ import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.editor.XlsFileEditor
 import org.cprime.xlsviewer.editor.XlsFileEditorProvider
+import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.parse.WorkbookParseException
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.ui.cellAddress
@@ -296,6 +297,29 @@ class XlsMergeApplyTest : BasePlatformTestCase() {
             assertPaneInteractivity(twoWay, withBase = false)
         } finally {
             twoWay.dispose()
+        }
+    }
+
+    fun testHeaderSelectionIsDisabledInEveryPane() {
+        val panel = openPanel(baseWorkbook(), sourcePaneOurs(), sourcePaneTheirs())
+        try {
+            awaitLoaded(panel)
+            for (side in listOf(null, MergeSide.BASE, MergeSide.OURS, MergeSide.THEIRS)) {
+                val grid = panel.paneGridForTests(side)
+                assertNotNull("the $side pane must exist", grid)
+                assertFalse("header selection must be off in the $side pane", grid!!.headerSelectionEnabled)
+                grid.selectCell(1, 1)
+                val before = grid.selection
+                grid.selectAllCells()
+                grid.headerPressed(HeaderSelection.Axis.ROWS, 2, shift = false, toggle = false)
+                grid.headerPressed(HeaderSelection.Axis.COLUMNS, 2, shift = false, toggle = false)
+                assertNull("the $side pane must keep no header selection", grid.headerSelection)
+                assertEquals("selectAllCells must be a no-op in the $side pane", before, grid.selection)
+                assertEquals(1, grid.activeRow)
+                assertEquals(1, grid.activeCol)
+            }
+        } finally {
+            panel.dispose()
         }
     }
 

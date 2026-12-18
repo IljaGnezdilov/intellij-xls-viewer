@@ -12,10 +12,14 @@ import com.intellij.util.ui.JBUI
 import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.XlsViewerSettings
+import org.cprime.xlsviewer.edit.ClipboardBlock
+import org.cprime.xlsviewer.edit.ClipboardCell
 import org.cprime.xlsviewer.edit.TsvCodec
+import org.cprime.xlsviewer.edit.WorkbookEdit
 import org.cprime.xlsviewer.editor.goto.GotoCellParser
 import org.cprime.xlsviewer.model.CellKind
 import org.cprime.xlsviewer.model.CellRange
+import org.cprime.xlsviewer.model.HeaderSelection.Axis
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createFormattingSample
 import org.cprime.xlsviewer.ui.XlsClipboard
@@ -40,6 +44,8 @@ import java.util.concurrent.atomic.AtomicReference
 import javax.swing.JButton
 import javax.swing.JComboBox
 import javax.swing.JComponent
+import javax.swing.JMenuItem
+import javax.swing.JPopupMenu
 import javax.swing.KeyStroke
 
 class XlsEditorPanelTest : BasePlatformTestCase() {
@@ -1789,6 +1795,350 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
             bar.counterLabel.text,
         )
         panel.dispose()
+    }
+
+    fun testRowMenuKeepsInsertEnabledForASingleRow() {
+        val panel = loadFormattingPanel("menu-single-row.xls")
+        val grid = panel.gridForTests()
+        grid.selectRowForMenu(2)
+        assertFalse(grid.hasMultiHeaderSelection)
+
+        val menu = panel.menusForTests().rowMenu(2)
+        assertTrue(menuItem(menu, "edit.menu.insertRowAbove").isEnabled)
+        assertTrue(menuItem(menu, "edit.menu.insertRowBelow").isEnabled)
+        assertTrue(menuItem(menu, "edit.menu.deleteRows").isEnabled)
+        panel.dispose()
+    }
+
+    fun testRowMenuDisablesInsertButKeepsDeleteForAMultiRowSelection() {
+        val panel = loadFormattingPanel("menu-multi-row.xls")
+        val grid = panel.gridForTests()
+        grid.selectRowForMenu(2)
+        grid.headerPressed(Axis.ROWS, 4, shift = false, toggle = true)
+        assertTrue(grid.hasMultiHeaderSelection)
+
+        val menu = panel.menusForTests().rowMenu(2)
+        assertFalse(menuItem(menu, "edit.menu.insertRowAbove").isEnabled)
+        assertFalse(menuItem(menu, "edit.menu.insertRowBelow").isEnabled)
+        assertTrue(menuItem(menu, "edit.menu.deleteRows").isEnabled)
+
+        val cellMenu = panel.menusForTests().cellMenu(2, 0)
+        assertFalse(menuItem(cellMenu, "edit.menu.insertRowAbove").isEnabled)
+        assertFalse(menuItem(cellMenu, "edit.menu.insertRowBelow").isEnabled)
+        assertFalse(menuItem(cellMenu, "edit.menu.insertColumnLeft").isEnabled)
+        assertFalse(menuItem(cellMenu, "edit.menu.insertColumnRight").isEnabled)
+        assertTrue(menuItem(cellMenu, "edit.menu.deleteRows").isEnabled)
+        assertFalse(menuItem(cellMenu, "edit.menu.deleteColumns").isEnabled)
+        panel.dispose()
+    }
+
+    fun testColumnMenuDisablesInsertButKeepsDeleteForAMultiColumnSelection() {
+        val panel = loadFormattingPanel("menu-multi-column.xls")
+        val grid = panel.gridForTests()
+        grid.selectColumnForMenu(1)
+        grid.headerPressed(Axis.COLUMNS, 3, shift = false, toggle = true)
+        assertTrue(grid.hasMultiHeaderSelection)
+
+        val menu = panel.menusForTests().columnMenu(1)
+        assertFalse(menuItem(menu, "edit.menu.insertColumnLeft").isEnabled)
+        assertFalse(menuItem(menu, "edit.menu.insertColumnRight").isEnabled)
+        assertTrue(menuItem(menu, "edit.menu.deleteColumns").isEnabled)
+
+        val cellMenu = panel.menusForTests().cellMenu(0, 1)
+        assertFalse(menuItem(cellMenu, "edit.menu.insertRowAbove").isEnabled)
+        assertFalse(menuItem(cellMenu, "edit.menu.insertColumnLeft").isEnabled)
+        assertTrue(menuItem(cellMenu, "edit.menu.deleteColumns").isEnabled)
+        assertFalse(menuItem(cellMenu, "edit.menu.deleteRows").isEnabled)
+        panel.dispose()
+    }
+
+    fun testDeleteRowsIsDisabledWhileOnlyColumnsAreSelected() {
+        val panel = loadFormattingPanel("menu-column-delete-rows.xls")
+        val grid = panel.gridForTests()
+        grid.selectColumnForMenu(2)
+
+        val cellMenu = panel.menusForTests().cellMenu(0, 2)
+        assertFalse("a column selection must not delete every row", menuItem(cellMenu, "edit.menu.deleteRows").isEnabled)
+        assertTrue(menuItem(cellMenu, "edit.menu.deleteColumns").isEnabled)
+        assertTrue(menuItem(cellMenu, "edit.menu.insertRowAbove").isEnabled)
+        assertTrue(menuItem(cellMenu, "edit.menu.insertColumnLeft").isEnabled)
+        panel.dispose()
+    }
+
+    fun testDeleteIsDisabledForASpareOnlySelection() {
+        val panel = loadFormattingPanel("menu-spare.xls")
+        val grid = panel.gridForTests()
+        val sheet = grid.sheet!!
+        val spareRow = sheet.rowCount - 1
+        val spareCol = sheet.colCount - 1
+        assertTrue(grid.isSpareRow(spareRow))
+        assertTrue(grid.isSpareColumn(spareCol))
+
+        grid.selectRowForMenu(spareRow)
+        val rowMenu = panel.menusForTests().rowMenu(spareRow)
+        assertFalse(menuItem(rowMenu, "edit.menu.insertRowAbove").isEnabled)
+        assertFalse(menuItem(rowMenu, "edit.menu.insertRowBelow").isEnabled)
+        assertFalse(menuItem(rowMenu, "edit.menu.deleteRows").isEnabled)
+        assertFalse(menuItem(panel.menusForTests().cellMenu(spareRow, 0), "edit.menu.deleteRows").isEnabled)
+
+        grid.selectColumnForMenu(spareCol)
+        val columnMenu = panel.menusForTests().columnMenu(spareCol)
+        assertFalse(menuItem(columnMenu, "edit.menu.insertColumnLeft").isEnabled)
+        assertFalse(menuItem(columnMenu, "edit.menu.insertColumnRight").isEnabled)
+        assertFalse(menuItem(columnMenu, "edit.menu.deleteColumns").isEnabled)
+        assertFalse(menuItem(panel.menusForTests().cellMenu(0, spareCol), "edit.menu.deleteColumns").isEnabled)
+        panel.dispose()
+    }
+
+    fun testMultiRowDeleteThroughTheMenuIsOneUndoStep() {
+        val panel = loadFormattingPanel("multi-delete-rows.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val before = session.document.sheets.first()
+        val row2 = before.cell(2, 0)!!.text
+        val row3 = before.cell(3, 0)!!.text
+        val row4 = before.cell(4, 0)!!.text
+        val row5 = before.cell(5, 0)!!.text
+
+        grid.selectRowForMenu(2)
+        grid.headerPressed(Axis.ROWS, 4, shift = false, toggle = true)
+        val deleteRows = menuItem(panel.menusForTests().rowMenu(2), "edit.menu.deleteRows")
+        assertTrue(deleteRows.isEnabled)
+        deleteRows.doClick(0)
+
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the selected rows were not deleted" },
+            { session.document.sheets.first().cell(2, 0)?.text == row3 },
+            30,
+            null,
+        )
+        val after = session.document.sheets.first()
+        assertEquals("row 2 and the later row 4 were deleted", row3, after.cell(2, 0)?.text)
+        assertEquals(row5, after.cell(3, 0)?.text)
+        assertNull("a structural edit resets the header selection", grid.headerSelection)
+
+        panel.undoForTests()
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "one undo did not restore both deleted rows" },
+            { panel.currentSessionForTests()?.document?.sheets?.first()?.cell(2, 0)?.text == row2 },
+            30,
+            null,
+        )
+        val restored = panel.currentSessionForTests()!!.document.sheets.first()
+        assertEquals(row2, restored.cell(2, 0)?.text)
+        assertEquals(row4, restored.cell(4, 0)?.text)
+        assertFalse("one undo removes the whole list", panel.isModified)
+        panel.dispose()
+    }
+
+    fun testMultiRowClearContentsIsOneUndoStep() {
+        val panel = loadFormattingPanel("multi-clear-rows.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val before = session.document.sheets.first()
+        val row2 = before.cell(2, 0)!!.text
+        val row4 = before.cell(4, 0)!!.text
+
+        grid.selectRowForMenu(2)
+        grid.headerPressed(Axis.ROWS, 4, shift = false, toggle = true)
+        assertTrue(grid.hasMultiHeaderSelection)
+
+        assertTrue(panel.clearContentsForTests())
+        val cleared = session.document.sheets.first()
+        assertEquals(CellKind.BLANK, cleared.cell(2, 0)?.kind)
+        assertEquals(CellKind.BLANK, cleared.cell(4, 0)?.kind)
+        assertEquals("a row outside the selection stays", before.cell(3, 0)!!.text, cleared.cell(3, 0)!!.text)
+
+        panel.undoForTests()
+        val restored = panel.currentSessionForTests()!!.document.sheets.first()
+        assertEquals(row2, restored.cell(2, 0)?.text)
+        assertEquals(row4, restored.cell(4, 0)?.text)
+        assertFalse("one undo must restore both cleared rows", panel.isModified)
+        panel.dispose()
+    }
+
+    fun testMultiRowPasteUnpacksTheBlockOntoTheSelectedRows() {
+        val panel = loadFormattingPanel("multi-paste-rows.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val before = session.document.sheets.first()
+        val row2Col0 = before.cell(2, 0)!!.text
+        val row3Col0 = before.cell(3, 0)!!.text
+        val row3Col1 = before.cell(3, 1)!!.text
+        val row4Col0 = before.cell(4, 0)!!.text
+        val row5Col0 = before.cell(5, 0)!!.text
+        val row5Col3 = before.cell(5, 3)!!.text
+        val block = ClipboardBlock(
+            session.id,
+            listOf(
+                listOf(
+                    ClipboardCell("a", CellKind.TEXT),
+                    ClipboardCell("b", CellKind.TEXT),
+                    ClipboardCell("c", CellKind.TEXT),
+                ),
+                listOf(
+                    ClipboardCell("d", CellKind.TEXT),
+                    ClipboardCell("e", CellKind.TEXT),
+                    ClipboardCell("f", CellKind.TEXT),
+                ),
+            ),
+        )
+        XlsClipboard.copy(block, TsvCodec.encode(block.rows.map { row -> row.map { it.text } }))
+
+        grid.selectRowForMenu(2)
+        grid.headerPressed(Axis.ROWS, 5, shift = false, toggle = true)
+        assertEquals(
+            listOf(
+                CellRange(2, 0, 2, before.colCount - 1),
+                CellRange(5, 0, 5, before.colCount - 1),
+            ),
+            grid.selectionRanges(),
+        )
+
+        assertTrue(panel.pasteForTests())
+
+        val after = session.document.sheets.first()
+        assertEquals(listOf("a", "b", "c"), (0..2).map { after.cell(2, it)?.text })
+        assertEquals(listOf("d", "e", "f"), (0..2).map { after.cell(5, it)?.text })
+        assertEquals("row 3 is not selected and keeps its content", row3Col0, after.cell(3, 0)!!.text)
+        assertEquals(row3Col1, after.cell(3, 1)!!.text)
+        assertEquals(row4Col0, after.cell(4, 0)!!.text)
+        assertEquals(row5Col3, after.cell(5, 3)!!.text)
+
+        panel.undoForTests()
+        val restored = panel.currentSessionForTests()!!.document.sheets.first()
+        assertEquals(row2Col0, restored.cell(2, 0)!!.text)
+        assertEquals(row5Col0, restored.cell(5, 0)!!.text)
+        assertFalse("one undo must remove the whole multi-row paste", panel.isModified)
+        panel.dispose()
+    }
+
+    fun testDeletingASelectionEndingAtTheSpareRowRemovesOnlyTheRealRow() {
+        val panel = loadFormattingPanel("menu-spare-range-rows.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val sheetIndex = session.document.sheets.first().index
+        val spareRow = grid.sheet!!.rowCount - 1
+        val realRow = spareRow - 1
+        assertTrue(grid.isSpareRow(spareRow))
+        // Filling the line right above the spare row gives the test a real value to delete.
+        assertTrue(panel.editCellForTests(realRow, 0, "last"))
+        assertTrue(grid.isSpareRow(spareRow))
+
+        grid.headerPressed(Axis.ROWS, realRow, shift = false, toggle = false)
+        grid.headerPressed(Axis.ROWS, spareRow, shift = true, toggle = false)
+        assertEquals(listOf(realRow..spareRow), grid.selectedRowRanges())
+
+        val deleteRows = menuItem(panel.menusForTests().rowMenu(realRow), "edit.menu.deleteRows")
+        assertTrue(deleteRows.isEnabled)
+        deleteRows.doClick(0)
+
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the selected real row was not deleted" },
+            {
+                grid.headerSelection == null &&
+                    session.journalSnapshot().any { it is WorkbookEdit.DeleteRows }
+            },
+            30,
+            null,
+        )
+        val deletes = session.journalSnapshot().filterIsInstance<WorkbookEdit.DeleteRows>()
+        assertEquals(
+            "only the real row is deleted, never the spare row",
+            listOf(WorkbookEdit.DeleteRows(sheetIndex, realRow, 1)),
+            deletes,
+        )
+        val after = session.document.sheets.first()
+        assertNull("a structural edit resets the header selection", grid.headerSelection)
+        assertTrue("the sheet keeps its spare row", grid.isSpareRow(after.rowCount - 1))
+        assertNull("the real row and its value are gone", after.cell(realRow, 0))
+        panel.dispose()
+    }
+
+    fun testDeletingASelectionEndingAtTheSpareColumnRemovesOnlyTheRealColumn() {
+        val panel = loadFormattingPanel("menu-spare-range-columns.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val sheetIndex = session.document.sheets.first().index
+        val spareCol = grid.sheet!!.colCount - 1
+        val realCol = spareCol - 1
+        assertTrue(grid.isSpareColumn(spareCol))
+        // Filling the column right before the spare one gives the test a real value to delete.
+        assertTrue(panel.editCellForTests(1, realCol, "last"))
+        assertTrue(grid.isSpareColumn(spareCol))
+
+        grid.headerPressed(Axis.COLUMNS, realCol, shift = false, toggle = false)
+        grid.headerPressed(Axis.COLUMNS, spareCol, shift = true, toggle = false)
+        assertEquals(listOf(realCol..spareCol), grid.selectedColumnRanges())
+
+        val deleteColumns = menuItem(panel.menusForTests().columnMenu(realCol), "edit.menu.deleteColumns")
+        assertTrue(deleteColumns.isEnabled)
+        deleteColumns.doClick(0)
+
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the selected real column was not deleted" },
+            {
+                grid.headerSelection == null &&
+                    session.journalSnapshot().any { it is WorkbookEdit.DeleteColumns }
+            },
+            30,
+            null,
+        )
+        val deletes = session.journalSnapshot().filterIsInstance<WorkbookEdit.DeleteColumns>()
+        assertEquals(
+            "only the real column is deleted, never the spare column",
+            listOf(WorkbookEdit.DeleteColumns(sheetIndex, realCol, 1)),
+            deletes,
+        )
+        val after = session.document.sheets.first()
+        assertNull("a structural edit resets the header selection", grid.headerSelection)
+        assertTrue("the sheet keeps its spare column", grid.isSpareColumn(after.colCount - 1))
+        assertNull("the real column and its value are gone", after.cell(1, realCol))
+        panel.dispose()
+    }
+
+    fun testMultiColumnPasteUnpacksTheBlockOntoTheSelectedColumns() {
+        val panel = loadFormattingPanel("multi-paste-columns.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val before = session.document.sheets.first()
+        val row1Col0 = before.cell(1, 0)!!.text
+        val row1Col2 = before.cell(1, 2)!!.text
+        val row1Col3 = before.cell(1, 3)!!.text
+        val row3Col1 = before.cell(3, 1)!!.text
+        val row3Col4 = before.cell(3, 4)!!.text
+        val block = ClipboardBlock(
+            session.id,
+            listOf(
+                listOf(ClipboardCell("s1", CellKind.TEXT), ClipboardCell("s2", CellKind.TEXT)),
+                listOf(ClipboardCell("c", CellKind.TEXT), ClipboardCell("d", CellKind.TEXT)),
+                listOf(ClipboardCell("e", CellKind.TEXT), ClipboardCell("f", CellKind.TEXT)),
+            ),
+        )
+        XlsClipboard.copy(block, TsvCodec.encode(block.rows.map { row -> row.map { it.text } }))
+
+        grid.selectColumnForMenu(1)
+        grid.headerPressed(Axis.COLUMNS, 4, shift = false, toggle = true)
+        assertTrue(panel.pasteForTests())
+
+        val after = session.document.sheets.first()
+        // Row 0 is one merged title cell, so its packed cells are skipped as merge-covered.
+        assertEquals("c", after.cell(1, 1)!!.text)
+        assertEquals("d", after.cell(1, 4)!!.text)
+        assertEquals("e", after.cell(2, 1)!!.text)
+        assertEquals("f", after.cell(2, 4)!!.text)
+        assertEquals(row1Col0, after.cell(1, 0)!!.text)
+        assertEquals(row1Col2, after.cell(1, 2)!!.text)
+        assertEquals(row1Col3, after.cell(1, 3)!!.text)
+        assertEquals("row 3 is outside the block and keeps its content", row3Col1, after.cell(3, 1)!!.text)
+        assertEquals(row3Col4, after.cell(3, 4)!!.text)
+        panel.dispose()
+    }
+
+    private fun menuItem(menu: JPopupMenu, key: String): JMenuItem {
+        val label = XlsViewerBundle.message(key)
+        return menu.components.filterIsInstance<JMenuItem>().firstOrNull { it.text == label }
+            ?: error("no menu item '$label'")
     }
 
     private fun simpleWorkbook(text: String): ByteArray {

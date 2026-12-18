@@ -89,16 +89,53 @@ object DiffRevert {
         range: CellRange,
         left1904: Boolean,
         right1904: Boolean,
+    ): RevertPlan = cellsPlan(diff, side, listOf(range), left1904, right1904)
+
+    /**
+     * Changed cells of every range in [ranges] (aligned coordinates) reverted on [side]. Only
+     * cell values are transferred: added and deleted rows or columns are the job of [rowsPlan]
+     * and [columnsPlan]. Cells that differ only by formatting are skipped: values are what this
+     * command can restore.
+     *
+     * The changed cells are bucketed by range in one pass over [SheetDiff.changedCells], so a
+     * multi-range selection does not re-scan the whole map once per range.
+     */
+    fun cellsPlan(
+        diff: SheetDiff,
+        side: DiffSide,
+        ranges: List<CellRange>,
+        left1904: Boolean,
+        right1904: Boolean,
     ): RevertPlan {
         val context = context(diff, side, left1904, right1904) ?: return RevertPlan.NONE
-        val edits = changedCellsIn(context, range.startRow..range.endRow, range.startCol..range.endCol)
+        val keysByRange = Array(ranges.size) { ArrayList<Long>() }
+        for (key in context.diff.changedCells.keys) {
+            val row = rowOf(key)
+            val col = colOf(key)
+            for (index in ranges.indices) {
+                val range = ranges[index]
+                if (row in range.startRow..range.endRow && col in range.startCol..range.endCol) {
+                    keysByRange[index].add(key)
+                }
+            }
+        }
+        val edits = ArrayList<WorkbookEdit>()
+        for (index in ranges.indices) {
+            val range = ranges[index]
+            edits += changedCellsIn(
+                context,
+                range.startRow..range.endRow,
+                range.startCol..range.endCol,
+                keys = keysByRange[index],
+            )
+        }
         return if (edits.isEmpty()) RevertPlan.NONE else RevertPlan(RevertPlan.Kind.CELLS, edits)
     }
 
     /**
      * Reverts one aligned row on [side]: removes it when the target has it and the other side
      * does not, restores it from the other side when it is missing, or reverts its changed cells.
-     * A whole run of added/deleted rows is reverted row by row, as the user clicks each row.
+     * A delegate of [rowsPlan] with a single-line selection.
      */
     fun rowPlan(
         diff: SheetDiff,
@@ -106,47 +143,82 @@ object DiffRevert {
         row: Int,
         left1904: Boolean,
         right1904: Boolean,
+    ): RevertPlan = rowsPlan(diff, side, listOf(row..row), left1904, right1904)
+
+    /**
+     * Reverts every selected aligned row in [rows] on [side] in one journal.
+     *
+     * The selected lines are processed in ascending aligned order with an accumulated delta:
+     * the physical indexes of the lines that stay on the target side are monotonic in aligned
+     * order, every structural edit shifts only lines below it (which have not been processed
+     * yet), and delta converts their pre-edit physical indexes to the workbook state after the
+     * earlier edits. Consecutive deleted lines share the same insertion point; delta places each
+     * restored line after the previous one, so their values keep their original order.
+     *
+     * A single selected line keeps the kind of [rowPlan] ([RevertPlan.Kind.ADDED_LINE],
+     * [RevertPlan.Kind.DELETED_LINE] or [RevertPlan.Kind.CHANGED_LINE]); a multi-line selection
+     * reports [RevertPlan.Kind.CELLS] because the menu has one label for the whole selection.
+     *
+     * The changed cells are grouped by aligned row in one pass over [SheetDiff.changedCells]
+     * before the loop, so the cost does not grow with the number of selected rows.
+     */
+    fun rowsPlan(
+        diff: SheetDiff,
+        side: DiffSide,
+        rows: List<IntRange>,
+        left1904: Boolean,
+        right1904: Boolean,
     ): RevertPlan {
         val context = context(diff, side, left1904, right1904) ?: return RevertPlan.NONE
-        if (row !in diff.rows.indices) return RevertPlan.NONE
-        val targetRow = context.targetRows[row]
-        val sourceRow = context.sourceRows[row]
-        when {
-            targetRow != null && sourceRow == null -> return RevertPlan(
-                RevertPlan.Kind.ADDED_LINE,
-                listOf(WorkbookEdit.DeleteRows(context.sheetIndex, targetRow, 1)),
-            )
-
-            targetRow == null && sourceRow != null -> {
-                val insertAt = insertionRow(context, row)
-                val edits = ArrayList<WorkbookEdit>(1 + diff.cols.size)
-                edits += WorkbookEdit.InsertRows(context.sheetIndex, insertAt, 1)
-                for (alignedCol in diff.cols.indices) {
-                    val targetCol = context.targetCols[alignedCol] ?: continue
-                    val sourceCol = context.sourceCols[alignedCol] ?: continue
-                    val source = context.sourceSheet.cell(sourceRow, sourceCol)
-                    // The inserted row/column is blank; only values need to be written.
-                    if (source != null && source.kind != CellKind.BLANK) {
-                        appendValue(
-                            edits,
-                            context.sheetIndex,
-                            context.sourceSheet,
-                            context.source1904,
-                            context.target1904,
-                            insertAt,
-                            targetCol,
-                            source,
-                        )
-                    }
+        val indices = selectedIndices(rows, diff.rows.size)
+        val singleKind = if (indices.size == 1) lineKind(context.targetRows, context.sourceRows, indices[0]) else null
+        val changedByRow = changedKeysByLine(context.diff.changedCells.keys, indices.toSet(), ::rowOf)
+        val edits = ArrayList<WorkbookEdit>()
+        var delta = 0
+        for (row in indices) {
+            val targetRow = context.targetRows[row]
+            val sourceRow = context.sourceRows[row]
+            when {
+                targetRow != null && sourceRow == null -> {
+                    edits += WorkbookEdit.DeleteRows(context.sheetIndex, targetRow + delta, 1)
+                    delta -= 1
                 }
-                return RevertPlan(RevertPlan.Kind.DELETED_LINE, edits)
-            }
 
-            else -> {
-                val edits = changedCellsIn(context, row..row, 0 until diff.cols.size)
-                return if (edits.isEmpty()) RevertPlan.NONE else RevertPlan(RevertPlan.Kind.CHANGED_LINE, edits)
+                targetRow == null && sourceRow != null -> {
+                    val insertAt = insertionRow(context, row) + delta
+                    edits += WorkbookEdit.InsertRows(context.sheetIndex, insertAt, 1)
+                    for (alignedCol in diff.cols.indices) {
+                        val targetCol = context.targetCols[alignedCol] ?: continue
+                        val sourceCol = context.sourceCols[alignedCol] ?: continue
+                        val source = context.sourceSheet.cell(sourceRow, sourceCol)
+                        // The inserted row/column is blank; only values need to be written.
+                        if (source != null && source.kind != CellKind.BLANK) {
+                            appendValue(
+                                edits,
+                                context.sheetIndex,
+                                context.sourceSheet,
+                                context.source1904,
+                                context.target1904,
+                                insertAt,
+                                targetCol,
+                                source,
+                            )
+                        }
+                    }
+                    delta += 1
+                }
+
+                else -> edits += changedCellsIn(
+                    context,
+                    row..row,
+                    0 until diff.cols.size,
+                    rowDelta = delta,
+                    keys = changedByRow[row].orEmpty(),
+                )
             }
         }
+        if (edits.isEmpty()) return RevertPlan.NONE
+        return RevertPlan(singleKind ?: RevertPlan.Kind.CELLS, edits)
     }
 
     /** Column counterpart of [rowPlan]. */
@@ -156,47 +228,108 @@ object DiffRevert {
         column: Int,
         left1904: Boolean,
         right1904: Boolean,
+    ): RevertPlan = columnsPlan(diff, side, listOf(column..column), left1904, right1904)
+
+    /**
+     * Reverts every selected aligned column in [columns] on [side]. The processing order,
+     * delta mechanics and kind rules are the column counterpart of [rowsPlan]; the changed cells
+     * are likewise grouped by aligned column in one pass over [SheetDiff.changedCells].
+     */
+    fun columnsPlan(
+        diff: SheetDiff,
+        side: DiffSide,
+        columns: List<IntRange>,
+        left1904: Boolean,
+        right1904: Boolean,
     ): RevertPlan {
         val context = context(diff, side, left1904, right1904) ?: return RevertPlan.NONE
-        if (column !in diff.cols.indices) return RevertPlan.NONE
-        val targetCol = context.targetCols[column]
-        val sourceCol = context.sourceCols[column]
-        when {
-            targetCol != null && sourceCol == null -> return RevertPlan(
-                RevertPlan.Kind.ADDED_LINE,
-                listOf(WorkbookEdit.DeleteColumns(context.sheetIndex, targetCol, 1)),
-            )
-
-            targetCol == null && sourceCol != null -> {
-                val insertAt = insertionColumn(context, column)
-                val edits = ArrayList<WorkbookEdit>(1 + diff.rows.size)
-                edits += WorkbookEdit.InsertColumns(context.sheetIndex, insertAt, 1)
-                for (alignedRow in diff.rows.indices) {
-                    val targetRow = context.targetRows[alignedRow] ?: continue
-                    val sourceRow = context.sourceRows[alignedRow] ?: continue
-                    val source = context.sourceSheet.cell(sourceRow, sourceCol)
-                    if (source != null && source.kind != CellKind.BLANK) {
-                        appendValue(
-                            edits,
-                            context.sheetIndex,
-                            context.sourceSheet,
-                            context.source1904,
-                            context.target1904,
-                            targetRow,
-                            insertAt,
-                            source,
-                        )
-                    }
+        val indices = selectedIndices(columns, diff.cols.size)
+        val singleKind = if (indices.size == 1) lineKind(context.targetCols, context.sourceCols, indices[0]) else null
+        val changedByColumn = changedKeysByLine(context.diff.changedCells.keys, indices.toSet(), ::colOf)
+        val edits = ArrayList<WorkbookEdit>()
+        var delta = 0
+        for (column in indices) {
+            val targetCol = context.targetCols[column]
+            val sourceCol = context.sourceCols[column]
+            when {
+                targetCol != null && sourceCol == null -> {
+                    edits += WorkbookEdit.DeleteColumns(context.sheetIndex, targetCol + delta, 1)
+                    delta -= 1
                 }
-                return RevertPlan(RevertPlan.Kind.DELETED_LINE, edits)
-            }
 
-            else -> {
-                val edits = changedCellsIn(context, 0 until diff.rows.size, column..column)
-                return if (edits.isEmpty()) RevertPlan.NONE else RevertPlan(RevertPlan.Kind.CHANGED_LINE, edits)
+                targetCol == null && sourceCol != null -> {
+                    val insertAt = insertionColumn(context, column) + delta
+                    edits += WorkbookEdit.InsertColumns(context.sheetIndex, insertAt, 1)
+                    for (alignedRow in diff.rows.indices) {
+                        val targetRow = context.targetRows[alignedRow] ?: continue
+                        val sourceRow = context.sourceRows[alignedRow] ?: continue
+                        val source = context.sourceSheet.cell(sourceRow, sourceCol)
+                        if (source != null && source.kind != CellKind.BLANK) {
+                            appendValue(
+                                edits,
+                                context.sheetIndex,
+                                context.sourceSheet,
+                                context.source1904,
+                                context.target1904,
+                                targetRow,
+                                insertAt,
+                                source,
+                            )
+                        }
+                    }
+                    delta += 1
+                }
+
+                else -> edits += changedCellsIn(
+                    context,
+                    0 until diff.rows.size,
+                    column..column,
+                    colDelta = delta,
+                    keys = changedByColumn[column].orEmpty(),
+                )
             }
         }
+        if (edits.isEmpty()) return RevertPlan.NONE
+        return RevertPlan(singleKind ?: RevertPlan.Kind.CELLS, edits)
     }
+
+    /** Selected aligned indexes of [ranges] in ascending order, clipped to [size]. */
+    private fun selectedIndices(ranges: List<IntRange>, size: Int): List<Int> =
+        ranges.asSequence()
+            .flatMap { it.asSequence() }
+            .filter { it in 0 until size }
+            .distinct()
+            .sorted()
+            .toList()
+
+    /**
+     * Groups the keys of [keys] by their aligned line in one pass, keeping the map's iteration
+     * order inside each line. Only lines in [selected] are kept.
+     */
+    private fun changedKeysByLine(
+        keys: Collection<Long>,
+        selected: Set<Int>,
+        lineOf: (Long) -> Int,
+    ): Map<Int, List<Long>> {
+        val grouped = HashMap<Int, MutableList<Long>>()
+        for (key in keys) {
+            val line = lineOf(key)
+            if (line !in selected) continue
+            grouped.getOrPut(line) { ArrayList() }.add(key)
+        }
+        return grouped
+    }
+
+    private fun rowOf(key: Long): Int = (key ushr 32).toInt()
+
+    private fun colOf(key: Long): Int = (key and 0xFFFF_FFFFL).toInt()
+
+    private fun lineKind(target: List<Int?>, source: List<Int?>, index: Int): RevertPlan.Kind =
+        when {
+            target[index] != null && source[index] == null -> RevertPlan.Kind.ADDED_LINE
+            target[index] == null && source[index] != null -> RevertPlan.Kind.DELETED_LINE
+            else -> RevertPlan.Kind.CHANGED_LINE
+        }
 
     // ------------------------------------------------------------------ sheets
 
@@ -288,11 +421,24 @@ object DiffRevert {
 
     // ------------------------------------------------------------------ journal
 
-    private fun changedCellsIn(context: Context, rows: IntRange, cols: IntRange): List<WorkbookEdit> {
+    /**
+     * Journal edits for the changed cells inside [rows] x [cols], scanned in the order of
+     * [keys] (by default every changed cell of the diff). The target cells are read and
+     * compared at their original coordinates; [rowDelta]/[colDelta] shift only the coordinates
+     * that are written, to account for structural edits emitted earlier in the same plan.
+     */
+    private fun changedCellsIn(
+        context: Context,
+        rows: IntRange,
+        cols: IntRange,
+        rowDelta: Int = 0,
+        colDelta: Int = 0,
+        keys: Collection<Long> = context.diff.changedCells.keys,
+    ): List<WorkbookEdit> {
         val edits = ArrayList<WorkbookEdit>()
-        for (key in context.diff.changedCells.keys) {
-            val row = (key ushr 32).toInt()
-            val col = (key and 0xFFFF_FFFFL).toInt()
+        for (key in keys) {
+            val row = rowOf(key)
+            val col = colOf(key)
             if (row !in rows || col !in cols) continue
             val targetRow = context.targetRows.getOrNull(row) ?: continue
             val sourceRow = context.sourceRows.getOrNull(row) ?: continue
@@ -308,8 +454,8 @@ object DiffRevert {
                 context.sourceSheet,
                 context.source1904,
                 context.target1904,
-                targetRow,
-                targetCol,
+                targetRow + rowDelta,
+                targetCol + colDelta,
                 source,
             )
         }

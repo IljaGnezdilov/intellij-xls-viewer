@@ -29,11 +29,19 @@ internal class ContextMenus(
 ) {
 
     fun showRowMenu(row: Int, event: MouseEvent) {
-        val sheet = chrome.grid.sheet ?: return
+        if (chrome.grid.sheet == null) return
+        rowMenu(row).show(event.component, event.x, event.y)
+    }
+
+    internal fun rowMenu(row: Int): JPopupMenu {
+        val sheet = chrome.grid.sheet ?: return JPopupMenu()
         val maxRows = state.editSession?.document?.maxRows ?: Int.MAX_VALUE
         // An explicit insert on the empty spare row would only produce the row typing already
         // creates, at the price of a full workbook rewrite; the same for deleting it.
         val spare = chrome.grid.isSpareRow(row)
+        // A multi-row selection inserts nothing: inserting next to one of several selected rows
+        // would shift the others without a clear target position.
+        val multi = chrome.grid.hasMultiHeaderSelection
         val menu = JPopupMenu()
         addClipboardItems(menu)
         menu.addSeparator()
@@ -43,21 +51,27 @@ internal class ContextMenus(
         val below = menuItem("edit.menu.insertRowBelow") {
             edits.applyStructural(WorkbookEdit.InsertRows(sheet.index, min(row + 1, maxRows - 1), 1))
         }
-        below.isEnabled = editableNow() && !spare && row + 1 < maxRows
-        above.isEnabled = editableNow() && !spare
+        below.isEnabled = editableNow() && !spare && !multi && row + 1 < maxRows
+        above.isEnabled = editableNow() && !spare && !multi
         menu.add(above)
         menu.add(below)
         menu.addSeparator()
         val delete = menuItem("edit.menu.deleteRows") { deleteSelectedRows() }
-        delete.isEnabled = editableNow() && !spare
+        delete.isEnabled = editableNow() && deletableRowRanges().isNotEmpty()
         menu.add(delete)
-        menu.show(event.component, event.x, event.y)
+        return menu
     }
 
     fun showColumnMenu(col: Int, event: MouseEvent) {
-        val sheet = chrome.grid.sheet ?: return
+        if (chrome.grid.sheet == null) return
+        columnMenu(col).show(event.component, event.x, event.y)
+    }
+
+    internal fun columnMenu(col: Int): JPopupMenu {
+        val sheet = chrome.grid.sheet ?: return JPopupMenu()
         val maxCols = state.editSession?.document?.maxCols ?: Int.MAX_VALUE
         val spare = chrome.grid.isSpareColumn(col)
+        val multi = chrome.grid.hasMultiHeaderSelection
         val menu = JPopupMenu()
         addClipboardItems(menu)
         menu.addSeparator()
@@ -67,23 +81,29 @@ internal class ContextMenus(
         val right = menuItem("edit.menu.insertColumnRight") {
             edits.applyStructural(WorkbookEdit.InsertColumns(sheet.index, min(col + 1, maxCols - 1), 1))
         }
-        left.isEnabled = editableNow() && !spare
-        right.isEnabled = editableNow() && !spare && col + 1 < maxCols
+        left.isEnabled = editableNow() && !spare && !multi
+        right.isEnabled = editableNow() && !spare && !multi && col + 1 < maxCols
         menu.add(left)
         menu.add(right)
         menu.addSeparator()
         val delete = menuItem("edit.menu.deleteColumns") { deleteSelectedColumns() }
-        delete.isEnabled = editableNow() && !spare
+        delete.isEnabled = editableNow() && deletableColumnRanges().isNotEmpty()
         menu.add(delete)
-        menu.show(event.component, event.x, event.y)
+        return menu
     }
 
     fun showCellMenu(row: Int, col: Int, event: MouseEvent) {
-        val sheet = chrome.grid.sheet ?: return
+        if (chrome.grid.sheet == null) return
+        cellMenu(row, col).show(event.component, event.x, event.y)
+    }
+
+    internal fun cellMenu(row: Int, col: Int): JPopupMenu {
+        val sheet = chrome.grid.sheet ?: return JPopupMenu()
         val maxRows = state.editSession?.document?.maxRows ?: Int.MAX_VALUE
         val maxCols = state.editSession?.document?.maxCols ?: Int.MAX_VALUE
         val spareRow = chrome.grid.isSpareRow(row)
         val spareCol = chrome.grid.isSpareColumn(col)
+        val multi = chrome.grid.hasMultiHeaderSelection
         val menu = JPopupMenu()
         val editCell = menuItem("edit.menu.editCell") { chrome.grid.beginEdit(row, col) }
         editCell.isEnabled = editableNow()
@@ -97,15 +117,12 @@ internal class ContextMenus(
         val rowBelow = menuItem("edit.menu.insertRowBelow") {
             edits.applyStructural(WorkbookEdit.InsertRows(sheet.index, min(row + 1, maxRows - 1), 1))
         }
-        rowAbove.isEnabled = editableNow() && !spareRow
-        rowBelow.isEnabled = editableNow() && !spareRow && row + 1 < maxRows
+        rowAbove.isEnabled = editableNow() && !spareRow && !multi
+        rowBelow.isEnabled = editableNow() && !spareRow && !multi && row + 1 < maxRows
         menu.add(rowAbove)
         menu.add(rowBelow)
         val deleteRows = menuItem("edit.menu.deleteRows") { deleteSelectedRows() }
-        val selection = chrome.grid.selection
-        val onlySpareRow = spareRow && selection.startRow == selection.endRow
-        val onlySpareCol = spareCol && selection.startCol == selection.endCol
-        deleteRows.isEnabled = editableNow() && !onlySpareRow
+        deleteRows.isEnabled = editableNow() && deletableRowRanges().isNotEmpty()
         menu.add(deleteRows)
         menu.addSeparator()
 
@@ -115,12 +132,12 @@ internal class ContextMenus(
         val colRight = menuItem("edit.menu.insertColumnRight") {
             edits.applyStructural(WorkbookEdit.InsertColumns(sheet.index, min(col + 1, maxCols - 1), 1))
         }
-        colLeft.isEnabled = editableNow() && !spareCol
-        colRight.isEnabled = editableNow() && !spareCol && col + 1 < maxCols
+        colLeft.isEnabled = editableNow() && !spareCol && !multi
+        colRight.isEnabled = editableNow() && !spareCol && !multi && col + 1 < maxCols
         menu.add(colLeft)
         menu.add(colRight)
         val deleteCols = menuItem("edit.menu.deleteColumns") { deleteSelectedColumns() }
-        deleteCols.isEnabled = editableNow() && !onlySpareCol
+        deleteCols.isEnabled = editableNow() && deletableColumnRanges().isNotEmpty()
         menu.add(deleteCols)
         menu.addSeparator()
 
@@ -133,7 +150,7 @@ internal class ContextMenus(
         menu.add(undoItem)
         menu.add(redoItem)
         menu.add(saveItem)
-        menu.show(event.component, event.x, event.y)
+        return menu
     }
 
     fun showSheetMenu(index: Int, event: MouseEvent) {
@@ -149,16 +166,36 @@ internal class ContextMenus(
         menu.show(event.component, event.x, event.y)
     }
 
+    /** Selected row ranges that can be deleted: the virtual spare row is never removed. */
+    private fun deletableRowRanges(): List<IntRange> = chrome.grid.selectedRowRanges().mapNotNull { range ->
+        val last = if (chrome.grid.isSpareRow(range.last)) range.last - 1 else range.last
+        if (last < range.first) null else range.first..last
+    }
+
+    /** Selected column ranges that can be deleted: the virtual spare column is never removed. */
+    private fun deletableColumnRanges(): List<IntRange> = chrome.grid.selectedColumnRanges().mapNotNull { range ->
+        val last = if (chrome.grid.isSpareColumn(range.last)) range.last - 1 else range.last
+        if (last < range.first) null else range.first..last
+    }
+
     private fun deleteSelectedRows() {
         val sheet = chrome.grid.sheet ?: return
-        val selection = chrome.grid.selection
-        edits.applyStructural(WorkbookEdit.DeleteRows(sheet.index, selection.startRow, selection.rowCount))
+        // The writer replays the journal top to bottom. Deleting the bottom-most range first
+        // leaves the indexes of every range above it untouched, so a single journal list can
+        // remove several disjoint row ranges.
+        val list = deletableRowRanges().sortedByDescending { it.first }
+            .map { WorkbookEdit.DeleteRows(sheet.index, it.first, it.last - it.first + 1) }
+        if (list.isEmpty()) return
+        edits.applyStructural(list)
     }
 
     private fun deleteSelectedColumns() {
         val sheet = chrome.grid.sheet ?: return
-        val selection = chrome.grid.selection
-        edits.applyStructural(WorkbookEdit.DeleteColumns(sheet.index, selection.startCol, selection.colCount))
+        // Same bottom-up order as rows: a deleted range must not shift the ones still pending.
+        val list = deletableColumnRanges().sortedByDescending { it.first }
+            .map { WorkbookEdit.DeleteColumns(sheet.index, it.first, it.last - it.first + 1) }
+        if (list.isEmpty()) return
+        edits.applyStructural(list)
     }
 
     /** Copy / paste / clear entries shared by the cell, row and column context menus. */

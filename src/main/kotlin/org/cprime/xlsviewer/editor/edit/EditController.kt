@@ -19,9 +19,11 @@ import org.cprime.xlsviewer.edit.EditSession.RedoPlan
 import org.cprime.xlsviewer.edit.EditSession.UndoPlan
 import org.cprime.xlsviewer.edit.HtmlClipboard
 import org.cprime.xlsviewer.edit.PasteMode
+import org.cprime.xlsviewer.edit.PasteTargets
 import org.cprime.xlsviewer.edit.TsvCodec
 import org.cprime.xlsviewer.edit.WorkbookEdit
 import org.cprime.xlsviewer.edit.WorkbookWriter
+import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.ui.XlsClipboard
@@ -83,14 +85,7 @@ internal class EditController(
         if (!chrome.grid.commitEdit()) return false
         val session = state.editSession ?: return false
         val sheet = chrome.grid.sheet ?: return false
-        val selection = chrome.grid.selection
-        val changed = session.applyClearValues(
-            sheet.index,
-            selection.startRow,
-            selection.endRow,
-            selection.startCol,
-            selection.endCol,
-        )
+        val changed = session.applyClearValues(sheet.index, chrome.grid.selectionRanges())
         if (changed) {
             host.refreshSheet(session, structural = false)
             host.updateAfterEdit()
@@ -103,14 +98,7 @@ internal class EditController(
         if (!chrome.grid.commitEdit()) return false
         val session = state.editSession ?: return false
         val sheet = chrome.grid.sheet ?: return false
-        val selection = chrome.grid.selection
-        val changed = session.applyClearFormat(
-            sheet.index,
-            selection.startRow,
-            selection.endRow,
-            selection.startCol,
-            selection.endCol,
-        )
+        val changed = session.applyClearFormat(sheet.index, chrome.grid.selectionRanges())
         if (changed) {
             host.refreshSheet(session, structural = false)
             host.updateAfterEdit()
@@ -119,7 +107,9 @@ internal class EditController(
     }
 
     /**
-     * Pastes the clipboard at the top-left corner of the selection.
+     * Pastes the clipboard at the selection: a plain cell block at the top-left corner of its
+     * range, a row or column header selection range by range (the packed block is unpacked back
+     * onto the selected rows or columns, and block rows/columns beyond the selection are ignored).
      *
      * [PasteMode.ALL] takes values and formatting: a block copied from this workbook reuses its
      * style records, a block from another workbook (or from Excel, LibreOffice, Google Sheets)
@@ -131,12 +121,16 @@ internal class EditController(
         if (!chrome.grid.commitEdit()) return false
         val session = state.editSession ?: return false
         val sheet = chrome.grid.sheet ?: return false
-        val targetRow = chrome.grid.selection.startRow
-        val targetCol = chrome.grid.selection.startCol
         val block = XlsClipboard.readBlock()
         val result = if (block != null) {
             val sameWorkbook = block.workbookId != null && block.workbookId == session.id
-            session.applyPaste(sheet.index, targetRow, targetCol, block, sameWorkbook, mode)
+            session.applyPaste(
+                sheet.index,
+                pasteTargets(block.rowCount, block.colCount),
+                block,
+                sameWorkbook,
+                mode,
+            )
         } else {
             val html = XlsClipboard.readHtml()
             val table = html?.let { HtmlClipboard.decode(it, state.locale) }
@@ -148,11 +142,11 @@ internal class EditController(
                 LOG.debug("XLS viewer: the clipboard HTML has no cell formatting: ${html?.take(500)}")
             }
             if (table != null) {
-                session.applyHtml(sheet.index, targetRow, targetCol, table, mode)
+                session.applyHtml(sheet.index, pasteTargets(table.rowCount, table.colCount), table, mode)
             } else {
                 if (mode == PasteMode.FORMAT_ONLY) return false
                 val text = XlsClipboard.readText() ?: return false
-                pasteText(session, sheet.index, targetRow, targetCol, text)
+                pasteText(session, sheet.index, text)
             }
         } ?: return false
 
@@ -169,11 +163,39 @@ internal class EditController(
         return true
     }
 
+    /**
+     * Maps the rows and columns of a pasted block onto the sheet. A header selection unpacks the
+     * packed block back onto the selected rows or columns: the block row (column) at offset `i`
+     * goes to the `i`-th selected row (column) and the other dimension starts at 0. A plain cell
+     * block keeps its top-left anchor. Offsets past the target list are ignored by the session.
+     */
+    private fun pasteTargets(rowCount: Int, colCount: Int): PasteTargets {
+        val grid = chrome.grid
+        val header = grid.headerSelection
+        if (header != null) {
+            return when (header.axis) {
+                HeaderSelection.Axis.ROWS -> PasteTargets(
+                    header.indices().toList(),
+                    (0 until colCount).toList(),
+                )
+
+                HeaderSelection.Axis.COLUMNS -> PasteTargets(
+                    (0 until rowCount).toList(),
+                    header.indices().toList(),
+                )
+            }
+        }
+        val row = grid.selection.startRow
+        val col = grid.selection.startCol
+        return PasteTargets(
+            (row until row + rowCount).toList(),
+            (col until col + colCount).toList(),
+        )
+    }
+
     private fun pasteText(
         session: EditSession,
         sheetIndex: Int,
-        targetRow: Int,
-        targetCol: Int,
         text: String,
     ): EditSession.PasteResult? {
         val rows = TsvCodec.decode(text)
@@ -184,12 +206,15 @@ internal class EditController(
             showClipboardLimit()
             return null
         }
+        val targets = pasteTargets(rows.size, width)
         val sheet = session.document.sheets.firstOrNull { it.index == sheetIndex } ?: return null
         val parser = CellValueParser(state.locale)
         var rejectedFormula = false
         val values = rows.mapIndexed { rowOffset, cells ->
             cells.mapIndexed { colOffset, cellText ->
-                val existing = sheet.cell(targetRow + rowOffset, targetCol + colOffset)
+                val row = targets.rows.getOrNull(rowOffset)
+                val col = targets.cols.getOrNull(colOffset)
+                val existing = if (row != null && col != null) sheet.cell(row, col) else null
                 val style = sheet.styles[existing?.styleId ?: 0]
                 when (val parsed = parser.parsePasted(cellText, style)) {
                     is CellParseResult.Success -> parsed.value
@@ -207,7 +232,7 @@ internal class EditController(
                 XlsViewerBundle.message("edit.title"),
             )
         }
-        return session.applyValues(sheetIndex, targetRow, targetCol, values)
+        return session.applyValues(sheetIndex, targets, values)
     }
 
     fun showClipboardLimit() {
@@ -244,7 +269,7 @@ internal class EditController(
             ) { newDocument ->
                 session.commitUndoRender(plan.entry, newDocument)
                 host.refreshSheet(session)
-                if (plan.entry.edit.isSheetEdit()) host.refreshSheetList()
+                if (plan.entry.edits.any { it.isSheetEdit() }) host.refreshSheetList()
                 host.updateAfterEdit()
             }
         }
@@ -276,17 +301,26 @@ internal class EditController(
             ) { newDocument ->
                 session.commitRedoRender(plan.entry, newDocument)
                 host.refreshSheet(session)
-                if (plan.entry.edit.isSheetEdit()) host.refreshSheetList()
+                if (plan.entry.edits.any { it.isSheetEdit() }) host.refreshSheetList()
                 host.updateAfterEdit()
             }
         }
     }
 
     fun applyStructural(edit: WorkbookEdit, onApplied: (() -> Unit)? = null) {
+        applyStructural(listOf(edit), onApplied)
+    }
+
+    /**
+     * Applies a list of structural journal commands as one undo step: the writer replays the
+     * whole journal in list order, so the caller is responsible for ordering overlapping edits
+     * (row/column deletes run bottom-up).
+     */
+    fun applyStructural(edits: List<WorkbookEdit>, onApplied: (() -> Unit)? = null) {
         if (!editableNow()) return
         if (!chrome.grid.commitEdit()) return
         val session = state.editSession ?: return
-        val plan = session.planStructural(edit)
+        val plan = session.planStructural(edits)
         if (plan == null) {
             Messages.showWarningDialog(
                 project,
@@ -300,7 +334,7 @@ internal class EditController(
             host.refreshSheet(session)
             // Row and column edits keep the set of worksheets, so the tab strip is rebuilt only
             // when the edit itself changed it (and may have changed a name or the count).
-            if (edit.isSheetEdit()) {
+            if (edits.any { it.isSheetEdit() }) {
                 host.refreshSheetList()
             }
             host.updateAfterEdit()
