@@ -126,8 +126,17 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
   without raising the supported IDE range breaks 2025.2 at runtime with `NoSuchMethodError`.
 - UI invariants that were fixed deliberately:
   - the selection frame is a clean rectangle drawn only inside the selected block;
-  - row and column headers are drawn in a bold label font (`XlsGridComponent.headerFont()`), and
-    the virtual spare row/column shows a centered accent "+" instead of its number/letter
+  - row and column headers are drawn in the plain platform label font
+    (`XlsGridComponent.headerFont()` is `UIUtil.getLabelFont()`) with desktop text antialiasing
+    (`GraphicsUtil.setupAntialiasing` in `XlsRowHeader`/`XlsColumnHeader.paintComponent` - the
+    same call `JBTable.paint` makes; shape antialiasing stays off, so the 1px separators stay
+    crisp; do not use the deprecated `UIUtil.applyRenderingHints`). Synthetic bold is
+    deliberately not requested: the JBR `Inter` family has no Bold face, so
+    `deriveFont(Font.BOLD)` only thickened the strokes artificially; the metrics and geometry
+    (`headerHeight`, `rowHeaderWidth`) did not change. Header labels use `headerForeground` even
+    when the row/column is selected, and `accent` is reserved for the spare "+"; the
+    `headerSelection` fill and accent frames of a header selection are unchanged. The virtual
+    spare row/column shows a centered accent "+" instead of its number/letter
     (`rowHeaderLabel`/`columnHeaderLabel`). At the container limit the last row/column is real, so
     the number/letter comes back and the "+" is not drawn. Read-only views and the diff never
     show the marker;

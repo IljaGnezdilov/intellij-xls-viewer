@@ -1,13 +1,14 @@
 package org.cprime.xlsviewer.ui
 
+import com.intellij.util.ui.UIUtil
 import org.cprime.xlsviewer.model.CellRange
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createFormattingSample
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
-import java.awt.Font
 import java.awt.event.InputEvent
 import java.awt.event.MouseEvent
 import java.util.Locale
@@ -215,7 +216,19 @@ class GridEditingTest {
         assertEquals((lastRow + 1).toString(), grid.rowHeaderLabel(lastRow))
         assertEquals(columnName(lastCol), grid.columnHeaderLabel(lastCol))
 
-        assertEquals(Font.BOLD, grid.headerFont().style and Font.BOLD)
+        // The platform label font without synthetic bold: the JBR Inter family has no Bold face,
+        // so deriveFont(Font.BOLD) only thickened the strokes, and deriveFont always returns a
+        // fresh Font. The contract is instance identity with UIUtil.getLabelFont() itself: in the
+        // bare test environment the Metal L&F label font is already bold, so a style comparison
+        // could not tell a deriveFont(BOLD) wrapper apart, while a new instance fails assertSame.
+        // Metrics must not have moved with the style.
+        val header = grid.headerFont()
+        val label = UIUtil.getLabelFont()
+        assertSame(label, header)
+        val metrics = grid.getFontMetrics(header)
+        assertEquals(metrics.height + 8, grid.headerHeight())
+        val digits = maxOf(2, padded.rowCount.toString().length)
+        assertEquals(metrics.charWidth('0') * digits + 18, grid.rowHeaderWidth())
     }
 
     @Test
