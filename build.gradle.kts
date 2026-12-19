@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "org.cprime"
-version = "1.4.0"
+version = "1.5.0"
 
 /**
  * IDE used to compile against. The release artifact is built against the oldest supported
@@ -162,25 +162,23 @@ intellijPlatform {
 
         changeNotes = """
             <ul>
-              <li><b>Text search in the workbook viewer</b>: <code>Ctrl+F</code>
-              (<code>&#8984;F</code> on macOS, following the IDE keymap) opens the search bar.
-              Search runs as you type over the displayed cell text - formatted numbers and dates,
-              booleans and cached formula results - with match highlighting, a match counter, and
-              optional whole-workbook search including hidden sheets and match case.</li>
-              <li><b>Search navigation</b>: <code>Enter</code> / <code>Down</code> and
-              <code>Shift+Enter</code> / <code>Up</code> (or <code>F3</code> / <code>Shift+F3</code>)
-              walk the matches; large workbooks are searched in the background with progress and
-              cancel; edits, undo/redo, paste and save keep the matches up to date.</li>
-              <li><b>Go to cell</b>: <code>Ctrl+G</code> (<code>&#8984;L</code> on macOS; the
-              <code>GotoLine</code> action from the IDE keymap) opens an address field prefilled with
-              the active cell. Enter addresses like <code>[Sheet]B5</code>, <code>[2]C</code>,
-              <code>["6"]A1</code> or a bare <code>B8</code>; sheet names and column letters typed in
-              the wrong keyboard layout are recognized too, including Cyrillic, and out-of-range
-              coordinates clamp to the last cell.</li>
-              <li>Scrolling to the end of a merge preview now reaches the last row and column in
-              every pane.</li>
-              <li>Search and go to cell work in the workbook viewer only; the diff and merge views
-              stay non-editable and unchanged.</li>
+              <li><b>Resize rows and columns in the editor</b>: drag a row or column header border,
+              or use "Row height&#8230;" / "Column width&#8230;" and "Reset" in the header menu.
+              A header multi-selection of rows or columns is resized in one step, undo and redo
+              work, and both <code>.xls</code> and <code>.xlsx</code> files keep the new sizes.</li>
+              <li><b>Freeze panes in the editor</b>: right-click a cell and choose "Freeze" to keep
+              the rows above it and the columns to its left in view; "Unfreeze" at <code>A1</code>
+              removes the freeze. The frozen area is separated by a boundary line in the grid and
+              the headers, and the freeze is saved to the workbook.</li>
+              <li><b>Row and column multi-selection</b>: click a row or column header, drag to
+              extend, <code>Shift</code>+click to span from the anchor, <code>Ctrl</code>/&#8984;+click
+              to add or remove lines, or click the corner to select the whole sheet. Clearing,
+              deleting and reverting in the diff act on the whole selection as one undo step.</li>
+              <li><b>New look</b>: the selection frame is drawn outside the selected block and the
+              active cell gets the same frame; selected headers and sheet tabs use a solid
+              accent-derived fill with inverted text; diff and merge marks form one 2 px contour per
+              area with dashed internal borders between cells of the same mark.</li>
+              <li>The sheet tab strip scrolls with the mouse wheel in the natural direction.</li>
               <li>Requires IntelliJ IDEA 2025.2 or newer.</li>
             </ul>
         """.trimIndent()
