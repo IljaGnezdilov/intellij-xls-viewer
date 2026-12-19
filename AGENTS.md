@@ -16,18 +16,38 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
 ## Non-negotiable constraints
 
 - **Editing is deliberately narrow**: cell values (text, number, date, boolean, error),
-  insert/delete rows and columns, copy/paste of cell values *and* cell formatting inside one
-  workbook and between workbooks (also through the HTML clipboard of Excel, LibreOffice and
-  Google Sheets), "clear formatting" / "clear contents" over a selection, and worksheet
-  management (create, rename, delete). Formatting cannot be *changed* (no font/fill/border
-  editors) and formulas cannot be entered. An editable sheet always carries one empty **spare
-  row and column** at the end (`EditSession(spareTail = true)`, `SheetModel.padded`): typing
+  insert/delete rows and columns, row heights and column widths, copy/paste of cell values
+  *and* cell formatting inside one workbook and between workbooks (also through the HTML
+  clipboard of Excel, LibreOffice and Google Sheets), "clear formatting" / "clear contents"
+  over a selection, and worksheet management (create, rename, delete). Formatting cannot be
+  *changed* (no font/fill/border editors) and formulas cannot be entered. An editable sheet
+  always carries one empty **spare row and column** at the end
+  (`EditSession(spareTail = true)`, `SheetModel.padded`): typing
   into it or pasting there records a plain `SetCell` and grows the model, so extending a sheet
   must never go through `InsertRows`/`InsertColumns` - that is the cheap path by design. The
   spare tail is a model artifact of the editor only: the parser, the diff and read-only views
   keep the exact extent of the file. Any further extension must go through the journal/save
   design below, not by editing `SheetModel` alone: sheet operations are journal commands
   replayed by POI and re-parsed, exactly like row and column edits.
+- **Row and column resizing is a non-structural size edit of the editor only.** It works
+  while `XlsGridComponent.editingEnabled` is true and `onLineResize` is set, i.e. in
+  `XlsEditorPanel` alone: the diff, the merge and read-only views neither drag a border
+  (`lineResizeEdgeAt` returns null) nor offer the menu items (`editableNow()` is false), and
+  the spare row/column is never a target (`EditController.resizeTargets`). The model stores
+  pixels at 100% zoom and every conversion goes through `parse.LineMetrics`; the editing path
+  normalises through `editableRowHeightPx`/`editableColumnWidthPx`, so the model holds
+  exactly what a re-parse after saving returns. A resize updates the model immediately and
+  records one journal command - `WorkbookEdit.SetRowHeights(sheetIndex, rows, heightPx:
+  Float?)` or `SetColumnWidths(...)`, with `null` meaning "back to the sheet default"
+  (`SheetModel.defaultRowHeightPx`/`defaultColWidthPx`) - as one `AppliedEdit.LineSize` undo
+  step, also when a header multi-selection resizes several lines at once. Saving stays with
+  `WorkbookWriter` alone: a row reset is `Row.setHeight(-1)` (standard height, `customHeight`
+  dropped), a column reset writes the sheet default width explicitly
+  (`Sheet.defaultColumnWidth * 256`), because POI has no public way to drop a
+  `COLINFO`/`<col>` record. HSSF `shiftRows` carries neither row heights nor `zeroHeight`
+  (XSSF moves the whole `CTRow`), so `WorkbookWriter.rowLayout`/`restoreRowLayout` snapshot
+  and restore them around the row shift; column widths already travel through
+  `columnLayout`/`restoreColumnLayout`.
 - **Formatting crosses workbooks as a description, never as a style id.** A style id is an XF
   index of one workbook. Inside one workbook a paste reuses the record
   (`WorkbookEdit.SetCellFormat`), which keeps the parts the viewer does not model (patterns,
@@ -382,12 +402,20 @@ parse/   WorkbookParser      content sniffing: BIFF8 (HSSF) or OOXML (XSSF) -> i
          CellTextFormatter    DataFormatter, cached formula results, 1900/1904 dates
          WorkbookFormats      extensions claimed by the editor and the diff tool
          LfsPointer           Git LFS pointer detection for diff sides
-model/   XlsDocument, SheetModel, CellModel, CellStyleModel, CellRange, HeaderSelection,
-         SheetDiffMarks, SheetTab (tab color included)
-edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands and input parsing
-         EditSession           current model, journal, undo/redo, dirty state
-         WorkbookWriter        POI replay of the journal, row/column shifts, sheet create/
-                               rename/delete, formula recalc
+         LineMetrics          row-height/column-width conversions between model px (100% zoom)
+                              and POI units (twips 1/20 pt, 1/256 character), reading vs
+                              editable clamps (1..409 pt, 8..1790 px), dialog units
+model/   XlsDocument, SheetModel (row heights/widths, defaultRowHeightPx/defaultColWidthPx),
+         CellModel, CellStyleModel, CellRange, HeaderSelection, SheetDiffMarks, SheetTab
+         (tab color included)
+edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands (SetRowHeights/
+         SetColumnWidths included) and input parsing
+         EditSession           current model, journal, undo/redo, dirty state;
+                               applyRowHeights/applyColumnWidths as one LineSize undo step
+         WorkbookWriter        POI replay of the journal, row/column shifts (+ rowLayout/
+                               columnLayout restore, HSSF only for row heights/hidden),
+                               row heights/column widths, sheet create/rename/delete,
+                               formula recalc
          SheetNames            Excel worksheet-name rules shared by the UI and the writer
          WorkbookFileWriter    guarded write of rendered bytes (probe, VFS rollback, 50 MiB
                                limit) + WorkbookWriteNotifier for the other open views
@@ -405,10 +433,11 @@ edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands and in
 ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsGridComponent      owner-drawn virtualized grid (merges, freeze, borders,
                                diff tint/outlines, search tints, filler hatching, selection,
-                               header multi-selection, cell editor)
+                               header multi-selection, line resize drag + guide, cell editor)
          XlsClipboard          clipboard flavors: rich block, HTML table (CF_HTML), TSV text
          XlsHeaders            row/column headers, multi-selection drag/shift/toggle and
-                               accent range frames, marker dots, tab colors
+                               accent range frames, border resize drag/hover cursor/guide,
+                               marker dots, tab colors
          XlsSheetTabs          sheet tabs with dots, inline rename and the trailing "+" tab
          XlsNavPad             hand-drawn 2x2 navigation pad
          XlsToolbarButton      flat header button with hover/pressed feedback
@@ -465,7 +494,9 @@ editor/goto/    GotoCellParser      "go to cell" address parser and formatter: `
                 GotoCellController  overlay field callbacks, parse-and-navigate submit, `GotoLine`
                                     binding on the whole editor, focus-loss close, reset/dispose
 editor/edit/    EditController      cell commit, clear contents/formatting, paste (clipboard/HTML),
-                                    undo/redo, structural render, discardChanges
+                                    line resize/reset (resizeTargets/resizeLine/resetLine/
+                                    promptLineSize), undo/redo, structural render,
+                                    discardChanges
 editor/sheets/  SheetController     sheet selection and tab/picker sync, add/rename/delete sheet,
                                     zoom, persist/capture/restore state, applyLoadedView;
                                     selectSheet(..., notifySearch) can skip the search hook
@@ -477,7 +508,11 @@ editor/save/    SaveController      requestSave/saveBlocking, rewrite confirm, w
                                     external-change checks, writeBytes (origin = panel), write
                                     listener and file watcher, reload, applyPendingExternalWrite
 editor/menu/    ContextMenus        context menus for cells, rows, columns and sheet tabs (no
-                                    own state)
+                                    own state; the row-height/column-width items call
+                                    EditController.promptLineSize/resetLine)
+                LineSizeDialog      "Row height…" / "Column width…" dialog: points for rows,
+                                    characters for columns, inline validation, dot/comma/locale
+                                    decimal separator
 diff/    XlsDiffTool, XlsDiffToolRegistrar, XlsDiffViewer, XlsDiffPanel
          SheetDiffer           sheet pairing by name/position/similarity, row/column alignment,
                                patience diff
@@ -658,7 +693,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 701 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 777 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
@@ -782,6 +817,39 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   JUnit 5) and `MergePanelRenderTest` (offscreen render of the whole panel with the three sources
   above the result, plus the product shot at the Marketplace aspect ratio; a platform test,
   because the panel loads through a background task).
+  Line-size tests: `LineMetricsTest` (twips/units/pixel round-trips, idempotent normalisation,
+  clamping at both ends, the max constants matching the units/points, parser clamping, dialog
+  unit round-trips),
+  `LineResizeGridTest` (the 3 px hot zone, first/last real lines, the last frozen row/column
+  boundary staying hittable and arming a drag through `beginLineResize` after scrolling (a
+  `frozen-1` candidate in `lineResizeEdgeAt`), off while editing is disabled
+  or no listener is set, spare and hidden lines rejected, drag commit at zoom 1 and 2, a click
+  and a clamped no-op not invoking the listener, the clamp keeping the guide in bounds, guide
+  cleanup on finish/cancel, sheet/zoom/edit-mode changes cancelling a drag, an open cell editor
+  committed first and a rejected commit refusing the drag, `updateSheetMetrics` keeping the
+  selection/active cell and falling back to `updateSheet` on a size change, the accent guide
+  painted and cleared) and `HeaderResizeInputTest` (synthetic mouse events on the row and
+  column headers: a border drag resizes and clears the guide, a middle press still selects,
+  editing disabled and spare/hidden lines select as before, a lost release cancelled on exit,
+  the resize kept while the pointer leaves with the button held, the hover cursor, a popup
+  press on a border still opening the menu, an open cell editor committed first and a rejected
+  commit refusing, the header guide segment); `LineSizeDialogTest` (initial value formatting
+  and parsing, the round trip of awkward initial values (column widths 110/1901/12345/65280
+  units and 12.345678 pt) within the 0.001 px no-op threshold of `EditSession` (6 digits,
+  `MAX_FRACTION_DIGITS`), the drag minimum row height (1 pt, `MIN_ROW_HEIGHT_PX`) accepted by
+  the dialog, point and character ranges, the validation message on the field, the multi-line
+  dialog). `WorkbookParserTest`/`XlsxParserTest` check that an untouched line carries the
+  sheet defaults (`defaultRowHeightPx`/`defaultColWidthPx`); `WorkbookWriterTest` covers
+  setting and resetting row heights and column widths in both containers, several lines in one
+  render, hidden rows/columns kept, a row without a record left alone on reset, a later reset
+  overriding an earlier set, and resized/hidden rows and columns following an insert and a
+  delete; `EditSessionTest` covers applying, resetting, undo/redo and the saved workbook of
+  line size edits (several lines as one undo step, a no-op recording nothing, out-of-sheet
+  indexes and duplicates, journal order); `XlsEditorPanelTest` covers the row/column menu
+  items (and their absence from the cell menu), reset through the menu, a multi-row reset as
+  one journal entry and one undo step, the resize hooks updating geometry and search, a
+  pending cell edit committed first, resize and reset surviving save and reopen, undo after a
+  structural insert in journal order, and a hidden line staying hidden after a reset.
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
@@ -1048,6 +1116,38 @@ Only when explicitly asked to release:
     `hasMultiHeaderSelection` is true, as it is for the spare row/column. "Delete rows" uses
     `selectedRowRanges()` and is disabled for a column-only header selection (and vice versa),
     so the cell menu never deletes every row when only a column is selected;
+  - HSSF `shiftRows(copyRowHeight = false)` moves the cell records only and leaves every
+    `RowRecord` height and `zeroHeight` flag at its old index (XSSF moves the whole `CTRow`).
+    `WorkbookWriter.insertRows`/`deleteRows` therefore snapshot the layout with
+    `rowLayout` before the shift and rewrite height and hidden flag of the moved, inserted and
+    leftover rows afterwards (`restoreRowLayout`; a default-height row is restored through
+    `setHeight(-1)` so it stays a standard-height row). Never drop that wrapper from a new row
+    shift: `WorkbookWriterTest` pins resized and hidden rows across an insert and a delete;
+  - `selectedRowRanges()`/`selectedColumnRanges()` are not the resize targets - for a plain
+    cell selection they report the row/column span of that block. `EditController.resizeTargets`
+    takes the targets from `headerSelection` of the same axis when it contains the line (all
+    selected indexes, one journal command and one undo step for a multi-selection) and falls
+    back to the single line otherwise, always dropping the spare row/column; a hidden line is
+    not draggable (`isResizableLine`) but the menu resizes/resets it and keeps it hidden;
+  - `XlsGridComponent.updateSheet` clears the header selection and resets the selection to the
+    active cell/merge anchor, so a resize must not use it: `XlsEditorPanel.refreshAfterResize`
+    calls `updateSheetMetrics`, which replaces the sheet, rebuilds the geometry and keeps the
+    selection, the header selection, the active cell and the scroll (`updateSheetMetrics`
+    falls back to `updateSheet` only when the sheet dimensions changed), then re-runs
+    `search.onDocumentChanged()`. Undo/redo of an `AppliedEdit.LineSize` entry goes through the
+    same refresh;
+  - the line resize guide (`XlsGridComponent.resizeGuide`, a `LineResizeGuide`) is a 1 px
+    `theme.accent` line at the snapped position, painted by the grid and by the corresponding
+    header (`XlsHeaders`); the hot zone is 3 px around the trailing edge (`RESIZE_HOT_PX`), a
+    release within `RESIZE_MIN_DRAG_PX` (2 px) is a click, and an active drag is cancelled by
+    `editingEnabled = false`, `setSheet`, `updateSheet`, `setZoom` and a lost release outside
+    the header;
+  - the model stores pixels at 100% zoom and all row-height/column-width arithmetic goes
+    through `parse.LineMetrics` (rows: twips 1/20 pt, clamp 1..409 pt; columns: 1/256 character
+    units with `px = chars * 7 + 5`, writable clamp 110..65280 units (~8..1790 px), the dialog
+    range is about 0.43..255 characters). Never hardcode `7`, `5` or `96/72` in a new call
+    site; the editing path normalises through `editableRowHeightPx`/`editableColumnWidthPx` so
+    the model equals what a re-parse after saving returns;
   - copying a multi-row/column selection (`XlsGridComponent.selectionBlock`) packs the selected
     rows (columns) into one consecutive block in ascending order, the other dimension limited to
     the used range; a single-index header selection keeps the old trimmed copy range. Pasting

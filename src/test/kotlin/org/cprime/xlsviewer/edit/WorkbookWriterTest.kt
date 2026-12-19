@@ -894,6 +894,290 @@ class WorkbookWriterTest {
         }
     }
 
+    @Test
+    fun `sets a row height and keeps hidden rows`() {
+        for (format in Format.values()) {
+            val source = buildLineFixture(format)
+            val before = WorkbookParser.open(source, Locale.US).sheets.single()
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetRowHeights(0, listOf(4), 40f)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertTrue(abs(sheet.rowHeights[4] - 40f) < 0.1f, "unexpected height ${sheet.rowHeights[4]}")
+            assertTrue(sheet.isHidden(4), "the hidden row must stay hidden")
+            assertEquals(before.rowHeights[0], sheet.rowHeights[0], 0.1f)
+        }
+    }
+
+    @Test
+    fun `sets a column width and keeps hidden columns`() {
+        for (format in Format.values()) {
+            val source = buildLineFixture(format)
+            val before = WorkbookParser.open(source, Locale.US).sheets.single()
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetColumnWidths(0, listOf(2), 100f)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertTrue(abs(sheet.colWidths[2] - 100f) < 0.1f, "unexpected width ${sheet.colWidths[2]}")
+            assertTrue(sheet.isHiddenColumn(2), "the hidden column must stay hidden")
+            assertEquals(before.colWidths[0], sheet.colWidths[0], 0.1f)
+        }
+    }
+
+    @Test
+    fun `sets several rows and columns in one render`() {
+        for (format in Format.values()) {
+            val source = buildLineFixture(format)
+            val before = WorkbookParser.open(source, Locale.US).sheets.single()
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.SetRowHeights(0, listOf(1, 2, 3), 30f),
+                    WorkbookEdit.SetColumnWidths(0, listOf(1, 3), 100f),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            for (row in listOf(1, 2, 3)) {
+                assertTrue(abs(sheet.rowHeights[row] - 30f) < 0.1f, "row $row: ${sheet.rowHeights[row]}")
+            }
+            for (col in listOf(1, 3)) {
+                assertTrue(abs(sheet.colWidths[col] - 100f) < 0.1f, "column $col: ${sheet.colWidths[col]}")
+            }
+            assertEquals(before.rowHeights[0], sheet.rowHeights[0], 0.1f)
+            assertEquals(before.colWidths[0], sheet.colWidths[0], 0.1f)
+        }
+    }
+
+    @Test
+    fun `resets an explicit column width to the sheet default`() {
+        for (format in Format.values()) {
+            val source = buildLineFixture(format)
+            val before = WorkbookParser.open(source, Locale.US).sheets.single()
+            assertTrue(before.colWidths[0] > before.defaultColWidthPx + 10f, "fixture has an explicit width")
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetColumnWidths(0, listOf(0), null)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals(sheet.colWidths[3], sheet.colWidths[0], 0.1f)
+            assertEquals(sheet.defaultColWidthPx, sheet.colWidths[0], 0.1f)
+        }
+    }
+
+    @Test
+    fun `resets a custom row height to the sheet default`() {
+        for (format in Format.values()) {
+            val source = buildLineFixture(format)
+            val before = WorkbookParser.open(source, Locale.US).sheets.single()
+            assertTrue(before.rowHeights[0] > before.defaultRowHeightPx + 10f, "fixture has a custom height")
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetRowHeights(0, listOf(0), null)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals(sheet.rowHeights[1], sheet.rowHeights[0], 0.1f)
+            assertEquals(sheet.defaultRowHeightPx, sheet.rowHeights[0], 0.1f)
+        }
+    }
+
+    @Test
+    fun `resetting a row without a row record changes nothing`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                sheet.createRow(0).createCell(0).setCellValue("value")
+                sheet.createRow(1).createCell(0).setCellValue("other")
+            }
+            val before = WorkbookParser.open(source, Locale.US).sheets.single()
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetRowHeights(0, listOf(20), null)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals(before.usedRows, sheet.usedRows)
+            assertEquals(before.rowCount, sheet.rowCount)
+            assertEquals(before.rowHeights[20], sheet.rowHeights[20], 0.1f)
+            assertEquals(sheet.defaultRowHeightPx, sheet.rowHeights[20], 0.1f)
+            openPoi(format, rendered).use { workbook ->
+                assertNull(workbook.getSheetAt(0).getRow(20), "the reset must not create the row record")
+            }
+        }
+    }
+
+    @Test
+    fun `a reset later in the journal overrides an earlier set`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                for (row in 0..1) sheet.createRow(row).createCell(0).setCellValue("r$row")
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.SetRowHeights(0, listOf(1), 40f),
+                    WorkbookEdit.SetRowHeights(0, listOf(1), null),
+                    WorkbookEdit.SetColumnWidths(0, listOf(1), 100f),
+                    WorkbookEdit.SetColumnWidths(0, listOf(1), null),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals(sheet.defaultRowHeightPx, sheet.rowHeights[1], 0.1f)
+            assertEquals(sheet.defaultColWidthPx, sheet.colWidths[1], 0.1f)
+        }
+    }
+
+    @Test
+    fun `inserting rows carries resized and hidden rows down`() {
+        for (format in Format.values()) {
+            val source = buildLineFixture(format)
+            val before = WorkbookParser.open(source, Locale.US).sheets.single()
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.SetRowHeights(0, listOf(1), 60f),
+                    WorkbookEdit.InsertRows(0, 0, 1),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals(listOf("r0", "r1", "r2", "r3", "r4"), (1..5).map { sheet.cell(it, 0)?.text })
+            assertEquals(sheet.defaultRowHeightPx, sheet.rowHeights[0], 0.1f)
+            assertEquals(before.rowHeights[0], sheet.rowHeights[1], 0.1f)
+            assertTrue(abs(sheet.rowHeights[2] - 60f) < 0.1f, "row 2: ${sheet.rowHeights[2]}")
+            assertTrue(sheet.isHidden(5), "the hidden row must move down")
+            assertFalse(sheet.isHidden(0))
+            assertFalse(sheet.isHidden(4))
+        }
+    }
+
+    @Test
+    fun `resizing a row after an insert keeps the old rows' heights`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                for (row in 0..3) sheet.createRow(row).createCell(0).setCellValue("r$row")
+                sheet.getRow(1).heightInPoints = 30f
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.InsertRows(0, 1, 1),
+                    WorkbookEdit.SetRowHeights(0, listOf(1), 60f),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals(listOf("r0", "r1", "r2", "r3"), listOf(0, 2, 3, 4).map { sheet.cell(it, 0)?.text })
+            assertTrue(abs(sheet.rowHeights[1] - 60f) < 0.1f, "row 1: ${sheet.rowHeights[1]}")
+            assertTrue(abs(sheet.rowHeights[2] - 40f) < 0.1f, "row 2: ${sheet.rowHeights[2]}")
+            assertEquals(sheet.defaultRowHeightPx, sheet.rowHeights[0], 0.1f)
+        }
+    }
+
+    @Test
+    fun `deleting a row carries resized and hidden rows up`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                for (row in 0..5) sheet.createRow(row).createCell(0).setCellValue("r$row")
+                sheet.getRow(3).zeroHeight = true
+                sheet.getRow(4).heightInPoints = 50f
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.SetRowHeights(0, listOf(5), 40f),
+                    WorkbookEdit.DeleteRows(0, 0, 1),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals(listOf("r1", "r2", "r3", "r4", "r5"), (0..4).map { sheet.cell(it, 0)?.text })
+            assertEquals(sheet.defaultRowHeightPx, sheet.rowHeights[0], 0.1f)
+            assertTrue(sheet.isHidden(2), "the hidden row must move up")
+            assertFalse(sheet.isHidden(3))
+            assertTrue(abs(sheet.rowHeights[3] - 50f * 96f / 72f) < 0.1f, "row 3: ${sheet.rowHeights[3]}")
+            assertTrue(abs(sheet.rowHeights[4] - 40f) < 0.1f, "row 4: ${sheet.rowHeights[4]}")
+        }
+    }
+
+    @Test
+    fun `a reset row height stays default after inserting rows above it`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                for (row in 0..4) sheet.createRow(row).createCell(0).setCellValue("r$row")
+                sheet.getRow(4).zeroHeight = true
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.SetRowHeights(0, listOf(1, 2), 50f),
+                    WorkbookEdit.SetRowHeights(0, listOf(1), null),
+                    WorkbookEdit.InsertRows(0, 1, 1),
+                ),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+
+            assertEquals(sheet.defaultRowHeightPx, sheet.rowHeights[1], 0.1f)
+            assertEquals(sheet.defaultRowHeightPx, sheet.rowHeights[2], 0.1f)
+            assertTrue(abs(sheet.rowHeights[3] - 50f) < 0.1f, "row 3: ${sheet.rowHeights[3]}")
+            assertTrue(sheet.isHidden(5))
+            assertEquals(listOf("r0", "r1", "r2", "r3", "r4"), listOf(0, 2, 3, 4, 5).map { sheet.cell(it, 0)?.text })
+        }
+    }
+
+    @Test
+    fun `column widths follow a column across an insert and a delete`() {
+        for (format in Format.values()) {
+            val source = buildColumnFixture(format)
+            val before = WorkbookParser.open(source, Locale.US).sheets.single()
+            val inserted = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.SetColumnWidths(0, listOf(2), 100f),
+                    WorkbookEdit.InsertColumns(0, 0, 1),
+                ),
+                Locale.US,
+            )
+            val afterInsert = WorkbookParser.open(inserted, Locale.US).sheets.single()
+
+            assertTrue(abs(afterInsert.colWidths[3] - 100f) < 0.1f, "column 3: ${afterInsert.colWidths[3]}")
+            assertEquals(before.colWidths[0], afterInsert.colWidths[1], 0.1f)
+            assertTrue(afterInsert.isHiddenColumn(2), "the hidden column must move right")
+
+            val deleted = WorkbookWriter.render(
+                source,
+                listOf(
+                    WorkbookEdit.SetColumnWidths(0, listOf(2), 100f),
+                    WorkbookEdit.DeleteColumns(0, 0, 1),
+                ),
+                Locale.US,
+            )
+            val afterDelete = WorkbookParser.open(deleted, Locale.US).sheets.single()
+
+            assertTrue(abs(afterDelete.colWidths[1] - 100f) < 0.1f, "column 1: ${afterDelete.colWidths[1]}")
+            assertTrue(afterDelete.isHiddenColumn(0), "the hidden column must move left")
+        }
+    }
+
     private fun build(format: Format): ByteArray = write(format) { workbook, sheet ->
         val header = sheet.createRow(0)
         header.heightInPoints = 30f
@@ -947,6 +1231,18 @@ class WorkbookWriterTest {
         sheet.setColumnWidth(3, 50 * 256)
         sheet.setColumnHidden(1, true)
         evaluate(workbook, row.getCell(3))
+    }
+
+    private fun buildLineFixture(format: Format): ByteArray = write(format) { _, sheet ->
+        for (rowIndex in 0..4) {
+            sheet.createRow(rowIndex).createCell(0).setCellValue("r$rowIndex")
+        }
+        // A custom row height and column width, plus a hidden row and column to check that a size
+        // edit leaves the visibility alone.
+        sheet.getRow(0).heightInPoints = 30f
+        sheet.setColumnWidth(0, 20 * 256)
+        sheet.getRow(4).zeroHeight = true
+        sheet.setColumnHidden(2, true)
     }
 
     private fun write(format: Format, block: (Workbook, org.apache.poi.ss.usermodel.Sheet) -> Unit): ByteArray =

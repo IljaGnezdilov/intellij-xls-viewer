@@ -6,12 +6,15 @@ import org.cprime.xlsviewer.model.CellKind
 import org.cprime.xlsviewer.model.CellModel
 import org.cprime.xlsviewer.model.CellRange
 import org.cprime.xlsviewer.model.CellStyleModel
+import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.model.StyleTable
 import org.cprime.xlsviewer.model.XlsDocument
 import org.cprime.xlsviewer.parse.CellFormatting
+import org.cprime.xlsviewer.parse.LineMetrics
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.min
 
 /**
@@ -501,6 +504,69 @@ class EditSession(
         return true
     }
 
+    /**
+     * Sets the height of every listed row, or resets them to the sheet default height when
+     * [heightPx] is `null`. The indexes are clipped to the sheet, deduplicated and sorted, so one
+     * call records one journal command. Returns false when nothing changed: the sheet does not
+     * exist, the list holds no row of the sheet, or every listed row already has that height.
+     */
+    fun applyRowHeights(sheetIndex: Int, rows: List<Int>, heightPx: Float?): Boolean =
+        applyLineSizes(sheetIndex, rows, heightPx, HeaderSelection.Axis.ROWS)
+
+    /**
+     * Sets the width of every listed column, or resets them to the sheet default width when
+     * [widthPx] is `null`. Same rules as [applyRowHeights].
+     */
+    fun applyColumnWidths(sheetIndex: Int, columns: List<Int>, widthPx: Float?): Boolean =
+        applyLineSizes(sheetIndex, columns, widthPx, HeaderSelection.Axis.COLUMNS)
+
+    /**
+     * The single row/column size edit. The requested size is normalised through [LineMetrics]
+     * (a reset takes the sheet default), so the model holds exactly what a re-parse after saving
+     * returns; a line whose current size differs by less than 0.001 px is left alone. Returns
+     * false and records nothing when no line changes.
+     */
+    private fun applyLineSizes(
+        sheetIndex: Int,
+        lines: List<Int>,
+        sizePx: Float?,
+        axis: HeaderSelection.Axis,
+    ): Boolean {
+        val sheet = sheetAt(sheetIndex) ?: return false
+        val rows = axis == HeaderSelection.Axis.ROWS
+        val lineCount = if (rows) sheet.rowCount else sheet.colCount
+        val indexes = lines.filter { it in 0 until lineCount }.distinct().sorted()
+        if (indexes.isEmpty()) return false
+        val default = if (rows) sheet.defaultRowHeightPx else sheet.defaultColWidthPx
+        val after = when {
+            sizePx == null -> default
+            rows -> LineMetrics.editableRowHeightPx(sizePx)
+            else -> LineMetrics.editableColumnWidthPx(sizePx)
+        }
+        val current = if (rows) sheet.rowHeights else sheet.colWidths
+        val changes = indexes.mapNotNull { index ->
+            val before = current.getOrElse(index) { default }
+            if (abs(before - after) < 0.001f) null else LineChange(index, before, after)
+        }
+        if (changes.isEmpty()) return false
+        val sizes = changes.associate { it.index to it.after }
+        assign(document.replaceSheet(sheetIndex, sheet.withLineSizes(axis, sizes)))
+        val changed = changes.map { it.index }
+        val edit = if (rows) {
+            WorkbookEdit.SetRowHeights(sheetIndex, changed, if (sizePx == null) null else after)
+        } else {
+            WorkbookEdit.SetColumnWidths(sheetIndex, changed, if (sizePx == null) null else after)
+        }
+        journal += edit
+        undoStack += AppliedEdit.LineSize(sheetIndex, axis, edit, changes)
+        redoStack.clear()
+        return true
+    }
+
+    /** Applies sizes to one axis of the sheet, ignoring indexes outside the sheet. */
+    private fun SheetModel.withLineSizes(axis: HeaderSelection.Axis, sizes: Map<Int, Float>): SheetModel =
+        if (axis == HeaderSelection.Axis.ROWS) withRowHeights(sizes) else withColumnWidths(sizes)
+
     /** Ranges sorted so the journal edits built from them are in ascending coordinate order. */
     private fun sortedRanges(ranges: List<CellRange>): List<CellRange> =
         ranges.sortedWith(
@@ -526,6 +592,7 @@ class EditSession(
             is AppliedEdit.Cell -> UndoPlan.Cell(entry)
             is AppliedEdit.Structural -> UndoPlan.Render(entry, journal.dropLast(entry.edits.size))
             is AppliedEdit.Block -> UndoPlan.Block(entry)
+            is AppliedEdit.LineSize -> UndoPlan.LineSize(entry)
         }
     }
 
@@ -535,6 +602,7 @@ class EditSession(
             is AppliedEdit.Cell -> RedoPlan.Cell(entry)
             is AppliedEdit.Structural -> RedoPlan.Render(entry, journal + entry.edits)
             is AppliedEdit.Block -> RedoPlan.Block(entry)
+            is AppliedEdit.LineSize -> RedoPlan.LineSize(entry)
         }
     }
 
@@ -589,6 +657,33 @@ class EditSession(
         undoStack += entry
         redoStack.removeLast()
         assign(document.replaceSheet(entry.sheetIndex, sheet.withCells(blockChanges(entry, before = false))))
+        return true
+    }
+
+    /**
+     * Undoes one row/column size edit by restoring the [LineChange.before] sizes in the model.
+     * The journal command has to be the last journal entry, otherwise the undo is refused without
+     * touching anything.
+     */
+    fun commitUndoLineSize(entry: AppliedEdit.LineSize): Boolean {
+        val sheet = sheetAt(entry.sheetIndex) ?: return false
+        if (journal.lastOrNull() != entry.edit) return false
+        journal.removeLast()
+        undoStack.removeLast()
+        redoStack += entry
+        val before = entry.changes.associate { it.index to it.before }
+        assign(document.replaceSheet(entry.sheetIndex, sheet.withLineSizes(entry.axis, before)))
+        return true
+    }
+
+    /** Redoes one row/column size edit: re-applies the [LineChange.after] sizes and the command. */
+    fun commitRedoLineSize(entry: AppliedEdit.LineSize): Boolean {
+        val sheet = sheetAt(entry.sheetIndex) ?: return false
+        journal += entry.edit
+        undoStack += entry
+        redoStack.removeLast()
+        val after = entry.changes.associate { it.index to it.after }
+        assign(document.replaceSheet(entry.sheetIndex, sheet.withLineSizes(entry.axis, after)))
         return true
     }
 
@@ -857,7 +952,8 @@ class EditSession(
                 edit.col.toLong() + edit.count <= maxCols
             is WorkbookEdit.DeleteColumns -> sheet != null && edit.count > 0 && edit.col in 0..<maxCols
             is WorkbookEdit.SetCellFormat, is WorkbookEdit.SetCellStyle,
-            is WorkbookEdit.ClearFormat, is WorkbookEdit.ClearValues -> false
+            is WorkbookEdit.ClearFormat, is WorkbookEdit.ClearValues,
+            is WorkbookEdit.SetRowHeights, is WorkbookEdit.SetColumnWidths -> false
             is WorkbookEdit.SetNumber -> false
             is WorkbookEdit.InsertSheet -> edit.sheetIndex in 0..document.sheets.size &&
                 SheetNames.problem(edit.name, document.sheets.map { it.name }) == null
@@ -892,6 +988,13 @@ class EditSession(
         val after: CellModel?,
     )
 
+    /** One row or column resized by an [AppliedEdit.LineSize]: its index and both model sizes. */
+    data class LineChange(
+        val index: Int,
+        val before: Float,
+        val after: Float,
+    )
+
     sealed interface AppliedEdit {
         data class Cell(
             val edit: WorkbookEdit.SetCell,
@@ -906,6 +1009,18 @@ class EditSession(
             val sheetIndex: Int,
             val edits: List<WorkbookEdit>,
             val cells: List<BlockChange>,
+        ) : AppliedEdit
+
+        /**
+         * One row/column size edit as a single undo step: [edit] is the journal command that
+         * writes the sizes, [changes] the lines that actually changed with their before/after
+         * values.
+         */
+        data class LineSize(
+            val sheetIndex: Int,
+            val axis: HeaderSelection.Axis,
+            val edit: WorkbookEdit,
+            val changes: List<LineChange>,
         ) : AppliedEdit
     }
 
@@ -931,6 +1046,9 @@ class EditSession(
         ) : UndoPlan
 
         data class Block(val entry: AppliedEdit.Block) : UndoPlan
+
+        /** Undoes a row/column size edit in the model; no render is needed. */
+        data class LineSize(val entry: AppliedEdit.LineSize) : UndoPlan
     }
 
     sealed interface RedoPlan {
@@ -942,6 +1060,9 @@ class EditSession(
         ) : RedoPlan
 
         data class Block(val entry: AppliedEdit.Block) : RedoPlan
+
+        /** Redoes a row/column size edit in the model; no render is needed. */
+        data class LineSize(val entry: AppliedEdit.LineSize) : RedoPlan
     }
 }
 

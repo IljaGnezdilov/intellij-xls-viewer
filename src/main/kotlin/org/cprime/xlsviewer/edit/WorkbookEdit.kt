@@ -121,6 +121,33 @@ sealed interface WorkbookEdit {
     ) : WorkbookEdit
 
     /**
+     * Sets the height of every listed row, or resets the listed rows to the workbook default
+     * height when [heightPx] is `null`. The rows are written with POI's twips-based row height;
+     * a reset only touches rows that exist in the workbook, because a missing row already has
+     * the default height.
+     */
+    data class SetRowHeights(
+        override val sheetIndex: Int,
+        /** Unique, ascending row indexes within the target sheet. */
+        val rows: List<Int>,
+        /** Model px at 100% zoom; null = reset to the workbook default height. */
+        val heightPx: Float?,
+    ) : WorkbookEdit
+
+    /**
+     * Sets the width of every listed column, or resets the listed columns to the workbook default
+     * width when [widthPx] is `null`. A reset writes the workbook default width explicitly,
+     * because POI has no public way to drop a column's `COLINFO`/`<col>` record.
+     */
+    data class SetColumnWidths(
+        override val sheetIndex: Int,
+        /** Unique, ascending column indexes within the target sheet. */
+        val columns: List<Int>,
+        /** Model px at 100% zoom; null = reset to the workbook default width. */
+        val widthPx: Float?,
+    ) : WorkbookEdit
+
+    /**
      * Renames a worksheet. The name is validated by [SheetNames] before the edit is planned;
      * the writer validates it again against the workbook the journal is replayed on.
      */

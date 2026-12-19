@@ -19,6 +19,7 @@ import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.model.MergeMark
 import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.model.VAlign
+import org.cprime.xlsviewer.parse.LineMetrics
 import java.awt.BasicStroke
 import java.awt.Color
 import java.awt.Dimension
@@ -46,9 +47,17 @@ import javax.swing.Scrollable
 import javax.swing.SwingConstants
 import javax.swing.SwingUtilities
 import javax.swing.ToolTipManager
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+/**
+ * Position of the guide line of an active row/column border drag, in grid coordinates of the
+ * corresponding header: the x of a column border for [HeaderSelection.Axis.COLUMNS], the y of a
+ * row border for [HeaderSelection.Axis.ROWS].
+ */
+data class LineResizeGuide(val axis: HeaderSelection.Axis, val position: Int)
 
 /**
  * Virtualized owner-drawn spreadsheet grid.
@@ -96,6 +105,21 @@ class XlsGridComponent : JComponent(), Scrollable {
     private var headerDragAxis: HeaderSelection.Axis? = null
     private var headerAnchor = 0
 
+    private var resizeAxis: HeaderSelection.Axis? = null
+    private var resizeIndex = -1
+    private var resizeStartCoordinate = 0
+    private var resizeLastCoordinate = 0
+    private var resizeStartModelSize = 0f
+    private var resizeEdgeOrigin = 0
+    private var resizeCurrentModelSize = 0f
+
+    /** Guide line of the active header border drag, or `null` when no drag is in progress. */
+    internal var resizeGuide: LineResizeGuide? = null
+        private set
+
+    /** True while a row or column border drag is armed. */
+    val isResizingLine: Boolean get() = resizeAxis != null
+
     private var anchorRow = 0
     private var anchorCol = 0
     private var dragging = false
@@ -105,6 +129,9 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     /** Context-menu callback for the grid body. */
     var onPopup: ((row: Int, col: Int, event: MouseEvent) -> Unit)? = null
+
+    /** Called on release of a header border drag with the final model px (100% zoom). */
+    var onLineResize: ((axis: HeaderSelection.Axis, index: Int, sizePx: Float) -> Unit)? = null
 
     /** Paste requested by the IDE paste shortcut; the editor panel decides whether the workbook is editable. */
     var onPaste: (() -> Unit)? = null
@@ -167,7 +194,10 @@ class XlsGridComponent : JComponent(), Scrollable {
     var editingEnabled: Boolean = false
         set(value) {
             field = value
-            if (!value) cancelEdit()
+            if (!value) {
+                cancelEdit()
+                cancelLineResize()
+            }
             repaint()
         }
 
@@ -402,6 +432,7 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     fun setSheet(sheet: SheetModel, zoom: Float) {
         cancelEdit()
+        cancelLineResize()
         clearSearchMarks()
         this.sheet = sheet
         this.zoom = zoom
@@ -420,6 +451,7 @@ class XlsGridComponent : JComponent(), Scrollable {
     /** Replaces the sheet after an edit while keeping the active cell and scroll position. */
     fun updateSheet(newSheet: SheetModel) {
         cancelEdit()
+        cancelLineResize()
         clearSearchMarks()
         clearHeaderSelection()
         this.sheet = newSheet
@@ -469,9 +501,28 @@ class XlsGridComponent : JComponent(), Scrollable {
         repaint()
     }
 
+    /**
+     * Replaces the sheet after a row-height or column-width edit while keeping the selection,
+     * the header selection, the active cell and the scroll position. Falls back to
+     * [updateSheet] when the sheet dimensions changed.
+     */
+    fun updateSheetMetrics(newSheet: SheetModel) {
+        if (newSheet.rowCount != geometryValue.rowCount || newSheet.colCount != geometryValue.colCount) {
+            updateSheet(newSheet)
+            return
+        }
+        clearSearchMarks()
+        this.sheet = newSheet
+        fontCache.clear()
+        rebuildGeometry()
+        revalidate()
+        repaint()
+    }
+
     fun setZoom(zoom: Float) {
         if (this.zoom == zoom) return
         if (isEditing) commitEdit()
+        cancelLineResize()
         this.zoom = zoom
         fontCache.clear()
         rebuildGeometry()
@@ -770,6 +821,133 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     private fun rebuildGeometry() {
         geometryValue = GridGeometry(sheet ?: SheetModel.empty(), zoom)
+    }
+
+    // ------------------------------------------------------------------ line resizing
+
+    /**
+     * Line whose trailing edge (right edge of a column / bottom edge of a row) is within the hot
+     * zone of [coordinate] (component coordinates of the corresponding header). Returns `null`
+     * when [editingEnabled] is false or [onLineResize] is null, the line is spare/hidden or out
+     * of range. The last frozen line is an explicit candidate: in a scrolled viewport the frozen
+     * boundary coordinate lies past the frozen width, so `toAbsoluteX`/`toAbsoluteY` map it into
+     * arbitrary scrolling content and `current - 1..current` alone would miss the edge.
+     */
+    fun lineResizeEdgeAt(axis: HeaderSelection.Axis, coordinate: Int): Int? {
+        val sheet = sheet ?: return null
+        if (!editingEnabled || onLineResize == null) return null
+        val current = when (axis) {
+            HeaderSelection.Axis.COLUMNS -> colAtViewportX(coordinate)
+            HeaderSelection.Axis.ROWS -> rowAtViewportY(coordinate)
+        }
+        val frozen = when (axis) {
+            HeaderSelection.Axis.COLUMNS -> min(sheet.freezeCols, geometry.colCount)
+            HeaderSelection.Axis.ROWS -> min(sheet.freezeRows, geometry.rowCount)
+        }
+        val candidates = if (frozen > 0) {
+            listOf(frozen - 1, current - 1, current)
+        } else {
+            listOf(current - 1, current)
+        }
+        for (candidate in candidates) {
+            if (!isResizableLine(sheet, axis, candidate)) continue
+            val edge = when (axis) {
+                HeaderSelection.Axis.COLUMNS -> columnRightEdge(candidate)
+                HeaderSelection.Axis.ROWS -> rowBottomEdge(candidate)
+            }
+            if (abs(coordinate - edge) <= RESIZE_HOT_PX) return candidate
+        }
+        return null
+    }
+
+    /** Commits a pending cell edit and arms a drag; false when the edit could not be committed. */
+    fun beginLineResize(axis: HeaderSelection.Axis, index: Int, coordinate: Int): Boolean {
+        if (isEditing && !commitEdit()) return false
+        val sheet = sheet ?: return false
+        if (!isResizableLine(sheet, axis, index)) return false
+        if (resizeAxis != null || resizeGuide != null) {
+            clearLineResizeState()
+            repaint()
+        }
+        resizeAxis = axis
+        resizeIndex = index
+        resizeStartCoordinate = coordinate
+        resizeLastCoordinate = coordinate
+        resizeStartModelSize = when (axis) {
+            HeaderSelection.Axis.ROWS -> sheet.rowHeights[index]
+            HeaderSelection.Axis.COLUMNS -> sheet.colWidths[index]
+        }
+        resizeCurrentModelSize = resizeStartModelSize
+        resizeEdgeOrigin = when (axis) {
+            HeaderSelection.Axis.ROWS -> rowBottomEdge(index)
+            HeaderSelection.Axis.COLUMNS -> columnRightEdge(index)
+        }
+        return true
+    }
+
+    fun dragLineResize(coordinate: Int) {
+        val axis = resizeAxis ?: return
+        resizeLastCoordinate = coordinate
+        val raw = resizeStartModelSize + (coordinate - resizeStartCoordinate) / zoom
+        val clamped = when (axis) {
+            HeaderSelection.Axis.ROWS -> raw.coerceIn(LineMetrics.MIN_ROW_HEIGHT_PX, LineMetrics.MAX_ROW_HEIGHT_PX)
+            HeaderSelection.Axis.COLUMNS -> raw.coerceIn(LineMetrics.MIN_COL_WIDTH_PX, LineMetrics.MAX_COL_WIDTH_PX)
+        }
+        val screenDelta = ((clamped - resizeStartModelSize) * zoom).roundToInt()
+        resizeGuide = LineResizeGuide(axis, resizeEdgeOrigin + screenDelta)
+        resizeCurrentModelSize = clamped
+        repaint()
+    }
+
+    /** Ends the drag; invokes [onLineResize] when the pointer moved at least 2 px or the size changed. */
+    fun finishLineResize() {
+        val axis = resizeAxis ?: return
+        val index = resizeIndex
+        val size = resizeCurrentModelSize
+        val changed = abs(resizeLastCoordinate - resizeStartCoordinate) >= RESIZE_MIN_DRAG_PX ||
+            abs(size - resizeStartModelSize) >= 0.01f
+        clearLineResizeState()
+        repaint()
+        if (changed) onLineResize?.invoke(axis, index, size)
+    }
+
+    /** Drops the drag state and guide without invoking [onLineResize]. */
+    fun cancelLineResize() {
+        if (resizeAxis == null && resizeGuide == null) return
+        val hadGuide = resizeGuide != null
+        clearLineResizeState()
+        if (hadGuide) repaint()
+    }
+
+    private fun clearLineResizeState() {
+        resizeAxis = null
+        resizeIndex = -1
+        resizeStartCoordinate = 0
+        resizeLastCoordinate = 0
+        resizeStartModelSize = 0f
+        resizeEdgeOrigin = 0
+        resizeCurrentModelSize = 0f
+        resizeGuide = null
+    }
+
+    private fun isResizableLine(sheet: SheetModel, axis: HeaderSelection.Axis, index: Int): Boolean = when (axis) {
+        HeaderSelection.Axis.ROWS -> index in 0 until sheet.rowCount && !sheet.isHidden(index) && !isSpareRow(index)
+        HeaderSelection.Axis.COLUMNS ->
+            index in 0 until sheet.colCount && !sheet.isHiddenColumn(index) && !isSpareColumn(index)
+    }
+
+    private fun rowBottomEdge(row: Int): Int {
+        val geo = geometry
+        val frozenRows = min(sheet?.freezeRows ?: 0, geo.rowCount)
+        val y = geo.rowY[row + 1]
+        return if (row < frozenRows) visibleRect.y + y else y
+    }
+
+    private fun columnRightEdge(col: Int): Int {
+        val geo = geometry
+        val frozenCols = min(sheet?.freezeCols ?: 0, geo.colCount)
+        val x = geo.colX[col + 1]
+        return if (col < frozenCols) visibleRect.x + x else x
     }
 
     fun rowHeaderWidth(): Int {
@@ -1227,6 +1405,7 @@ class XlsGridComponent : JComponent(), Scrollable {
             if (visible.isEmpty) return
             g2.fillRect(visible.x, visible.y, visible.width, visible.height)
             paintPasses(g2, visible)
+            paintResizeGuide(g2, visible)
         } finally {
             g2.dispose()
         }
@@ -1256,6 +1435,15 @@ class XlsGridComponent : JComponent(), Scrollable {
             paintPass(g2, Rectangle(visible.x, bodyTop, frozenWidth, visible.height - frozenHeight), visible.x, 0, firstRow, lastRow, 0, frozenCols - 1)
         }
         paintPass(g2, Rectangle(bodyLeft, bodyTop, visible.width - frozenWidth, visible.height - frozenHeight), 0, 0, firstRow, lastRow, firstCol, lastCol)
+    }
+
+    private fun paintResizeGuide(g2: Graphics2D, visible: Rectangle) {
+        val guide = resizeGuide ?: return
+        g2.color = theme.accent
+        when (guide.axis) {
+            HeaderSelection.Axis.COLUMNS -> g2.fillRect(guide.position, visible.y, 1, visible.height)
+            HeaderSelection.Axis.ROWS -> g2.fillRect(visible.x, guide.position, visible.width, 1)
+        }
     }
 
     private fun paintPass(
@@ -1711,6 +1899,12 @@ class XlsGridComponent : JComponent(), Scrollable {
         const val MIN_FONT_SIZE = 5
         const val MAX_PREPAINTED_REGIONS = 4_000
         const val MARK_OUTLINE_WIDTH = 2f
+
+        /** Distance in pixels from a row/column border that still hits that border. */
+        const val RESIZE_HOT_PX = 3
+
+        /** Pointer travel below which a border press counts as a click, not a resize. */
+        const val RESIZE_MIN_DRAG_PX = 2
 
         /** Glyph the headers show instead of the number/letter of the virtual spare row/column. */
         const val SPARE_MARKER = "+"

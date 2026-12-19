@@ -10,8 +10,10 @@ import org.cprime.xlsviewer.model.CellModel
 import org.cprime.xlsviewer.model.CellRange
 import org.cprime.xlsviewer.model.CellStyleModel
 import org.cprime.xlsviewer.model.FontModel
+import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.model.StyleTable
 import org.cprime.xlsviewer.model.XlsDocument
+import org.cprime.xlsviewer.parse.LineMetrics
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -1064,6 +1066,277 @@ class EditSessionTest {
         assertEquals("c", sheet.cell(4, 0)!!.text)
         assertEquals("d", sheet.cell(4, 1)!!.text)
         assertEquals("r2", sheet.cell(2, 0)!!.text)
+    }
+
+    @Test
+    fun `row heights are applied to the model and recorded as one journal command`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val after = LineMetrics.editableRowHeightPx(30f)
+
+        assertTrue(session.applyRowHeights(0, listOf(1), 30f))
+
+        assertEquals(after, session.document.sheets.single().rowHeights[1], 0.001f)
+        assertEquals(
+            listOf<WorkbookEdit>(WorkbookEdit.SetRowHeights(0, listOf(1), after)),
+            session.journalSnapshot(),
+        )
+        assertTrue(session.isModified)
+        assertTrue(session.canUndo)
+
+        val undo = session.planUndo() as EditSession.UndoPlan.LineSize
+        assertTrue(session.commitUndoLineSize(undo.entry))
+        assertTrue(session.canRedo)
+        assertTrue(session.applyRowHeights(0, listOf(1), 30f))
+        assertFalse(session.canRedo, "a new edit clears the redo stack")
+    }
+
+    @Test
+    fun `column widths are applied to the model and recorded as one journal command`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val after = LineMetrics.editableColumnWidthPx(120f)
+
+        assertTrue(session.applyColumnWidths(0, listOf(2), 120f))
+
+        assertEquals(after, session.document.sheets.single().colWidths[2], 0.001f)
+        assertEquals(
+            listOf<WorkbookEdit>(WorkbookEdit.SetColumnWidths(0, listOf(2), after)),
+            session.journalSnapshot(),
+        )
+        assertTrue(session.isModified)
+        assertTrue(session.canUndo)
+
+        val undo = session.planUndo() as EditSession.UndoPlan.LineSize
+        assertTrue(session.commitUndoLineSize(undo.entry))
+        assertTrue(session.canRedo)
+    }
+
+    @Test
+    fun `resetting a row height writes the sheet default`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val defaultHeight = session.document.sheets.single().defaultRowHeightPx
+        val afterSet = LineMetrics.editableRowHeightPx(30f)
+        assertTrue(session.applyRowHeights(0, listOf(0), 30f))
+
+        assertTrue(session.applyRowHeights(0, listOf(0), null))
+
+        assertEquals(defaultHeight, session.document.sheets.single().rowHeights[0], 0.001f)
+        assertEquals(
+            listOf(
+                WorkbookEdit.SetRowHeights(0, listOf(0), afterSet),
+                WorkbookEdit.SetRowHeights(0, listOf(0), null),
+            ),
+            session.journalSnapshot(),
+        )
+
+        val undo = session.planUndo() as EditSession.UndoPlan.LineSize
+        assertTrue(session.commitUndoLineSize(undo.entry))
+        assertEquals(afterSet, session.document.sheets.single().rowHeights[0], 0.001f)
+        assertEquals(
+            listOf<WorkbookEdit>(WorkbookEdit.SetRowHeights(0, listOf(0), afterSet)),
+            session.journalSnapshot(),
+        )
+    }
+
+    @Test
+    fun `resetting a column width writes the sheet default`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val defaultWidth = session.document.sheets.single().defaultColWidthPx
+        val afterSet = LineMetrics.editableColumnWidthPx(150f)
+        assertTrue(session.applyColumnWidths(0, listOf(3), 150f))
+
+        assertTrue(session.applyColumnWidths(0, listOf(3), null))
+
+        assertEquals(defaultWidth, session.document.sheets.single().colWidths[3], 0.001f)
+        assertEquals(
+            listOf(
+                WorkbookEdit.SetColumnWidths(0, listOf(3), afterSet),
+                WorkbookEdit.SetColumnWidths(0, listOf(3), null),
+            ),
+            session.journalSnapshot(),
+        )
+    }
+
+    @Test
+    fun `a line size edit that changes nothing is a no-op`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val defaultWidth = session.document.sheets.single().defaultColWidthPx
+
+        assertFalse(session.applyRowHeights(0, listOf(0), null), "an untouched row already has the default height")
+        assertFalse(session.applyColumnWidths(0, listOf(0), null), "an untouched column already has the default width")
+        assertFalse(session.isModified)
+        assertFalse(session.canUndo)
+
+        assertTrue(session.applyRowHeights(0, listOf(1), 30f))
+        val journal = session.journalSnapshot()
+        assertFalse(session.applyRowHeights(0, listOf(1), 30f), "the row already has that height")
+        assertFalse(session.applyColumnWidths(0, listOf(1), defaultWidth), "the column already has that width")
+        assertEquals(journal, session.journalSnapshot())
+        assertTrue(session.canUndo)
+        assertTrue(session.isModified)
+    }
+
+    @Test
+    fun `line size indexes outside the sheet are dropped and duplicates collapse`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val sheet = session.document.sheets.single()
+        val after = LineMetrics.editableRowHeightPx(24f)
+
+        assertFalse(session.applyRowHeights(0, listOf(-1, sheet.rowCount, 999), 24f))
+        assertFalse(session.applyColumnWidths(1, listOf(0), 100f), "there is no such sheet")
+        assertFalse(session.isModified)
+        assertFalse(session.canUndo)
+
+        assertTrue(session.applyRowHeights(0, listOf(sheet.rowCount + 1, 2, -3, 1, 2), 24f))
+
+        assertEquals(
+            listOf<WorkbookEdit>(WorkbookEdit.SetRowHeights(0, listOf(1, 2), after)),
+            session.journalSnapshot(),
+            "only valid indexes are kept, deduplicated and sorted",
+        )
+        assertEquals(after, session.document.sheets.single().rowHeights[1], 0.001f)
+        assertEquals(after, session.document.sheets.single().rowHeights[2], 0.001f)
+    }
+
+    @Test
+    fun `a row height edit is undone and redone`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val before = session.document.sheets.single().rowHeights[1]
+        val after = LineMetrics.editableRowHeightPx(30f)
+        assertTrue(session.applyRowHeights(0, listOf(1), 30f))
+
+        val undo = session.planUndo() as EditSession.UndoPlan.LineSize
+        val entry = undo.entry
+        assertEquals(0, entry.sheetIndex)
+        assertEquals(HeaderSelection.Axis.ROWS, entry.axis)
+        assertEquals(listOf(EditSession.LineChange(1, before, after)), entry.changes)
+        assertTrue(session.commitUndoLineSize(entry))
+        assertEquals(before, session.document.sheets.single().rowHeights[1], 0.001f)
+        assertTrue(session.journalSnapshot().isEmpty())
+        assertFalse(session.canUndo)
+        assertFalse(session.isModified)
+        assertTrue(session.canRedo)
+
+        val redo = session.planRedo() as EditSession.RedoPlan.LineSize
+        assertTrue(session.commitRedoLineSize(redo.entry))
+        assertEquals(after, session.document.sheets.single().rowHeights[1], 0.001f)
+        assertEquals(
+            listOf<WorkbookEdit>(WorkbookEdit.SetRowHeights(0, listOf(1), after)),
+            session.journalSnapshot(),
+        )
+        assertTrue(session.isModified)
+        assertTrue(session.canUndo)
+        assertFalse(session.canRedo)
+    }
+
+    @Test
+    fun `a column width edit is undone and redone`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val before = session.document.sheets.single().colWidths[2]
+        val after = LineMetrics.editableColumnWidthPx(120f)
+        assertTrue(session.applyColumnWidths(0, listOf(2), 120f))
+
+        val undo = session.planUndo() as EditSession.UndoPlan.LineSize
+        assertEquals(HeaderSelection.Axis.COLUMNS, undo.entry.axis)
+        assertTrue(session.commitUndoLineSize(undo.entry))
+        assertEquals(before, session.document.sheets.single().colWidths[2], 0.001f)
+        assertTrue(session.journalSnapshot().isEmpty())
+        assertFalse(session.isModified)
+
+        val redo = session.planRedo() as EditSession.RedoPlan.LineSize
+        assertTrue(session.commitRedoLineSize(redo.entry))
+        assertEquals(after, session.document.sheets.single().colWidths[2], 0.001f)
+        assertEquals(
+            listOf<WorkbookEdit>(WorkbookEdit.SetColumnWidths(0, listOf(2), after)),
+            session.journalSnapshot(),
+        )
+    }
+
+    @Test
+    fun `several resized rows are one undo step`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val before = session.document.sheets.single().let { sheet -> (0..2).map { sheet.rowHeights[it] } }
+        val after = LineMetrics.editableRowHeightPx(24f)
+
+        assertTrue(session.applyRowHeights(0, listOf(2, 0, 1), 24f))
+        assertEquals(listOf(after, after, after), (0..2).map { session.document.sheets.single().rowHeights[it] })
+
+        val undo = session.planUndo() as EditSession.UndoPlan.LineSize
+        assertEquals(3, undo.entry.changes.size)
+        assertTrue(session.commitUndoLineSize(undo.entry))
+
+        assertEquals(before, session.document.sheets.single().let { sheet -> (0..2).map { sheet.rowHeights[it] } })
+        assertTrue(session.journalSnapshot().isEmpty())
+        assertFalse(session.canUndo)
+        assertFalse(session.isModified)
+    }
+
+    @Test
+    fun `row and column sizes reach the saved workbook`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val height = LineMetrics.editableRowHeightPx(32f)
+        val width = LineMetrics.editableColumnWidthPx(140f)
+        assertTrue(session.applyRowHeights(0, listOf(1, 4), 32f))
+        assertTrue(session.applyColumnWidths(0, listOf(2), 140f))
+
+        val saved = WorkbookParser.open(
+            WorkbookWriter.render(session.baselineBytes, session.journalSnapshot(), Locale.US),
+            Locale.US,
+        ).sheets.single()
+
+        assertEquals(height, saved.rowHeights[1], 0.1f)
+        assertEquals(height, saved.rowHeights[4], 0.1f)
+        assertEquals(width, saved.colWidths[2], 0.1f)
+    }
+
+    @Test
+    fun `resized lines and sheet defaults survive later edits`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val original = session.document.sheets.single()
+        val defaultRow = original.defaultRowHeightPx
+        val defaultCol = original.defaultColWidthPx
+        val height = LineMetrics.editableRowHeightPx(28f)
+        val width = LineMetrics.editableColumnWidthPx(130f)
+        assertTrue(session.applyRowHeights(0, listOf(1), 28f))
+        assertTrue(session.applyColumnWidths(0, listOf(2), 130f))
+
+        session.applyCell(0, 0, 0, CellValue.Text("changed"))
+        session.applyValues(0, 1, 0, listOf(listOf(CellValue.Text("a"), CellValue.Text("b"))))
+
+        val sheet = session.document.sheets.single()
+        assertEquals(height, sheet.rowHeights[1], 0.001f)
+        assertEquals(width, sheet.colWidths[2], 0.001f)
+        assertEquals(defaultRow, sheet.defaultRowHeightPx, 0f)
+        assertEquals(defaultCol, sheet.defaultColWidthPx, 0f)
+    }
+
+    @Test
+    fun `size commands keep their journal order with ascending indexes`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val height = LineMetrics.editableRowHeightPx(26f)
+        val width = LineMetrics.editableColumnWidthPx(90f)
+
+        assertTrue(session.applyRowHeights(0, listOf(3, 1), 26f))
+        assertTrue(session.applyColumnWidths(0, listOf(4, 2), 90f))
+
+        assertEquals(
+            listOf(
+                WorkbookEdit.SetRowHeights(0, listOf(1, 3), height),
+                WorkbookEdit.SetColumnWidths(0, listOf(2, 4), width),
+            ),
+            session.journalSnapshot(),
+        )
     }
 
     private fun buildWorkbook(): ByteArray = HSSFWorkbook().use { workbook ->
