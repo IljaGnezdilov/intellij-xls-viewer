@@ -40,6 +40,18 @@ class SheetModel(
     val extraCols: Int = 0,
     /** Diff metadata, only present for synthetic models shown in the diff viewer. */
     val diff: SheetDiffMarks? = null,
+    /**
+     * Height in model pixels the sheet shows for an untouched row: the workbook/sheet default
+     * Excel applies when a line has no size of its own. Used to reset a resized row. Synthetic
+     * models (diff, merge, [empty]) keep the default constants.
+     */
+    val defaultRowHeightPx: Float = DEFAULT_ROW_HEIGHT,
+    /**
+     * Width in model pixels the sheet shows for an untouched column: the workbook/sheet default
+     * Excel applies when a line has no size of its own. Used to reset a resized column. Synthetic
+     * models (diff, merge, [empty]) keep the default constants.
+     */
+    val defaultColWidthPx: Float = DEFAULT_COL_WIDTH,
 ) {
     /**
      * Merged regions indexed by row. Built lazily and skipped for pathological files
@@ -162,6 +174,8 @@ class SheetModel(
             extraRows = extraRows.coerceIn(0, newRowCount),
             extraCols = extraCols.coerceIn(0, newColCount),
             diff = diff,
+            defaultRowHeightPx = defaultRowHeightPx,
+            defaultColWidthPx = defaultColWidthPx,
         )
     }
 
@@ -196,6 +210,8 @@ class SheetModel(
             extraRows = extraRows,
             extraCols = extraCols,
             diff = diff,
+            defaultRowHeightPx = defaultRowHeightPx,
+            defaultColWidthPx = defaultColWidthPx,
         )
     }
 
@@ -270,6 +286,8 @@ class SheetModel(
             extraRows = extraRows,
             extraCols = extraCols,
             diff = diff,
+            defaultRowHeightPx = defaultRowHeightPx,
+            defaultColWidthPx = defaultColWidthPx,
         )
     }
 
@@ -344,6 +362,86 @@ class SheetModel(
             extraRows = extraRows,
             extraCols = extraCols,
             diff = diff,
+            defaultRowHeightPx = defaultRowHeightPx,
+            defaultColWidthPx = defaultColWidthPx,
+        )
+    }
+
+    /**
+     * Returns a copy with the heights of the rows in [heights] (row index to model pixels at 100%
+     * zoom) replaced. Indices outside `0 until rowCount` are ignored; returns `this` when no
+     * index applies. [RowModel.heightPx] is not rebuilt - geometry reads [rowHeights].
+     */
+    fun withRowHeights(heights: Map<Int, Float>): SheetModel {
+        if (heights.keys.none { it in 0 until rowCount }) return this
+        val newHeights = rowHeights.copyOf()
+        for ((row, height) in heights) {
+            if (row in 0 until rowCount) newHeights[row] = height
+        }
+        return SheetModel(
+            index = index,
+            name = name,
+            hidden = hidden,
+            tabColor = tabColor,
+            rowCount = rowCount,
+            colCount = colCount,
+            rows = rows,
+            rowHeights = newHeights,
+            colWidths = colWidths,
+            hiddenRows = hiddenRows,
+            hiddenCols = hiddenCols,
+            merged = merged,
+            freezeRows = freezeRows,
+            freezeCols = freezeCols,
+            showGridlines = showGridlines,
+            rtl = rtl,
+            styles = styles,
+            usedRows = usedRows,
+            usedCols = usedCols,
+            extraRows = extraRows,
+            extraCols = extraCols,
+            diff = diff,
+            defaultRowHeightPx = defaultRowHeightPx,
+            defaultColWidthPx = defaultColWidthPx,
+        )
+    }
+
+    /**
+     * Returns a copy with the widths of the columns in [widths] (column index to model pixels at
+     * 100% zoom) replaced. Indices outside `0 until colCount` are ignored; returns `this` when
+     * no index applies.
+     */
+    fun withColumnWidths(widths: Map<Int, Float>): SheetModel {
+        if (widths.keys.none { it in 0 until colCount }) return this
+        val newWidths = colWidths.copyOf()
+        for ((col, width) in widths) {
+            if (col in 0 until colCount) newWidths[col] = width
+        }
+        return SheetModel(
+            index = index,
+            name = name,
+            hidden = hidden,
+            tabColor = tabColor,
+            rowCount = rowCount,
+            colCount = colCount,
+            rows = rows,
+            rowHeights = rowHeights,
+            colWidths = newWidths,
+            hiddenRows = hiddenRows,
+            hiddenCols = hiddenCols,
+            merged = merged,
+            freezeRows = freezeRows,
+            freezeCols = freezeCols,
+            showGridlines = showGridlines,
+            rtl = rtl,
+            styles = styles,
+            usedRows = usedRows,
+            usedCols = usedCols,
+            extraRows = extraRows,
+            extraCols = extraCols,
+            diff = diff,
+            defaultRowHeightPx = defaultRowHeightPx,
+            defaultColWidthPx = defaultColWidthPx,
         )
     }
 
@@ -375,6 +473,8 @@ class SheetModel(
             styles = StyleTable(emptyMap(), CellStyleModel(0, FontModel("Arial", 10f))),
             usedRows = 0,
             usedCols = 0,
+            defaultRowHeightPx = DEFAULT_ROW_HEIGHT,
+            defaultColWidthPx = DEFAULT_COL_WIDTH,
         )
     }
 }

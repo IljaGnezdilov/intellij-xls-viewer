@@ -198,6 +198,18 @@ Writable workbooks open with editing enabled:
   position it could target. "Delete rows" is offered only when rows are part of the
   selection and "Delete columns" only when columns are (a column-only header
   selection disables "Delete rows", and vice versa);
+- drag the right edge of a column header or the bottom edge of a row header to
+  resize it. The pointer turns into a resize cursor within 3 px of the border,
+  and a guide line follows it in the grid and in the header while you drag; the
+  new size is applied on release once the pointer has moved at least 2 px. The
+  row/column header context menu offers "Row height…" / "Column width…" (points
+  for rows within 1–409, characters for columns within about 0.43–255; a dot, a
+  comma or the local decimal separator is accepted) and "Reset row height" /
+  "Reset column width", which returns the line to the sheet default size. When
+  the dragged or clicked line is part of a header multi-selection, the same size
+  applies to every selected line as one undo step. Hidden rows and columns are
+  not draggable but can be resized or reset from the menu (they stay hidden),
+  and the empty spare row and column are never resized;
 - copying a multi-row or multi-column selection packs the selected rows or columns
   into one consecutive block, and pasting onto such a selection unpacks it back:
   the i-th block row (column) goes to the i-th selected row (column), extra block
@@ -414,9 +426,10 @@ incoming file.
 - formats: `.xls` (BIFF8) and `.xlsx`; `.xlsm`, `.xltx`, `.xlsb` and `.ods` are
   not claimed by the editor, the diff or the merge tool;
 - editing covers cell values, copy/paste (values, values only or formatting only,
-  inside one workbook and between workbooks), row/column insertion/deletion and
-  worksheet creation, renaming and deletion. Cell and sheet formatting cannot be
-  changed (no font/fill/border editors) and formulas cannot be entered.
+  inside one workbook and between workbooks), row/column insertion/deletion,
+  row-height and column-width changes, and worksheet creation, renaming and
+  deletion. Cell and sheet formatting cannot be changed (no font/fill/border
+  editors) and formulas cannot be entered.
   Copy/paste does not copy merged ranges, row heights or column widths;
 - formatting that goes through the HTML clipboard of Excel, LibreOffice or Google
   Sheets is limited to what those applications understand: a solid fill, four
@@ -518,6 +531,8 @@ parse/   WorkbookParser     BIFF8 (HSSF) and OOXML (XSSF) -> immutable model;
          StyleColors        indexed BIFF palette vs. OOXML RGB/theme/tint colors
          CellTextFormatter  DataFormatter + cached formula results, 1900/1904 dates
          WorkbookFormats    extensions claimed by the editor and the diff tool
+         LineMetrics        row-height/column-width conversions between model px and POI
+                            units (twips, 1/256 character), writable clamps, dialog units
 model/   XlsDocument, SheetModel, CellModel, CellStyleModel, CellRange,
          HeaderSelection (row/column header multi-selection), SheetDiffMarks (diff marks),
          SheetTab
@@ -531,8 +546,10 @@ ui/      GridGeometry       prefix sums of heights/widths, binary search for a c
          XlsTheme           colors matching the IDE theme, "Excel colors", diff and search colors
 editor/  XlsFileEditorProvider / XlsFileEditor / XlsEditorPanel
          XlsSearchBar       the query bar under the editor toolbar (platform icons, auto-width counter)
+         LineSizeDialog     row-height/column-width dialog (points / characters, inline validation)
 search/  WorkbookSearch     substring search over displayed cell text (pure, thread-safe)
-edit/    WorkbookWriter / WorkbookFileWriter   POI journal replay + guarded file write
+edit/    WorkbookWriter / WorkbookFileWriter   POI journal replay (including the row height
+                                               and column width commands) + guarded file write
          PortableStyles                     cell style description -> POI style record
          ClipboardBlock                     copied cells + portable styles, clipboard codec
          HtmlClipboard                      HTML table export/import (Excel, LibreOffice,

@@ -89,6 +89,10 @@ class WorkbookParserTest {
         assertEquals(40f, sheet.rowHeights[0], 0.5f)
         assertTrue(abs(sheet.colWidths[1] - 215f) < 2f, "unexpected width ${sheet.colWidths[1]}")
 
+        // An untouched line has the sheet's own default size.
+        assertEquals(sheet.defaultRowHeightPx, sheet.rowHeights[1], 0.1f)
+        assertEquals(sheet.defaultColWidthPx, sheet.colWidths[0], 0.1f)
+
         assertEquals(CellRange(2, 0, 2, 2), sheet.regionAt(2, 1))
         assertEquals(CellRange(2, 0, 2, 2), sheet.anchorOf(2, 2))
         assertNull(sheet.regionAt(3, 1))

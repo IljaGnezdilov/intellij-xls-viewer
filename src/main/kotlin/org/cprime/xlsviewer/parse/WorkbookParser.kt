@@ -63,12 +63,6 @@ object WorkbookParser {
      */
     private const val MAX_CELLS = 5_000_000
 
-    private const val PX_PER_POINT = 96f / 72f
-    private const val CHAR_WIDTH_PX = 7.0
-    private const val CELL_PADDING_PX = 5.0
-    private const val MIN_COL_WIDTH_PX = 8f
-    private const val MAX_COL_WIDTH_PX = 3_000f
-
     fun open(
         bytes: ByteArray,
         locale: Locale = Locale.getDefault(),
@@ -280,7 +274,11 @@ object WorkbookParser {
         val rowCount = (maxRowIndex + 1).coerceAtLeast(MIN_ROWS).coerceAtMost(maxRows)
         val colCount = maxColExclusive.coerceAtLeast(MIN_COLS).coerceAtMost(maxCols)
 
-        val defaultRowHeightPx = toPx(runCatching { sheet.defaultRowHeightInPoints }.getOrDefault(12.75f))
+        // The sheet's own default line sizes: what Excel shows for a line that was never resized.
+        val defaultRowHeightPx = LineMetrics.rowHeightPx(
+            runCatching { sheet.defaultRowHeightInPoints }.getOrDefault(12.75f),
+        )
+        val defaultColWidthPx = LineMetrics.parseColumnWidthPx(defaultColumnUnits(sheet))
         val rowHeights = FloatArray(rowCount) { defaultRowHeightPx }
         val hiddenRows = BooleanArray(rowCount)
         val rows = arrayOfNulls<RowModel>(rowCount)
@@ -292,7 +290,9 @@ object WorkbookParser {
 
             val hidden = runCatching { row.zeroHeight }.getOrDefault(false)
             hiddenRows[rowIndex] = hidden
-            val heightPx = toPx(runCatching { row.heightInPoints }.getOrDefault(defaultRowHeightPx / PX_PER_POINT))
+            val heightPx = LineMetrics.rowHeightPx(
+                runCatching { row.heightInPoints }.getOrDefault(defaultRowHeightPx / LineMetrics.PX_PER_POINT),
+            )
             rowHeights[rowIndex] = heightPx
 
             val rowCellCount = runCatching { row.lastCellNum.toInt() }.getOrDefault(0).coerceIn(0, colCount)
@@ -345,6 +345,8 @@ object WorkbookParser {
             styles = styles,
             usedRows = (maxRowIndex + 1).coerceAtLeast(0),
             usedCols = maxColExclusive.coerceAtLeast(0),
+            defaultRowHeightPx = defaultRowHeightPx,
+            defaultColWidthPx = defaultColWidthPx,
         )
     }
 
@@ -380,12 +382,12 @@ object WorkbookParser {
 
     private fun columnWidthPx(sheet: Sheet, col: Int): Float {
         val widthIn256 = runCatching { sheet.getColumnWidth(col) }.getOrDefault(2048)
-        val characters = widthIn256 / 256.0
-        val width = characters * CHAR_WIDTH_PX + CELL_PADDING_PX
-        return width.toFloat().coerceIn(MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX)
+        return LineMetrics.parseColumnWidthPx(widthIn256)
     }
 
-    private fun toPx(points: Float): Float = (points * PX_PER_POINT).coerceAtLeast(1f)
+    /** Default column width of [sheet] in 1/256 character units, 2048 (8 characters) on failure. */
+    private fun defaultColumnUnits(sheet: Sheet): Int =
+        runCatching { sheet.defaultColumnWidth }.getOrDefault(8) * 256
 
     private class CellBudget(private val limit: Int) {
         private var remaining = limit

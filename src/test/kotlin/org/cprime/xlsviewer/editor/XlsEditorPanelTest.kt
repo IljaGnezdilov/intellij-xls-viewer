@@ -19,6 +19,7 @@ import org.cprime.xlsviewer.edit.WorkbookEdit
 import org.cprime.xlsviewer.editor.goto.GotoCellParser
 import org.cprime.xlsviewer.model.CellKind
 import org.cprime.xlsviewer.model.CellRange
+import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.model.HeaderSelection.Axis
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.tools.createFormattingSample
@@ -47,6 +48,7 @@ import javax.swing.JComponent
 import javax.swing.JMenuItem
 import javax.swing.JPopupMenu
 import javax.swing.KeyStroke
+import kotlin.math.abs
 
 class XlsEditorPanelTest : BasePlatformTestCase() {
 
@@ -2135,10 +2137,340 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
         panel.dispose()
     }
 
+    // ------------------------------------------------- line size (resize, reset, dialog)
+
+    fun testRowAndColumnMenusOfferLineSizeItemsButCellMenuDoesNot() {
+        val panel = loadFormattingPanel("menu-line-size-items.xls")
+        val grid = panel.gridForTests()
+        val sheet = grid.sheet!!
+        val spareRow = sheet.rowCount - 1
+        val spareCol = sheet.colCount - 1
+
+        grid.selectRowForMenu(2)
+        val rowMenu = panel.menusForTests().rowMenu(2)
+        assertTrue(menuItem(rowMenu, "edit.menu.rowHeight").isEnabled)
+        assertTrue(menuItem(rowMenu, "edit.menu.resetRowHeight").isEnabled)
+
+        grid.selectColumnForMenu(1)
+        val columnMenu = panel.menusForTests().columnMenu(1)
+        assertTrue(menuItem(columnMenu, "edit.menu.columnWidth").isEnabled)
+        assertTrue(menuItem(columnMenu, "edit.menu.resetColumnWidth").isEnabled)
+
+        val cellMenu = panel.menusForTests().cellMenu(2, 1)
+        assertFalse(hasMenuItem(cellMenu, "edit.menu.rowHeight"))
+        assertFalse(hasMenuItem(cellMenu, "edit.menu.resetRowHeight"))
+        assertFalse(hasMenuItem(cellMenu, "edit.menu.columnWidth"))
+        assertFalse(hasMenuItem(cellMenu, "edit.menu.resetColumnWidth"))
+
+        grid.selectRowForMenu(spareRow)
+        val spareRowMenu = panel.menusForTests().rowMenu(spareRow)
+        assertFalse(menuItem(spareRowMenu, "edit.menu.rowHeight").isEnabled)
+        assertFalse(menuItem(spareRowMenu, "edit.menu.resetRowHeight").isEnabled)
+
+        grid.selectColumnForMenu(spareCol)
+        val spareColumnMenu = panel.menusForTests().columnMenu(spareCol)
+        assertFalse(menuItem(spareColumnMenu, "edit.menu.columnWidth").isEnabled)
+        assertFalse(menuItem(spareColumnMenu, "edit.menu.resetColumnWidth").isEnabled)
+        panel.dispose()
+    }
+
+    fun testResetRowHeightThroughTheMenuIsUndone() {
+        val panel = loadFormattingPanel("resize-reset-row-menu.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val original = session.document.sheets.first().rowHeights[2]
+        grid.selectRowForMenu(2)
+        val headerBefore = grid.headerSelection
+        val selectionBefore = grid.selection
+        assertEquals(HeaderSelection.single(Axis.ROWS, 2), headerBefore)
+
+        val reset = menuItem(panel.menusForTests().rowMenu(2), "edit.menu.resetRowHeight")
+        assertTrue(reset.isEnabled)
+        reset.doClick(0)
+
+        val sheet = session.document.sheets.first()
+        assertEquals(sheet.defaultRowHeightPx.toDouble(), sheet.rowHeights[2].toDouble(), 0.1)
+        assertTrue(panel.isModified)
+        assertEquals("a resize keeps the header selection", headerBefore, grid.headerSelection)
+        assertEquals("a resize keeps the selection", selectionBefore, grid.selection)
+
+        panel.undoForTests()
+        val restored = session.document.sheets.first()
+        assertEquals(original.toDouble(), restored.rowHeights[2].toDouble(), 0.1)
+        assertFalse("undoing the only edit makes the panel clean", panel.isModified)
+        assertEquals(headerBefore, grid.headerSelection)
+        assertEquals(selectionBefore, grid.selection)
+        panel.dispose()
+    }
+
+    fun testMultiRowResetThroughTheMenuIsOneJournalEntryAndOneUndoStep() {
+        val panel = loadFormattingPanel("resize-multi-reset.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val sheetIndex = session.document.sheets.first().index
+        val before = session.document.sheets.first()
+        val row2Before = before.rowHeights[2]
+        val row4Before = before.rowHeights[4]
+        assertTrue("row 2 must start non-default", abs(row2Before - before.defaultRowHeightPx) > 0.1f)
+        assertTrue("row 4 must start non-default", abs(row4Before - before.defaultRowHeightPx) > 0.1f)
+
+        grid.selectRowForMenu(2)
+        grid.headerPressed(Axis.ROWS, 4, shift = false, toggle = true)
+        assertEquals(HeaderSelection(Axis.ROWS, listOf(2..2, 4..4)), grid.headerSelection)
+
+        val reset = menuItem(panel.menusForTests().rowMenu(2), "edit.menu.resetRowHeight")
+        assertTrue(reset.isEnabled)
+        reset.doClick(0)
+
+        val after = session.document.sheets.first()
+        assertEquals(after.defaultRowHeightPx.toDouble(), after.rowHeights[2].toDouble(), 0.1)
+        assertEquals(after.defaultRowHeightPx.toDouble(), after.rowHeights[4].toDouble(), 0.1)
+        assertEquals(
+            "a row outside the selection keeps its height",
+            before.rowHeights[3].toDouble(),
+            after.rowHeights[3].toDouble(),
+            0.01,
+        )
+        assertEquals(
+            "the whole multi reset is one journal command",
+            listOf<WorkbookEdit>(WorkbookEdit.SetRowHeights(sheetIndex, listOf(2, 4), null)),
+            session.journalSnapshot(),
+        )
+        assertTrue(panel.isModified)
+        assertEquals(
+            "a resize keeps the multi-row header selection",
+            HeaderSelection(Axis.ROWS, listOf(2..2, 4..4)),
+            grid.headerSelection,
+        )
+
+        panel.undoForTests()
+        val restored = session.document.sheets.first()
+        assertEquals(row2Before.toDouble(), restored.rowHeights[2].toDouble(), 0.01)
+        assertEquals(row4Before.toDouble(), restored.rowHeights[4].toDouble(), 0.01)
+        assertTrue("one undo must remove the whole journal entry", session.journalSnapshot().isEmpty())
+        assertFalse(panel.isModified)
+        assertEquals(HeaderSelection(Axis.ROWS, listOf(2..2, 4..4)), grid.headerSelection)
+        panel.dispose()
+    }
+
+    fun testResizeHooksUpdateTheModelGeometrySelectionAndSearch() {
+        val panel = loadFormattingPanel("resize-hooks.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val bar = panel.searchBarForTests()
+        panel.openSearchForTests()
+        bar.queryField.text = "Logitech"
+        assertEquals(3, panel.searchCountForTests())
+        assertEquals(0, panel.currentSearchForTests())
+        val marksBefore = grid.searchMatches.toList()
+        assertTrue("the search must leave marks", marksBefore.isNotEmpty())
+
+        grid.selectRowForMenu(3)
+        val headerBefore = grid.headerSelection
+        val selectionBefore = grid.selection
+        assertEquals(3, grid.activeRow)
+        val sizeBefore = grid.preferredSize
+        val rowHeightBefore = grid.geometry.rowHeight(3)
+
+        assertTrue(panel.resizeRowForTests(3, 40f))
+
+        val resizedRow = session.document.sheets.first()
+        assertEquals(40.0, resizedRow.rowHeights[3].toDouble(), 0.1)
+        assertEquals(
+            Math.round(resizedRow.rowHeights[3] * grid.zoom),
+            grid.geometry.rowHeight(3),
+        )
+        assertTrue("the row resize must change the geometry height", grid.geometry.rowHeight(3) != rowHeightBefore)
+        val sizeAfterRow = grid.preferredSize
+        assertTrue("the row resize must change the preferred height", sizeAfterRow.height != sizeBefore.height)
+        assertEquals(grid.geometry.totalHeight, sizeAfterRow.height)
+        assertEquals("the resize keeps the header selection", headerBefore, grid.headerSelection)
+        assertEquals("the resize keeps the selection", selectionBefore, grid.selection)
+        assertEquals(3, grid.activeRow)
+        assertEquals("the resize restores the search marks", marksBefore, grid.searchMatches.toList())
+        assertEquals(3, panel.searchCountForTests())
+        assertEquals(0, panel.currentSearchForTests())
+
+        grid.selectColumnForMenu(5)
+        val columnHeaderBefore = grid.headerSelection
+        val columnSelectionBefore = grid.selection
+        val colWidthBefore = grid.geometry.colWidth(5)
+
+        assertTrue(panel.resizeColumnForTests(5, 100f))
+
+        val resizedColumn = session.document.sheets.first()
+        assertEquals(100.0, resizedColumn.colWidths[5].toDouble(), 0.1)
+        assertEquals(
+            Math.round(resizedColumn.colWidths[5] * grid.zoom),
+            grid.geometry.colWidth(5),
+        )
+        assertTrue("the column resize must change the geometry width", grid.geometry.colWidth(5) != colWidthBefore)
+        val sizeAfterColumn = grid.preferredSize
+        assertTrue("the column resize must change the preferred width", sizeAfterColumn.width != sizeAfterRow.width)
+        assertEquals(grid.geometry.totalWidth, sizeAfterColumn.width)
+        assertEquals("the resize keeps the column header selection", columnHeaderBefore, grid.headerSelection)
+        assertEquals("the resize keeps the column selection", columnSelectionBefore, grid.selection)
+        assertEquals(5, grid.activeCol)
+        assertEquals("the resize restores the search marks", marksBefore, grid.searchMatches.toList())
+        assertEquals(3, panel.searchCountForTests())
+        assertEquals(0, panel.currentSearchForTests())
+        panel.dispose()
+    }
+
+    fun testResizeCommitsAPendingCellEditBeforeApplyingTheSize() {
+        val panel = loadFormattingPanel("resize-pending-edit.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        grid.beginEdit(2, 0, initialText = "pending value")
+        assertTrue("the cell editor must be open", grid.isEditing)
+
+        assertTrue(panel.resizeColumnForTests(1, 100f))
+
+        assertFalse("the resize must close the cell editor", grid.isEditing)
+        val sheet = session.document.sheets.first()
+        assertEquals("pending value", sheet.cell(2, 0)?.text)
+        assertEquals(100.0, sheet.colWidths[1].toDouble(), 0.1)
+        val journal = session.journalSnapshot()
+        assertEquals(2, journal.size)
+        assertTrue("the cell value must be committed first", journal[0] is WorkbookEdit.SetCell)
+        assertTrue("the size must be applied after the value", journal[1] is WorkbookEdit.SetColumnWidths)
+        panel.dispose()
+    }
+
+    fun testResizeAndResetSurviveSaveAndReopen() {
+        val panel = loadFormattingPanel("resize-save-reopen.xls")
+        val session = panel.currentSessionForTests()!!
+        XlsViewerSettings.getInstance().state.warnedAboutRewrite = true
+        assertTrue(panel.resizeRowForTests(2, 40f))
+        assertTrue(panel.resizeColumnForTests(1, 100f))
+        val resized = session.document.sheets.first()
+        val height = resized.rowHeights[2]
+        val width = resized.colWidths[1]
+        assertTrue(panel.saveBlocking())
+        assertFalse(panel.isModified)
+
+        val reopened = WorkbookParser.open(panel.fileForTests().contentsToByteArray(), Locale.US).sheets.first()
+        assertEquals(height.toDouble(), reopened.rowHeights[2].toDouble(), 0.1)
+        assertEquals(width.toDouble(), reopened.colWidths[1].toDouble(), 0.1)
+
+        assertTrue(panel.resetRowForTests(2))
+        assertTrue(panel.resetColumnForTests(1))
+        assertTrue(panel.saveBlocking())
+        assertFalse(panel.isModified)
+
+        val reset = WorkbookParser.open(panel.fileForTests().contentsToByteArray(), Locale.US).sheets.first()
+        assertEquals(reset.defaultRowHeightPx.toDouble(), reset.rowHeights[2].toDouble(), 0.1)
+        assertEquals(
+            "a reset row must match an untouched row of the same sheet",
+            reset.rowHeights[11].toDouble(),
+            reset.rowHeights[2].toDouble(),
+            0.1,
+        )
+        assertEquals(reset.defaultColWidthPx.toDouble(), reset.colWidths[1].toDouble(), 0.1)
+        panel.dispose()
+    }
+
+    fun testUndoAfterAStructuralInsertRestoresTheResizeInOrder() {
+        val panel = loadFormattingPanel("resize-structural-undo.xls")
+        val session = panel.currentSessionForTests()!!
+        val sheetIndex = session.document.sheets.first().index
+        val original = session.document.sheets.first().rowHeights[2]
+
+        assertTrue(panel.resizeRowForTests(2, 40f))
+        val resizedHeight = session.document.sheets.first().rowHeights[2]
+        assertEquals(40.0, resizedHeight.toDouble(), 0.1)
+        val resizeEdit = WorkbookEdit.SetRowHeights(sheetIndex, listOf(2), resizedHeight)
+        assertEquals(listOf<WorkbookEdit>(resizeEdit), session.journalSnapshot())
+
+        val insert = menuItem(panel.menusForTests().rowMenu(2), "edit.menu.insertRowAbove")
+        assertTrue(insert.isEnabled)
+        insert.doClick(0)
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the row was not inserted" },
+            { session.journalSnapshot().any { it is WorkbookEdit.InsertRows } },
+            30,
+            null,
+        )
+        val insertEdit = WorkbookEdit.InsertRows(sheetIndex, 2, 1)
+        assertEquals(listOf<WorkbookEdit>(resizeEdit, insertEdit), session.journalSnapshot())
+        val afterInsert = session.document.sheets.first()
+        assertEquals(
+            "the new row gets the default height",
+            afterInsert.defaultRowHeightPx.toDouble(),
+            afterInsert.rowHeights[2].toDouble(),
+            0.1,
+        )
+        assertEquals(
+            "the resized old row moved down with its height",
+            resizedHeight.toDouble(),
+            afterInsert.rowHeights[3].toDouble(),
+            0.1,
+        )
+
+        panel.undoForTests()
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the insert undo did not finish" },
+            { session.journalSnapshot().size == 1 },
+            30,
+            null,
+        )
+        assertEquals(listOf<WorkbookEdit>(resizeEdit), session.journalSnapshot())
+        val afterUndoInsert = session.document.sheets.first()
+        assertEquals(resizedHeight.toDouble(), afterUndoInsert.rowHeights[2].toDouble(), 0.1)
+
+        panel.undoForTests()
+        assertTrue("the whole journal must be undone", session.journalSnapshot().isEmpty())
+        val restored = session.document.sheets.first()
+        assertEquals(original.toDouble(), restored.rowHeights[2].toDouble(), 0.1)
+        assertFalse(panel.isModified)
+        panel.dispose()
+    }
+
+    fun testResetKeepsAHiddenLineHidden() {
+        val panel = loadPanel("resize-hidden-lines.xls", hiddenLineWorkbook())
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val before = session.document.sheets.first()
+        assertTrue("the fixture row must be hidden", before.isHidden(2))
+        assertTrue("the fixture column must be hidden", before.isHiddenColumn(2))
+        assertEquals(0, grid.geometry.rowHeight(2))
+        assertEquals(0, grid.geometry.colWidth(2))
+        assertNull("a hidden row has no resize handle", grid.lineResizeEdgeAt(Axis.ROWS, grid.geometry.rowY[3]))
+        assertNull("a hidden column has no resize handle", grid.lineResizeEdgeAt(Axis.COLUMNS, grid.geometry.colX[3]))
+
+        grid.selectRowForMenu(2)
+        val resetRow = menuItem(panel.menusForTests().rowMenu(2), "edit.menu.resetRowHeight")
+        assertTrue("a hidden row can still be reset", resetRow.isEnabled)
+        resetRow.doClick(0)
+        grid.selectColumnForMenu(2)
+        val resetColumn = menuItem(panel.menusForTests().columnMenu(2), "edit.menu.resetColumnWidth")
+        assertTrue("a hidden column can still be reset", resetColumn.isEnabled)
+        resetColumn.doClick(0)
+
+        val after = session.document.sheets.first()
+        assertTrue("resetting must keep the row hidden", after.isHidden(2))
+        assertTrue("resetting must keep the column hidden", after.isHiddenColumn(2))
+        assertEquals(after.defaultRowHeightPx.toDouble(), after.rowHeights[2].toDouble(), 0.1)
+        assertEquals(after.defaultColWidthPx.toDouble(), after.colWidths[2].toDouble(), 0.1)
+        assertEquals(0, grid.geometry.rowHeight(2))
+        assertEquals(0, grid.geometry.colWidth(2))
+        assertNull("a hidden row still has no resize handle", grid.lineResizeEdgeAt(Axis.ROWS, grid.geometry.rowY[3]))
+        assertNull(
+            "a hidden column still has no resize handle",
+            grid.lineResizeEdgeAt(Axis.COLUMNS, grid.geometry.colX[3]),
+        )
+        panel.dispose()
+    }
+
     private fun menuItem(menu: JPopupMenu, key: String): JMenuItem {
         val label = XlsViewerBundle.message(key)
         return menu.components.filterIsInstance<JMenuItem>().firstOrNull { it.text == label }
             ?: error("no menu item '$label'")
+    }
+
+    private fun hasMenuItem(menu: JPopupMenu, key: String): Boolean {
+        val label = XlsViewerBundle.message(key)
+        return menu.components.filterIsInstance<JMenuItem>().any { it.text == label }
     }
 
     private fun simpleWorkbook(text: String): ByteArray {
@@ -2153,10 +2485,31 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
         }
     }
 
-    private fun loadFormattingPanel(name: String): XlsEditorPanel {
+    private fun loadFormattingPanel(name: String): XlsEditorPanel = loadPanel(name, createFormattingSample())
+
+    private fun hiddenLineWorkbook(): ByteArray {
+        val workbook = HSSFWorkbook()
+        try {
+            val sheet = workbook.createSheet("Hidden")
+            for (index in 0 until 4) {
+                sheet.createRow(index).createCell(0).setCellValue("r$index")
+            }
+            sheet.getRow(2).heightInPoints = 30f
+            sheet.getRow(2).zeroHeight = true
+            for (col in 0 until 4) sheet.setColumnWidth(col, (10 + col) * 256)
+            sheet.setColumnHidden(2, true)
+            val buffer = ByteArrayOutputStream()
+            workbook.write(buffer)
+            return buffer.toByteArray()
+        } finally {
+            workbook.close()
+        }
+    }
+
+    private fun loadPanel(name: String, bytes: ByteArray): XlsEditorPanel {
         val file = myFixture.tempDirFixture.createFile(name)
         ApplicationManager.getApplication().runWriteAction {
-            file.setBinaryContent(createFormattingSample())
+            file.setBinaryContent(bytes)
         }
         val panel = XlsEditorPanel(project, file)
         PlatformTestUtil.waitWithEventsDispatching(

@@ -7,6 +7,7 @@ import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.model.SheetTab
 import java.awt.Color
 import java.awt.BasicStroke
+import java.awt.Cursor
 import java.awt.Dimension
 import java.awt.FontMetrics
 import java.awt.Graphics
@@ -35,6 +36,7 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
     var onPopup: ((row: Int, event: MouseEvent) -> Unit)? = null
 
     private var pressed = false
+    private var resizing = false
 
     init {
         isOpaque = false
@@ -47,6 +49,11 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
                 }
                 if (!SwingUtilities.isLeftMouseButton(event)) return
                 if (event.isAltDown) return
+                val edge = grid.lineResizeEdgeAt(HeaderSelection.Axis.ROWS, event.y)
+                if (edge != null) {
+                    resizing = grid.beginLineResize(HeaderSelection.Axis.ROWS, edge, event.y)
+                    return
+                }
                 pressed = true
                 grid.headerPressed(
                     HeaderSelection.Axis.ROWS,
@@ -57,6 +64,11 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
             }
 
             override fun mouseReleased(event: MouseEvent) {
+                if (resizing) {
+                    resizing = false
+                    grid.finishLineResize()
+                    return
+                }
                 if (pressed) {
                     pressed = false
                     grid.headerReleased()
@@ -65,8 +77,13 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
             }
 
             override fun mouseExited(event: MouseEvent) {
+                cursor = Cursor.getDefaultCursor()
                 // A drag whose release was lost (the window was deactivated mid-drag) must not keep
                 // extending the selection once the pointer leaves the header with no button held.
+                if (resizing && !hasMouseButtonDown(event)) {
+                    resizing = false
+                    grid.cancelLineResize()
+                }
                 if (pressed && !hasMouseButtonDown(event)) {
                     pressed = false
                     grid.headerReleased()
@@ -77,8 +94,16 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
             override fun mouseDragged(event: MouseEvent) {
                 // A drag event does not reliably report the button in SwingUtilities.isLeftMouseButton
                 // (the button field may be NOBUTTON), so the armed state comes from the press.
+                if (resizing) {
+                    grid.dragLineResize(event.y)
+                    return
+                }
                 if (!pressed) return
                 grid.headerDragged(HeaderSelection.Axis.ROWS, grid.rowAtViewportY(event.y))
+            }
+
+            override fun mouseMoved(event: MouseEvent) {
+                cursor = resizeCursor(grid, HeaderSelection.Axis.ROWS, event.y)
             }
         })
     }
@@ -98,9 +123,17 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
             paintRows(g2, visible)
             g2.color = grid.theme.separator
             g2.drawLine(visible.x + visible.width - 1, visible.y, visible.x + visible.width - 1, visible.y + visible.height)
+            paintResizeGuide(g2, visible)
         } finally {
             g2.dispose()
         }
+    }
+
+    private fun paintResizeGuide(g2: Graphics2D, visible: Rectangle) {
+        val guide = grid.resizeGuide ?: return
+        if (guide.axis != HeaderSelection.Axis.ROWS) return
+        g2.color = grid.theme.accent
+        g2.fillRect(visible.x, guide.position, visible.width, 1)
     }
 
     private fun paintRows(g2: Graphics2D, visible: Rectangle) {
@@ -192,6 +225,16 @@ private const val MOUSE_BUTTON_MASK =
 /** True when the mouse event reports a mouse button that is still held. */
 private fun hasMouseButtonDown(event: MouseEvent): Boolean = event.modifiersEx and MOUSE_BUTTON_MASK != 0
 
+/** Resize cursor for a pointer over the trailing edge of a line, the default cursor otherwise. */
+private fun resizeCursor(grid: XlsGridComponent, axis: HeaderSelection.Axis, coordinate: Int): Cursor {
+    if (grid.lineResizeEdgeAt(axis, coordinate) == null) return Cursor.getDefaultCursor()
+    val type = when (axis) {
+        HeaderSelection.Axis.COLUMNS -> Cursor.E_RESIZE_CURSOR
+        HeaderSelection.Axis.ROWS -> Cursor.S_RESIZE_CURSOR
+    }
+    return Cursor.getPredefinedCursor(type)
+}
+
 /** Small filled circle used as a diff marker. Sized to the height of a capital letter. */
 private fun drawDot(g2: Graphics2D, centerX: Int, centerY: Int, diameter: Int, color: Color) {
     if (diameter <= 0) return
@@ -205,6 +248,7 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
     var onPopup: ((col: Int, event: MouseEvent) -> Unit)? = null
 
     private var pressed = false
+    private var resizing = false
 
     init {
         isOpaque = false
@@ -217,6 +261,11 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
                 }
                 if (!SwingUtilities.isLeftMouseButton(event)) return
                 if (event.isAltDown) return
+                val edge = grid.lineResizeEdgeAt(HeaderSelection.Axis.COLUMNS, event.x)
+                if (edge != null) {
+                    resizing = grid.beginLineResize(HeaderSelection.Axis.COLUMNS, edge, event.x)
+                    return
+                }
                 pressed = true
                 grid.headerPressed(
                     HeaderSelection.Axis.COLUMNS,
@@ -227,6 +276,11 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
             }
 
             override fun mouseReleased(event: MouseEvent) {
+                if (resizing) {
+                    resizing = false
+                    grid.finishLineResize()
+                    return
+                }
                 if (pressed) {
                     pressed = false
                     grid.headerReleased()
@@ -235,7 +289,12 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
             }
 
             override fun mouseExited(event: MouseEvent) {
+                cursor = Cursor.getDefaultCursor()
                 // See XlsRowHeader.mouseExited: clears a drag whose release was lost.
+                if (resizing && !hasMouseButtonDown(event)) {
+                    resizing = false
+                    grid.cancelLineResize()
+                }
                 if (pressed && !hasMouseButtonDown(event)) {
                     pressed = false
                     grid.headerReleased()
@@ -246,8 +305,16 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
             override fun mouseDragged(event: MouseEvent) {
                 // A drag event does not reliably report the button in SwingUtilities.isLeftMouseButton
                 // (the button field may be NOBUTTON), so the armed state comes from the press.
+                if (resizing) {
+                    grid.dragLineResize(event.x)
+                    return
+                }
                 if (!pressed) return
                 grid.headerDragged(HeaderSelection.Axis.COLUMNS, grid.colAtViewportX(event.x))
+            }
+
+            override fun mouseMoved(event: MouseEvent) {
+                cursor = resizeCursor(grid, HeaderSelection.Axis.COLUMNS, event.x)
             }
         })
     }
@@ -266,9 +333,17 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
             paintColumns(g2, visible)
             g2.color = grid.theme.separator
             g2.drawLine(visible.x, visible.y + visible.height - 1, visible.x + visible.width, visible.y + visible.height - 1)
+            paintResizeGuide(g2, visible)
         } finally {
             g2.dispose()
         }
+    }
+
+    private fun paintResizeGuide(g2: Graphics2D, visible: Rectangle) {
+        val guide = grid.resizeGuide ?: return
+        if (guide.axis != HeaderSelection.Axis.COLUMNS) return
+        g2.color = grid.theme.accent
+        g2.fillRect(guide.position, visible.y, 1, visible.height)
     }
 
     private fun paintColumns(g2: Graphics2D, visible: Rectangle) {

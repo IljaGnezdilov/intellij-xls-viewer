@@ -21,6 +21,7 @@ import org.apache.poi.ss.util.CellRangeAddress
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.parse.CellFormatting
+import org.cprime.xlsviewer.parse.LineMetrics
 import org.cprime.xlsviewer.parse.WorkbookFormat
 import org.cprime.xlsviewer.parse.WorkbookParser
 import java.io.ByteArrayInputStream
@@ -86,6 +87,8 @@ object WorkbookWriter {
                 is WorkbookEdit.DeleteRows,
                 is WorkbookEdit.InsertColumns,
                 is WorkbookEdit.DeleteColumns,
+                is WorkbookEdit.SetRowHeights,
+                is WorkbookEdit.SetColumnWidths,
                 -> {
                     val sheet = runCatching { workbook.getSheetAt(edit.sheetIndex) }.getOrNull()
                         ?: throw EditException("Sheet #${edit.sheetIndex + 1} does not exist")
@@ -116,6 +119,8 @@ object WorkbookWriter {
             is WorkbookEdit.DeleteRows -> deleteRows(sheet, edit.row, edit.count)
             is WorkbookEdit.InsertColumns -> insertColumns(sheet, edit.col, edit.count)
             is WorkbookEdit.DeleteColumns -> deleteColumns(sheet, edit.col, edit.count)
+            is WorkbookEdit.SetRowHeights -> setRowHeights(sheet, edit)
+            is WorkbookEdit.SetColumnWidths -> setColumnWidths(sheet, edit)
             is WorkbookEdit.InsertSheet, is WorkbookEdit.DeleteSheet, is WorkbookEdit.RenameSheet -> Unit
         }
     }
@@ -315,7 +320,11 @@ object WorkbookWriter {
                 // Pass the number as text: MessageFormat would group the digits ("65,536").
                 throw EditException(XlsViewerBundle.message("edit.error.noRoomForRows", "${lastRow + 1}"))
             }
+            val layout = (sheet as? HSSFSheet)?.let { rowLayout(it, lastRow) }
             sheet.shiftRows(row, lastRow, count, false, false)
+            if (sheet is HSSFSheet && layout != null) {
+                restoreRowLayout(sheet, layout, row, count, lastRow, insert = true)
+            }
         }
         restoreMergedRegions(sheet, regions.mapNotNull { shiftRegionRows(it, row, count, insert = true) })
         adjustFreezePaneForRows(sheet, row, count, insert = true)
@@ -330,6 +339,7 @@ object WorkbookWriter {
         val lastRow = lastRowToShift(sheet, regions)
         val end = row + count - 1
         if (end < lastRow) {
+            val layout = (sheet as? HSSFSheet)?.let { rowLayout(it, lastRow) }
             sheet.shiftRows(end + 1, lastRow, -count)
             // With fewer rows below the deleted range than its length, the moved rows do not
             // overwrite every deleted row; the rest would keep their old cells.
@@ -339,6 +349,9 @@ object WorkbookWriter {
                     sheet.getRow(index)?.let { sheet.removeRow(it) }
                 }
             }
+            if (sheet is HSSFSheet && layout != null) {
+                restoreRowLayout(sheet, layout, row, count, lastRow, insert = false)
+            }
         } else if (row <= lastRow) {
             for (index in min(end, lastRow) downTo row) {
                 sheet.getRow(index)?.let { sheet.removeRow(it) }
@@ -346,6 +359,93 @@ object WorkbookWriter {
         }
         restoreMergedRegions(sheet, regions.mapNotNull { shiftRegionRows(it, row, count, insert = false) })
         adjustFreezePaneForRows(sheet, row, count, insert = false)
+    }
+
+    /**
+     * Snapshot of the explicit row height and hidden flag of every row record in `0..lastRow`,
+     * used to repair the HSSF row layout after a row shift. Missing row records carry the sheet
+     * default height and are not hidden. Only HSSF needs this: XSSF `shiftRows` moves the whole
+     * `CTRow` including `ht`, `customHeight` and `hidden`, while HSSF's
+     * `shiftRows(..., copyRowHeight = false, ...)` moves only the cell records and leaves the
+     * `RowRecord` height and hidden flag at their old indexes.
+     */
+    private data class RowLayout(val heights: ShortArray, val zeroHeight: BooleanArray)
+
+    private fun rowLayout(sheet: HSSFSheet, lastRow: Int): RowLayout {
+        val heights = ShortArray(lastRow + 1) { sheet.defaultRowHeight }
+        val zeroHeight = BooleanArray(lastRow + 1)
+        for (index in 0..lastRow) {
+            val row = sheet.getRow(index) ?: continue
+            heights[index] = row.height
+            zeroHeight[index] = row.zeroHeight
+        }
+        return RowLayout(heights, zeroHeight)
+    }
+
+    /**
+     * Rewrites the height and hidden flag of the rows affected by a row shift from [layout]:
+     * - insert at `row`: rows from `row` on move `count` positions down and the new rows in
+     *   `row until row + count` get the default height and are shown;
+     * - delete at `row`: rows after the deleted range move `count` positions up and the empty
+     *   records left behind at the tail are reset to the default height and shown.
+     *
+     * A row with the sheet default height is restored with `setHeight(-1)` so it stays a
+     * standard-height row instead of becoming a custom-height record. XSSF is not handled here:
+     * its `shiftRows` already moves the `CTRow` sizes itself.
+     */
+    private fun restoreRowLayout(
+        sheet: HSSFSheet,
+        layout: RowLayout,
+        row: Int,
+        count: Int,
+        lastRow: Int,
+        insert: Boolean,
+    ) {
+        val defaultHeight = sheet.defaultRowHeight
+        val maxRow = sheet.workbook.spreadsheetVersion.lastRowIndex
+        val limit = if (insert) min(lastRow + count, maxRow) else lastRow
+        for (index in row..limit) {
+            val source = if (insert) {
+                when {
+                    index < row + count -> -1
+                    else -> index - count
+                }
+            } else {
+                when {
+                    index <= lastRow - count -> index + count
+                    else -> -1
+                }
+            }
+            val target = sheet.getRow(index) ?: continue
+            if (source in 0..lastRow) {
+                val height = layout.heights[source]
+                if (height == defaultHeight) target.setHeight((-1).toShort()) else target.setHeight(height)
+                target.zeroHeight = layout.zeroHeight[source]
+            } else {
+                target.setHeight((-1).toShort())
+                target.zeroHeight = false
+            }
+        }
+    }
+
+    /**
+     * Applies row heights from the model's pixels. A `null` height resets each listed row to the
+     * workbook default height: `Row.setHeight(-1)` makes HSSF mark the row as standard height and
+     * XSSF remove its cached height and custom-height flag, while a row that does not exist yet
+     * already has the default height and is left alone.
+     */
+    private fun setRowHeights(sheet: Sheet, edit: WorkbookEdit.SetRowHeights) {
+        val maxRow = sheet.workbook.spreadsheetVersion.lastRowIndex
+        for (row in edit.rows) {
+            if (row !in 0..maxRow) throw EditException("Row ${row + 1} is outside the sheet")
+            val twips = edit.heightPx?.let { LineMetrics.rowHeightTwips(it) }
+            if (twips == null) {
+                sheet.getRow(row)?.setHeight((-1).toShort())
+            } else {
+                val rowObj = sheet.getRow(row) ?: sheet.createRow(row)
+                rowObj.setHeight(twips.toShort())
+            }
+        }
     }
 
     /**
@@ -462,6 +562,21 @@ object WorkbookWriter {
         }
         restoreMergedRegions(sheet, regions.mapNotNull { shiftRegionColumns(it, col, count, insert = false) })
         adjustFreezePaneForColumns(sheet, col, count, insert = false)
+    }
+
+    /**
+     * Applies column widths from the model's pixels. A `null` width resets each listed column to
+     * the workbook default width by writing that width explicitly: POI has no public API to drop
+     * a column's `COLINFO`/`<col>` record.
+     */
+    private fun setColumnWidths(sheet: Sheet, edit: WorkbookEdit.SetColumnWidths) {
+        val maxCol = sheet.workbook.spreadsheetVersion.lastColumnIndex
+        for (col in edit.columns) {
+            if (col !in 0..maxCol) throw EditException("Column ${col + 1} is outside the sheet")
+            val units = edit.widthPx?.let { LineMetrics.columnWidthUnits(it) }
+                ?: defaultColumnWidth(sheet).coerceIn(0, 255 * 256)
+            sheet.setColumnWidth(col, units.coerceIn(0, 255 * 256))
+        }
     }
 
     private fun shiftColumnsRight(sheet: Sheet, col: Int, last: Int, count: Int) {

@@ -8,6 +8,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.editor.XlsEditorPanel
+import org.cprime.xlsviewer.editor.menu.LineSizeDialog
 import org.cprime.xlsviewer.editor.state.EditorPanelState
 import org.cprime.xlsviewer.editor.ui.EditorChrome
 import org.cprime.xlsviewer.edit.CellParseResult
@@ -25,6 +26,7 @@ import org.cprime.xlsviewer.edit.WorkbookEdit
 import org.cprime.xlsviewer.edit.WorkbookWriter
 import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.model.XlsDocument
+import org.cprime.xlsviewer.parse.LineMetrics
 import org.cprime.xlsviewer.parse.WorkbookParser
 import org.cprime.xlsviewer.ui.XlsClipboard
 
@@ -104,6 +106,85 @@ internal class EditController(
             host.updateAfterEdit()
         }
         return changed
+    }
+
+    /**
+     * Indexes a resize of line [index] applies to: every line of the header selection on the same
+     * axis when that selection contains [index], otherwise only [index]. The virtual spare row
+     * or column is never included.
+     */
+    internal fun resizeTargets(axis: HeaderSelection.Axis, index: Int): List<Int> {
+        val sheet = chrome.grid.sheet ?: return emptyList()
+        val count = when (axis) {
+            HeaderSelection.Axis.ROWS -> sheet.rowCount
+            HeaderSelection.Axis.COLUMNS -> sheet.colCount
+        }
+        val header = chrome.grid.headerSelection
+        val candidates = if (header != null && header.axis == axis && header.contains(index)) {
+            header.indices().toList()
+        } else {
+            listOf(index)
+        }
+        return candidates.filter { it in 0 until count && !isSpare(axis, it) }
+    }
+
+    /** Sets the size of line [index] (and its selected header range) in model pixels. */
+    fun resizeLine(axis: HeaderSelection.Axis, index: Int, sizePx: Float): Boolean =
+        applyLineSize(axis, index, sizePx)
+
+    /** Resets line [index] (and its selected header range) to the sheet default size. */
+    fun resetLine(axis: HeaderSelection.Axis, index: Int): Boolean = applyLineSize(axis, index, null)
+
+    /**
+     * Asks the user for a new size of line [index] (and its selected header range) in Excel's
+     * user-facing units and applies it: points for rows, characters for columns. The field starts
+     * from the line's own stored size, even when the line is hidden.
+     */
+    fun promptLineSize(axis: HeaderSelection.Axis, index: Int) {
+        if (!editableNow()) return
+        if (!chrome.grid.commitEdit()) return
+        val sheet = chrome.grid.sheet ?: return
+        val targets = resizeTargets(axis, index)
+        if (targets.isEmpty()) return
+        val currentPx = when (axis) {
+            HeaderSelection.Axis.ROWS -> sheet.rowHeights.getOrElse(index) { sheet.defaultRowHeightPx }
+            HeaderSelection.Axis.COLUMNS -> sheet.colWidths.getOrElse(index) { sheet.defaultColWidthPx }
+        }
+        val initial = when (axis) {
+            HeaderSelection.Axis.ROWS -> LineMetrics.rowHeightPoints(currentPx).toDouble()
+            HeaderSelection.Axis.COLUMNS -> LineMetrics.columnWidthChars(currentPx).toDouble()
+        }
+        val size = LineSizeDialog(project, axis, initial, targets.size).showAndGetSize() ?: return
+        if (!editableNow()) return
+        val sizePx = when (axis) {
+            HeaderSelection.Axis.ROWS -> LineMetrics.rowHeightPxFromPoints(size)
+            HeaderSelection.Axis.COLUMNS -> LineMetrics.columnWidthPxFromChars(size)
+        }
+        resizeLine(axis, index, sizePx)
+    }
+
+    /** Shared body of [resizeLine] and [resetLine]; a `null` size resets to the sheet default. */
+    private fun applyLineSize(axis: HeaderSelection.Axis, index: Int, sizePx: Float?): Boolean {
+        if (!editableNow()) return false
+        if (!chrome.grid.commitEdit()) return false
+        val session = state.editSession ?: return false
+        val sheet = chrome.grid.sheet ?: return false
+        val targets = resizeTargets(axis, index)
+        if (targets.isEmpty()) return false
+        val changed = when (axis) {
+            HeaderSelection.Axis.ROWS -> session.applyRowHeights(sheet.index, targets, sizePx)
+            HeaderSelection.Axis.COLUMNS -> session.applyColumnWidths(sheet.index, targets, sizePx)
+        }
+        if (changed) {
+            host.refreshAfterResize(session)
+            host.updateAfterEdit()
+        }
+        return changed
+    }
+
+    private fun isSpare(axis: HeaderSelection.Axis, index: Int): Boolean = when (axis) {
+        HeaderSelection.Axis.ROWS -> chrome.grid.isSpareRow(index)
+        HeaderSelection.Axis.COLUMNS -> chrome.grid.isSpareColumn(index)
     }
 
     /**
@@ -263,6 +344,13 @@ internal class EditController(
                 }
             }
 
+            is UndoPlan.LineSize -> {
+                if (session.commitUndoLineSize(plan.entry)) {
+                    host.refreshAfterResize(session)
+                    host.updateAfterEdit()
+                }
+            }
+
             is UndoPlan.Render -> renderInBackground(
                 plan.edits,
                 XlsViewerBundle.message("edit.undo.title"),
@@ -291,6 +379,13 @@ internal class EditController(
             is RedoPlan.Block -> {
                 if (session.commitRedoBlock(plan.entry)) {
                     host.refreshSheet(session, structural = false)
+                    host.updateAfterEdit()
+                }
+            }
+
+            is RedoPlan.LineSize -> {
+                if (session.commitRedoLineSize(plan.entry)) {
+                    host.refreshAfterResize(session)
                     host.updateAfterEdit()
                 }
             }

@@ -19,6 +19,7 @@ import org.cprime.xlsviewer.editor.state.EditorPanelState
 import org.cprime.xlsviewer.editor.ui.EditorChrome
 import org.cprime.xlsviewer.edit.EditSession
 import org.cprime.xlsviewer.edit.PasteMode
+import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.ui.XlsGridComponent
 import org.cprime.xlsviewer.ui.XlsKeyBindings
 import org.cprime.xlsviewer.ui.XlsSheetTabs
@@ -144,6 +145,20 @@ class XlsEditorPanel(
 
     internal fun undoForTests() = edits.undo()
 
+    /** Test hook: resizes one row to [px] model pixels, as a header border drag does. */
+    internal fun resizeRowForTests(row: Int, px: Float): Boolean =
+        edits.resizeLine(HeaderSelection.Axis.ROWS, row, px)
+
+    /** Test hook: resizes one column to [px] model pixels, as a header border drag does. */
+    internal fun resizeColumnForTests(col: Int, px: Float): Boolean =
+        edits.resizeLine(HeaderSelection.Axis.COLUMNS, col, px)
+
+    /** Test hook: resets one row to the sheet default height. */
+    internal fun resetRowForTests(row: Int): Boolean = edits.resetLine(HeaderSelection.Axis.ROWS, row)
+
+    /** Test hook: resets one column to the sheet default width. */
+    internal fun resetColumnForTests(col: Int): Boolean = edits.resetLine(HeaderSelection.Axis.COLUMNS, col)
+
     internal fun tabsForTests(): XlsSheetTabs = chrome.tabs
 
     internal fun menusForTests(): ContextMenus = menus
@@ -198,6 +213,7 @@ class XlsEditorPanel(
         chrome.grid.onClipboardWarning = { edits.showClipboardLimit() }
         chrome.grid.onUndo = { edits.undo() }
         chrome.grid.onRedo = { edits.redo() }
+        chrome.grid.onLineResize = { axis, index, sizePx -> edits.resizeLine(axis, index, sizePx) }
         chrome.grid.onPopup = { row, col, event -> menus.showCellMenu(row, col, event) }
         chrome.rowHeader.onPopup = { row, event ->
             chrome.grid.selectRowForMenu(row)
@@ -347,6 +363,24 @@ class XlsEditorPanel(
         search.onDocumentChanged()
     }
 
+    /** Rebuilds grid geometry after a line resize without touching selection/headerSelection/scroll. */
+    internal fun refreshAfterResize(session: EditSession) {
+        state.document = session.document
+        val index = chrome.grid.sheet?.index ?: return
+        val sheet = session.document.sheets.firstOrNull { it.index == index } ?: return
+        chrome.grid.updateSheetMetrics(sheet)
+        chrome.scrollPane.revalidate()
+        chrome.rowHeader.revalidate()
+        chrome.columnHeader.revalidate()
+        chrome.corner.revalidate()
+        chrome.rowHeader.repaint()
+        chrome.columnHeader.repaint()
+        chrome.corner.repaint()
+        chrome.tabs.repaint()
+        updateStatus()
+        search.onDocumentChanged()
+    }
+
     internal fun updateAfterEdit() {
         syncModifiedState()
         updateEditActions()
@@ -430,6 +464,7 @@ class XlsEditorPanel(
         chrome.grid.onClipboardWarning = null
         chrome.grid.onUndo = null
         chrome.grid.onRedo = null
+        chrome.grid.onLineResize = null
         chrome.grid.onPopup = null
         chrome.rowHeader.onPopup = null
         chrome.columnHeader.onPopup = null

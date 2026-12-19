@@ -8,6 +8,7 @@ import org.cprime.xlsviewer.editor.state.EditorPanelState
 import org.cprime.xlsviewer.editor.ui.EditorChrome
 import org.cprime.xlsviewer.edit.PasteMode
 import org.cprime.xlsviewer.edit.WorkbookEdit
+import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.ui.XlsClipboard
 import org.cprime.xlsviewer.ui.XlsKeyBindings
 import java.awt.event.MouseEvent
@@ -59,6 +60,14 @@ internal class ContextMenus(
         val delete = menuItem("edit.menu.deleteRows") { deleteSelectedRows() }
         delete.isEnabled = editableNow() && deletableRowRanges().isNotEmpty()
         menu.add(delete)
+        menu.addSeparator()
+        val resizable = editableNow() && edits.resizeTargets(HeaderSelection.Axis.ROWS, row).isNotEmpty()
+        val rowHeight = menuItem("edit.menu.rowHeight") { edits.promptLineSize(HeaderSelection.Axis.ROWS, row) }
+        rowHeight.isEnabled = resizable
+        val resetRowHeight = menuItem("edit.menu.resetRowHeight") { edits.resetLine(HeaderSelection.Axis.ROWS, row) }
+        resetRowHeight.isEnabled = resizable
+        menu.add(rowHeight)
+        menu.add(resetRowHeight)
         return menu
     }
 
@@ -89,6 +98,18 @@ internal class ContextMenus(
         val delete = menuItem("edit.menu.deleteColumns") { deleteSelectedColumns() }
         delete.isEnabled = editableNow() && deletableColumnRanges().isNotEmpty()
         menu.add(delete)
+        menu.addSeparator()
+        val resizable = editableNow() && edits.resizeTargets(HeaderSelection.Axis.COLUMNS, col).isNotEmpty()
+        val columnWidth = menuItem("edit.menu.columnWidth") {
+            edits.promptLineSize(HeaderSelection.Axis.COLUMNS, col)
+        }
+        columnWidth.isEnabled = resizable
+        val resetColumnWidth = menuItem("edit.menu.resetColumnWidth") {
+            edits.resetLine(HeaderSelection.Axis.COLUMNS, col)
+        }
+        resetColumnWidth.isEnabled = resizable
+        menu.add(columnWidth)
+        menu.add(resetColumnWidth)
         return menu
     }
 
