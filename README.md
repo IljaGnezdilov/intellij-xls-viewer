@@ -286,8 +286,10 @@ against an `.xlsx` one) are supported too.
 - **Markers** — a round dot the height of a capital letter right after the label:
   - yellow — changed, green — added, red — deleted;
   - on sheet tabs, in row and column headers.
-- **Outlines** — only on changed cells (yellow); added and deleted
-  rows/columns are not outlined.
+- **Outlines** — 4-connected marked cells share one 2 px contour that sits right on
+  the cell borders (no gaps between neighbouring cells), yellow for changed, green for
+  added and red for deleted cells, with a dashed line between the cells inside an
+  area; added and deleted rows/columns are not outlined.
 - Translucent band fills: yellow — changed row/column, green — added, red —
   deleted.
 - **"Only changes"** — collapsed view: only changed rows and columns are shown
@@ -412,7 +414,8 @@ incoming file.
   ancestor shows two source panes, not three.
 - The result grid has one-sided changes already applied. A cell both sides changed differently is
   a **conflict** — an orange tint plus a thick outline; a resolved conflict keeps a thin outline
-  until the merge is applied.
+  until the merge is applied. Touching conflicts share one outline, and a conflict next to a
+  resolved cell keeps its thick outline over the thin one.
 - Right-click a cell or a block in the result for "Take our value" / "Take their value". "All
   ours" / "All theirs" in the toolbar resolve every conflict of the whole workbook at once, and
   the `‹` `›` buttons walk the conflicts of the current sheet, wrapping at the ends.

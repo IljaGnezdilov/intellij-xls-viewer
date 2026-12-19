@@ -261,12 +261,53 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     is not drawn. Read-only views and the diff never show the marker;
   - the `▲▼◀▶` navigation pad is one 2×2 block without gaps (50×50, four 25×25 cells);
   - diff markers: yellow = changed, green = added, red = deleted;
-  - outlines only on changed cells; added/deleted rows and columns get hatched fill, not outlines;
-  - merge markers in the merge preview: an unresolved conflict is a tint plus a thick outline, a
-    resolved one a thin outline without tint (`MergeMark.CONFLICT`/`RESOLVED` from
-    `SheetDiffMarks.mergeCellMark`, colors `XlsTheme.mergeConflict`/`mergeResolved` through
-    `mergeColor`/`mergeTint`). The marks are additive: `SheetDiffMarks.mergeConflicts` defaults to
-    an empty map, so a diff or read-only sheet renders exactly as before;
+  - mark contours are areas, not per-cell frames: 4-connected marked cells form one area with a
+    single perimeter contour - a fixed 2 screen pixel band (`MARK_CONTOUR_WIDTH = 2`, never
+    scaled by zoom) centred on the cell border line, one pixel inside the area and one pixel on
+    the neighbour, so neighbouring cells have no gap; at the sheet edge the band is pushed
+    inside the sheet and a 1 px sheet keeps a 1 px band. The geometry is `ui.MarkAreaOutline`
+    (`MarkedRect`/`MarkContourRun`/`MarkContourCorner`, `MarkAreaOutline.build(colX, rowY,
+    rects, sameGroup)`); a merged region is one `MarkedRect` from its anchor, while a mark on a
+    non-anchor cell, in a hidden row/column or in a placeholder contributes no area. The outline
+    is cached in `XlsGridComponent.markAreas` and rebuilt by `rebuildMarkAreas` only on a model
+    or geometry change - `setSheet`, `updateSheet`, `updateCellValues`, `updateSheetMetrics`,
+    `setZoom` (through `rebuildGeometry` or the size-unchanged mark branch of
+    `updateCellValues`) - never on paint; the cache stores mark ordinals, not colours, so a theme
+    change needs no rebuild. Colours stay per segment: every contour segment takes the colour of
+    the mark of its cell (yellow CHANGED, green ADDED, red DELETED through `theme.markColor`; a
+    1x1 corner pixel takes the token of the incident vertical side, else of the horizontal one).
+    Cells inside one area stay visible through internal borders: a 1 px dashed 2/2 line
+    (`MARK_DASH_STROKE`) in the colour of the left (vertical edge) / top (horizontal edge)
+    cell's mark, drawn by `paintInternalMarkEdges` from `paintCell` only when the neighbour
+    anchor is in the same group (an O(1) lookup against the cached anchors per neighbour; a
+    neighbour outside the sheet or in another group draws nothing). A plain cell checks its one
+    neighbour per edge, while a merged region checks the neighbour row by row on the right edge
+    and column by column on the bottom edge (`paintInternalRightEdge`/`paintInternalBottomEdge`)
+    and draws one continuous dash run per span of consecutive member lines. A merged region
+    reaching past the sheet extent is clamped to it when the area is built (`markableRange`);
+    the anchors stay keyed by the unclamped cells. Layer: the dashes sit over the tint, gridlines
+    and cell borders and below the text; `paintMarkContours` (called from `paintPass` after
+    `paintCells`) draws the contours over the cell text and the gap lines and below
+    `paintSelectionFrames`, `paintFreezeBoundary` and `paintResizeGuide`. Gap lines reuse the
+    same `MARK_DASH_STROKE` (same look); search outlines, diff navigation and revert are
+    unchanged; added/deleted rows and columns still get hatched filler bands, not row/column
+    outlines. Do not go back to per-cell inset frames (`drawRect(rect.x + 1, rect.y + 1,
+    width - 3, height - 3)`): the visual gap between neighbouring cells is a bug. Do not draw
+    the internal borders solid;
+  - merge markers in the merge preview: an unresolved conflict is a tint plus a thick 2 px
+    contour, a resolved one a thin 1 px inner-half contour without tint (`MergeMark.CONFLICT`/
+    `RESOLVED` from `SheetDiffMarks.mergeCellMark`, colors `XlsTheme.mergeConflict`/
+    `mergeResolved` through `mergeColor`/`mergeTint`). Both marks share one merge
+    `MarkAreaOutline` with the mark ordinal as the group: CONFLICT and RESOLVED are separate
+    groups and are never merged into one area; where they touch on a shared line the thick
+    CONFLICT band stays on top of the thin RESOLVED contour (`paintContour` paints thin runs
+    before thick ones on each axis). The thick band centres on the cell border exactly
+    like a diff area; the thin contour is the inner half of that band (top/left on the line,
+    bottom/right one pixel inside); adjacent cells of the same mark get the same dashed internal
+    border as a diff area, in the merge colour. Merge conflict navigation (`F7`/`Shift+F7`,
+    `‹`/`›`) and the Apply guards are unchanged. The marks are additive:
+    `SheetDiffMarks.mergeConflicts` defaults to an empty map, so a diff or read-only sheet
+    carries no merge marks and the merge contour build is skipped entirely;
   - the merge window is four grids in one vertical split: the read-only sources (Base | Ours |
     Theirs, or Ours | Theirs when the merge is two-way - no base pane is created at all) form one
     `GridLayout` row above the result, and the divider is draggable (`JSplitPane`, 0.45). The
@@ -533,7 +574,8 @@ parse/   WorkbookParser      content sniffing: BIFF8 (HSSF) or OOXML (XSSF) -> i
                               editable clamps (1..409 pt, 8..1790 px), dialog units
 model/   XlsDocument, SheetModel (row heights/widths, freezeRows/freezeCols +
          withFreezePanes, defaultRowHeightPx/defaultColWidthPx),
-         CellModel, CellStyleModel, CellRange, HeaderSelection, SheetDiffMarks, SheetTab
+         CellModel, CellStyleModel, CellRange, HeaderSelection, SheetDiffMarks (internal
+         changedCells/mergeConflicts/hasAnyCellMark feed the grid's mark-area cache), SheetTab
          (tab color included)
 edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands (SetRowHeights/
          SetColumnWidths, SetFreezePanes included) and input parsing
@@ -560,8 +602,12 @@ edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands (SetRo
          TsvCodec              quoted TSV: plain-text clipboard flavor for Excel/LibreOffice
 ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsGridComponent      owner-drawn virtualized grid (merges, freeze, borders,
-                               diff tint/outlines, search tints, filler hatching, selection,
-                               header multi-selection, line resize drag + guide, cell editor)
+                               diff tint/mark-area contours and internal dashes, search tints,
+                               filler hatching, selection, header multi-selection, line resize
+                               drag + guide, cell editor)
+         MarkAreaOutline       pure pixel geometry of the mark-area contours: 4-connected marked
+                               rects -> 2 px perimeter runs centred on the cell border line plus
+                               1 px corner fillers; thin 1 px inner contour for merge RESOLVED
          XlsClipboard          clipboard flavors: rich block, HTML table (CF_HTML), TSV text
          XlsHeaders            row/column headers, multi-selection drag/shift/toggle, selection
                                fill + inverted labels (`headerLabelColor`), corner whole-sheet
@@ -829,7 +875,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 857 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 911 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
@@ -1039,6 +1085,31 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   quadrant passes, the frame ending without its right side at the freeze line for a selection on
   the last frozen column, no fill handle pixels beyond the frame, and the `selection-frame` PNG
   artifact.
+  Mark-area tests: `MarkAreaOutlineTest` (15 cases of the pure contour geometry: empty rects
+  returning the shared empty outline, a single cell's four centred thick runs and four corner
+  pixels, horizontally and vertically adjacent cells sharing one contour, adjacent cells with
+  different tokens keeping one contour split by colour, diagonal cells staying two areas, merge
+  conflict and resolved side by side on the shared line, a resolved cell's 1 px inner contour
+  without corners, edge cells pushing their bands inside the sheet, a one-pixel sheet,
+  hidden rows/columns neither producing zero-extent runs nor splitting the band, neighbours
+  outside the sheet never reaching the predicate, and areas matching the 4-connected components
+  of the marked cells) and `MarkAreaRenderTest` (36 offscreen cases: the 2 px band centred on the
+  cell border, closed inside the sheet origin, per-segment colours and the corner colour, a 1 px
+  2/2 dashed internal border in the left/top cell colour with per-segment colours on a vertical
+  pair, an isolated cell having no internal dash, the selection frame and the freeze boundary
+  painting over the contour, text in front of the internal dash, a merged region outlined along
+  its whole perimeter without internal dashes, a mark on a non-anchor cell ignored, marks in
+  hidden rows/columns and placeholder columns drawing nothing, hidden lines inside a merged
+  region keeping it one area, single and adjacent merge conflicts and resolved cells, a
+  conflict left or right of a resolved cell keeping the thick band on the shared line,
+  merge-only caches, merge anchors on merged regions, the contour thickness at zoom 1.5 and 2, a
+  scrolled viewport clipping the contour, the mark-area cache rebuilding once per model/geometry
+  change and never on paint, an internal dash following a partially marked neighbour along the
+  right and the bottom side of a merged region, a merged region past the sheet extent clamped to
+  the extent, a mark in a placeholder row drawing nothing, a theme change keeping the area cache
+  and repainting the contour in the new colours, clearing the marks through `updateCellValues`
+  dropping the old contour without counting a build, the internal dashed border painted over the
+  worksheet gridlines, and two pixel-identical paints writing the `mark-areas.png` artifact).
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `formatting-scrolled`,
   `large`, `diff`, `diff-xlsx`,
@@ -1046,7 +1117,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   `diff-empty-shown`, `diff-multi-selection`, `sheet-tabs`, `spare-tail`, `toolbar-states`,
   `merge`, `merge-resolved`, `merge-three-way`, `merge-marketplace`, `search-highlight`,
   `paste-cross-workbook`, `multi-row-selection`, `multi-column-selection`, `select-all`,
-  `freeze-boundary`, `selection-frame`). These are
+  `freeze-boundary`, `selection-frame`, `mark-areas`). These are
   generated offscreen and are the fastest way to check visuals without launching the IDE.
   `merge-three-way` is the whole merge panel - the three sources above the result, placeholders and
   conflict tints included - while `merge` and `merge-resolved` render the result grid alone.
@@ -1055,7 +1126,9 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   selected in both panes; `multi-row-selection`, `multi-column-selection` and `select-all` are the
   viewer grid with a row header selection, a column header selection and the whole-sheet corner
   selection; `selection-frame` is the viewer grid with a selected block above a multi-range
-  row header selection; `sheet-tabs` is the tab strip itself - the selected tab filled with the
+  row header selection; `mark-areas` is the MarkAreaRenderTest grid with adjacent diff marks and
+  a merge conflict/resolved overlap - contours, internal dashes and the artifact of the mark-area
+  geometry; `sheet-tabs` is the tab strip itself - the selected tab filled with the
   header-selection background and an inverted label (every composite artifact that shows the
   tab strip - the editor and all diff shots, `merge-three-way`, `merge-marketplace` - shows the
   same tabs, because the editor, diff and merge share `XlsSheetTabs`).
@@ -1553,6 +1626,23 @@ Only when explicitly asked to release:
       as "Paste from History" require a `PasteProvider` and are disabled in the grid, so the
       strokes reach the component. Do not hardcode `CTRL_DOWN_MASK` and do not register a global
       action with the same stroke - it would take the keymap binding away from editors.
+- Mark-area pitfalls:
+  - the contour geometry lives in `XlsGridComponent.markAreas` and is filled only by
+    `rebuildMarkAreas` (called from `rebuildGeometry` and from the size-unchanged branch of
+    `updateCellValues`); `paintMarkContours` and `paintInternalMarkEdges` read the cache and must
+    never rebuild it. The cache keeps mark ordinals, not colours, so a theme change stays valid;
+    a sheet without cell marks (`SheetDiffMarks.hasAnyCellMark` false) resets the cache without
+    counting a build. The internal dashed border is an O(1) anchor lookup
+    (`diffAnchors`/`mergeAnchors` via `markAnchorKey`) per neighbour inside `paintCell`, so it
+    needs no extra geometry: a plain cell checks one neighbour per edge, a merged region checks
+    its right and bottom sides line by line and draws one `drawLine` per contiguous run of
+    member lines (`paintInternalRightEdge`/`paintInternalBottomEdge`), so the dash breaks on a
+    non-member line where the contour shows instead. `markableRange` clamps a merged region to
+    the sheet extent so the contour build never indexes the geometry out of bounds;
+  - diff and merge marks build separate outlines: the diff group is always 0, which would
+    collide with `MergeMark.CONFLICT` ordinal 0 in one build; the merge outline keeps the thick
+    `CONFLICT` band over a thin `RESOLVED` contour sharing a line by painting thin runs before
+    thick ones in `paintContour`, so do not rely on the array order alone.
 - `Log4j API could not find a logging provider` on the first parse is harmless.
 - `install-plugin.ps1` needs the target IDE closed: it fails fast when plugin jars are locked.
 - Git normalizes line endings via `.gitattributes`; the working tree may show CRLF. Do not
