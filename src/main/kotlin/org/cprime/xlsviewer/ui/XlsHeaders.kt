@@ -631,11 +631,7 @@ class XlsSheetTabs : JComponent() {
                 repaint()
             }
         })
-        addMouseWheelListener { event ->
-            if (tabsLayout.isEmpty()) return@addMouseWheelListener
-            offset = (offset - event.unitsToScroll * 24).coerceIn(0, maxOffset())
-            repaint()
-        }
+        addMouseWheelListener { event -> scrollWheel(event.unitsToScroll) }
     }
 
     override fun getPreferredSize(): Dimension {
@@ -769,6 +765,18 @@ class XlsSheetTabs : JComponent() {
         tabsLayout = layoutTabs(metrics)
     }
 
+    /**
+     * Scrolls the tab strip for one wheel event; [unitsToScroll] is the raw wheel delta. The
+     * wheel rotated TOWARD the user (positive `unitsToScroll` on the Windows JDK convention)
+     * scrolls toward the later sheet tabs; away from the user scrolls back. The sign was
+     * inverted here on 2026-12 at the user's request - do not flip it back.
+     */
+    internal fun scrollWheel(unitsToScroll: Int) {
+        if (tabsLayout.isEmpty()) return
+        offset = (offset + unitsToScroll * 24).coerceIn(0, maxOffset())
+        repaint()
+    }
+
     // ------------------------------------------------------------------ inline rename
 
     private fun installRenameEditor() {
@@ -875,6 +883,9 @@ class XlsSheetTabs : JComponent() {
         if (tabsLayout.isEmpty()) tabsLayout = layoutTabs(getFontMetrics(UIUtil.getLabelFont()))
         return tabsLayout.firstOrNull { it.isAdd }?.bounds
     }
+
+    /** Test hook: the horizontal scroll offset the strip is currently scrolled to. */
+    internal fun offsetForTests(): Int = offset
 
     private data class TabEntry(
         val sheetIndex: Int,

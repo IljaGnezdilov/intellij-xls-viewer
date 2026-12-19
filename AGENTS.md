@@ -468,7 +468,10 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     commits, Esc cancels, focus loss commits); the field stays open when the owner rejects the
     name, and while it is open it uses the selected-tab tokens (`headerSelectionBackground`
     background, `headerSelectionForeground` text and caret) with the 1 px `accent` border. A
-    right-click selects the sheet and then opens the menu, as in Excel. The component is shared
+    right-click selects the sheet and then opens the menu, as in Excel. The mouse wheel scrolls
+    toward the later sheets when it is rotated toward the user (`unitsToScroll > 0`) and back
+    when rotated away - the sign in `scrollWheel` was inverted on 2026-12 at the user's request;
+    do not flip it back. The component is shared
     by the editor (`EditorChrome`), the diff and the merge, so all three views show the same
     tabs. The diff sets `editingEnabled = false`, which hides the `+` tab and disables renaming
     but keeps the callback-driven revert menu.
