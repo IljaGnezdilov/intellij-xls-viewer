@@ -162,6 +162,23 @@ internal class ContextMenus(
         menu.add(deleteCols)
         menu.addSeparator()
 
+        // A1 without a freeze offers neither item: there is nothing to unfreeze and freezing
+        // nothing is what "no freeze" already is.
+        if (row == 0 && col == 0) {
+            if (sheet.freezeRows > 0 || sheet.freezeCols > 0) {
+                val unfreeze = menuItem("edit.menu.unfreeze") { edits.freezeAt(0, 0) }
+                unfreeze.isEnabled = editableNow()
+                menu.add(unfreeze)
+                menu.addSeparator()
+            }
+        } else {
+            val freeze = menuItem("edit.menu.freeze") { edits.freezeAt(row, col) }
+            freeze.isEnabled = editableNow() &&
+                (sheet.freezeRows != row || sheet.freezeCols != col)
+            menu.add(freeze)
+            menu.addSeparator()
+        }
+
         val undoItem = menuItem("toolbar.undo") { edits.undo() }
         undoItem.isEnabled = editableNow() && state.editSession?.canUndo == true
         val redoItem = menuItem("toolbar.redo") { edits.redo() }

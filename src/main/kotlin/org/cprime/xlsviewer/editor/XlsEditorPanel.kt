@@ -364,7 +364,12 @@ class XlsEditorPanel(
     }
 
     /** Rebuilds grid geometry after a line resize without touching selection/headerSelection/scroll. */
-    internal fun refreshAfterResize(session: EditSession) {
+    internal fun refreshAfterResize(session: EditSession) = refreshMetricsKeepingView(session)
+
+    /** Rebuilds grid geometry after a freeze-pane edit without touching selection/headerSelection/scroll. */
+    internal fun refreshAfterFreeze(session: EditSession) = refreshMetricsKeepingView(session)
+
+    private fun refreshMetricsKeepingView(session: EditSession) {
         state.document = session.document
         val index = chrome.grid.sheet?.index ?: return
         val sheet = session.document.sheets.firstOrNull { it.index == index } ?: return

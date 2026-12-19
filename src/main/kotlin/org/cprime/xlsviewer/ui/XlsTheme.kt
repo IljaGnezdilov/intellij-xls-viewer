@@ -41,6 +41,13 @@ class XlsTheme private constructor(
     val placeholderStripe: Color,
     val gapLine: Color,
     val activeCellOutline: Color,
+    /**
+     * Colour of the frozen-pane boundary line (a 2px line along the last frozen column and row,
+     * continued in the headers). With "use Excel colors" it is the neutral grey of a default cell
+     * border; otherwise it is [sheetBackground] blended 42% towards [defaultText] - between
+     * [gapLine] and [defaultBorder].
+     */
+    val freezeBoundary: Color,
 ) {
     fun textColor(style: CellStyleModel): Color {
         val explicit = style.font.color ?: return defaultText
@@ -136,6 +143,7 @@ class XlsTheme private constructor(
                 placeholderStripe = if (originalColors) Color(0xD8, 0xD8, 0xD8) else blend(sheetBackground, defaultText, 0.13),
                 gapLine = if (originalColors) Color(0x90, 0x90, 0x90) else blend(sheetBackground, defaultText, 0.38),
                 activeCellOutline = if (dark) Color.WHITE else Color.BLACK,
+                freezeBoundary = if (originalColors) Color(0x80, 0x80, 0x80) else blend(sheetBackground, defaultText, 0.42),
             )
         }
 

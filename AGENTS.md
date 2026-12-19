@@ -16,7 +16,8 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
 ## Non-negotiable constraints
 
 - **Editing is deliberately narrow**: cell values (text, number, date, boolean, error),
-  insert/delete rows and columns, row heights and column widths, copy/paste of cell values
+  freeze panes, insert/delete rows and columns, row heights and column widths,
+  copy/paste of cell values
   *and* cell formatting inside one workbook and between workbooks (also through the HTML
   clipboard of Excel, LibreOffice and Google Sheets), "clear formatting" / "clear contents"
   over a selection, and worksheet management (create, rename, delete). Formatting cannot be
@@ -48,6 +49,58 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
   (XSSF moves the whole `CTRow`), so `WorkbookWriter.rowLayout`/`restoreRowLayout` snapshot
   and restore them around the row shift; column widths already travel through
   `columnLayout`/`restoreColumnLayout`.
+- **Freezing panes is a non-structural view edit of the editor only.** It works
+  from the cell context menu ("Freeze" / "Unfreeze") while `editableNow()` is true,
+  i.e. in `XlsEditorPanel` alone: view-only workbooks keep "Freeze" disabled (and
+  "Unfreeze" at `A1` of a frozen sheet), while at `A1` of a sheet without a freeze
+  neither item is shown, and the diff and merge panels have no freeze command
+  (their menus do not come from `ContextMenus`). A click on a cell `(r, c)` freezes
+  the `r` rows above it and the `c` columns to its left, so the clicked cell is the
+  first unfrozen one (`EditController.freezeAt(row, col)`): `rows`/`cols` are the
+  click row and column, which is POI's `createFreezePane(colSplit = cols, rowSplit = rows)`.
+  A new freeze replaces the previous one; `(0, 0)` removes it, so cell `A1` offers "Unfreeze"
+  only while the sheet has a freeze and shows no item otherwise, and the cell that
+  already is the freeze boundary offers a disabled "Freeze". The model is updated
+  immediately (`SheetModel.withFreezePanes`) and one journal command -
+  `WorkbookEdit.SetFreezePanes(sheetIndex, rows, cols)` - is recorded as one
+  `AppliedEdit.Freeze` undo step: no render and no re-parse are needed, so undo/redo
+  go through `EditSession.applyFreezePanes`/`commitUndoFreeze`/`commitRedoFreeze`
+  (the undo is refused when the journal entry is not the last one) and the panel
+  refreshes with `XlsEditorPanel.refreshAfterFreeze`, which shares the
+  view-preserving `refreshMetricsKeepingView` with a line resize: it calls
+  `chrome.grid.updateSheetMetrics`, keeping the selection, header selection, active
+  cell and scroll (never `updateCellValues`/`updateSheet`).
+  Saving stays with `WorkbookWriter.setFreezePanes` alone: it calls the
+  two-argument `sheet.createFreezePane(edit.cols, edit.rows)`, because the
+  four-argument form keeps the old top-left unfrozen cell and would leave a
+  previous freeze or split position in place; `(0, 0)` drops the pane in both
+  containers (HSSF removes the `PaneRecord`, XSSF unsets the pane), and
+  `adjustFreezePaneForRows`/`adjustFreezePaneForColumns` keep shifting an existing
+  freeze around row and column edits. Freeze state is not merged into the diff or
+  the merge: `DiffSides` only maps the source freeze for display, `MergeSides`
+  builds every pane with `freezeRows = 0`/`freezeCols = 0`, and the merge journal
+  carries no freeze command (the result keeps the ours workbook's pane) - do not
+  add freeze items there.
+  The frozen band is outlined by a boundary line "as in Google Sheets": three
+  painters - `XlsGridComponent.paintFreezeBoundary` (called from `paintComponent`
+  between `paintPasses` and `paintResizeGuide`) and the horizontal segment of
+  `XlsRowHeader` (between `paintRows` and the separator) plus the vertical segment of
+  `XlsColumnHeader` (between `paintColumns` and the separator) - keep the line
+  unbroken through the cells and the headers; `XlsCorner` paints nothing. The colour
+  is the theme token `XlsTheme.freezeBoundary` (`blend(sheetBackground, defaultText,
+  0.42)`, `Color(0x80, 0x80, 0x80)` with "Excel colors"). The line is
+  `FREEZE_BOUNDARY_WIDTH = 2` screen pixels at every zoom level (never `JBUI.scale`d)
+  and covers the pixel columns/rows `[boundary-1, boundary]`, where `boundary` is
+  `visible + geometry.colX[min(freezeCols, colCount)]` /
+  `rowY[min(freezeRows, rowCount)]` (all three painters clamp the split to the sheet
+  extent, so a transient freeze equal to `rowCount`/`colCount` stays in range), clipped
+  to the visible rect; it sits above the cell content and selection tint (the selection frame
+  one pixel inside and the active-cell outline stay clear of it) and below the transient
+  resize guide, does not depend on `gridlinesVisible()`, and is omitted on an axis
+  with no frozen lines. The diff shows the boundary because `DiffSides.mapFreeze`
+  maps the source freeze; `MergeSides` keeps `freezeRows = 0`/`freezeCols = 0`, so
+  the merge panes never draw it. It is a plain indicator, not a drag handle - do not
+  add hit testing, events or a drag to it.
 - **Formatting crosses workbooks as a description, never as a style id.** A style id is an XF
   index of one workbook. Inside one workbook a paste reuses the record
   (`WorkbookEdit.SetCellFormat`), which keeps the parts the viewer does not model (patterns,
@@ -405,17 +458,19 @@ parse/   WorkbookParser      content sniffing: BIFF8 (HSSF) or OOXML (XSSF) -> i
          LineMetrics          row-height/column-width conversions between model px (100% zoom)
                               and POI units (twips 1/20 pt, 1/256 character), reading vs
                               editable clamps (1..409 pt, 8..1790 px), dialog units
-model/   XlsDocument, SheetModel (row heights/widths, defaultRowHeightPx/defaultColWidthPx),
+model/   XlsDocument, SheetModel (row heights/widths, freezeRows/freezeCols +
+         withFreezePanes, defaultRowHeightPx/defaultColWidthPx),
          CellModel, CellStyleModel, CellRange, HeaderSelection, SheetDiffMarks, SheetTab
          (tab color included)
 edit/    WorkbookEdit, CellValue, CellValueParser: typed journal commands (SetRowHeights/
-         SetColumnWidths included) and input parsing
+         SetColumnWidths, SetFreezePanes included) and input parsing
          EditSession           current model, journal, undo/redo, dirty state;
-                               applyRowHeights/applyColumnWidths as one LineSize undo step
+                               applyRowHeights/applyColumnWidths as one LineSize undo step,
+                               applyFreezePanes as one Freeze undo step
          WorkbookWriter        POI replay of the journal, row/column shifts (+ rowLayout/
                                columnLayout restore, HSSF only for row heights/hidden),
-                               row heights/column widths, sheet create/rename/delete,
-                               formula recalc
+                               row heights/column widths, freeze panes (setFreezePanes),
+                               sheet create/rename/delete, formula recalc
          SheetNames            Excel worksheet-name rules shared by the UI and the writer
          WorkbookFileWriter    guarded write of rendered bytes (probe, VFS rollback, 50 MiB
                                limit) + WorkbookWriteNotifier for the other open views
@@ -452,8 +507,10 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsTheme              IDE-theme colors, "Excel colors", diff colors, search colors
 editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorState
          XlsEditorPanel         thin coordinator: callback wiring, refresh/status/action updates,
-                                dispose order, delegating to the zone controllers below (the
-                                *ForTests hooks stay on the panel; external API is unchanged)
+                                dispose order, view-preserving refreshAfterResize/
+                                refreshAfterFreeze (updateSheetMetrics), delegating to the
+                                zone controllers below (the *ForTests hooks stay on the
+                                panel; external API is unchanged)
          XlsFileStatusProvider  modified file status for the tab and the project view (no writing)
          XlsSearchBar           query bar under the editor toolbar on XlsHeaderLayout: query
                                 field, scope and match-case toggles, text-sized counter, platform
@@ -495,7 +552,7 @@ editor/goto/    GotoCellParser      "go to cell" address parser and formatter: `
                                     binding on the whole editor, focus-loss close, reset/dispose
 editor/edit/    EditController      cell commit, clear contents/formatting, paste (clipboard/HTML),
                                     line resize/reset (resizeTargets/resizeLine/resetLine/
-                                    promptLineSize), undo/redo, structural render,
+                                    promptLineSize), freezeAt, undo/redo, structural render,
                                     discardChanges
 editor/sheets/  SheetController     sheet selection and tab/picker sync, add/rename/delete sheet,
                                     zoom, persist/capture/restore state, applyLoadedView;
@@ -508,7 +565,10 @@ editor/save/    SaveController      requestSave/saveBlocking, rewrite confirm, w
                                     external-change checks, writeBytes (origin = panel), write
                                     listener and file watcher, reload, applyPendingExternalWrite
 editor/menu/    ContextMenus        context menus for cells, rows, columns and sheet tabs (no
-                                    own state; the row-height/column-width items call
+                                    own state; the cell menu's Freeze/Unfreeze items call
+                                    EditController.freezeAt - "Unfreeze" only at A1 of a frozen
+                                    sheet, "Freeze" disabled on the current boundary; the
+                                    row-height/column-width items call
                                     EditController.promptLineSize/resetLine)
                 LineSizeDialog      "Row height…" / "Column width…" dialog: points for rows,
                                     characters for columns, inline validation, dot/comma/locale
@@ -693,7 +753,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 777 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 814 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
@@ -850,12 +910,36 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   one journal entry and one undo step, the resize hooks updating geometry and search, a
   pending cell edit committed first, resize and reset surviving save and reopen, undo after a
   structural insert in journal order, and a hidden line staying hidden after a reset.
+  Freeze tests: `EditSessionTest` covers `applyFreezePanes` (one journal command and
+  one undo step, replacing the previous freeze, a no-op with the current values,
+  out-of-range values and missing sheets, undo/redo, `(0, 0)` unfreezing, surviving
+  cell and row-height edits, and the refused undo when the journal entry is not
+  last); `WorkbookWriterTest` covers freezing rows and columns in both containers,
+  one axis only, replacing an existing freeze, unfreezing in both formats, replacing
+  a split pane, and replaying the command in journal order with inserts and
+  deletes; `XlsEditorPanelTest` covers the cell menu (freeze above and to the left,
+  disabled on the current freeze boundary, "Unfreeze" at `A1` only when frozen,
+  replacing, disabled when not editable), a freeze through the menu surviving save
+  and reopen, a freeze keeping the selection and geometry, a pending cell edit
+  committed before the freeze and a rejected commit refusing it, undo after a
+  structural insert in journal order, and a structural insert after undoing a
+  freeze keeping it removed. `FreezeBoundaryRenderTest` (JUnit 5, offscreen, 12
+  cases) checks the boundary line itself: the 2 px bands in the theme colour on both
+  axes, only the frozen axis drawing and no line without a freeze, the fixed 2 px
+  width at 150% zoom, the scrolled viewport with a non-zero horizontal offset keeping
+  the line pinned to the frozen band and aligned with the headers, the line above
+  selection tint with the outline surviving next to it, the transient resize guide
+  over the line, header continuity with an untouched `XlsCorner`, the boundary on both
+  frozen axes in a diff side through `DiffSides.mapFreeze`, and the Excel colors theme
+  pinning the boundary token to mid grey (0x808080).
 - After any rendering or diff-mark change, run `test` and inspect
-  `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `large`, `diff`, `diff-xlsx`,
+  `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `formatting-scrolled`,
+  `large`, `diff`, `diff-xlsx`,
   `diff-selection`, `diff-collapsed`, `diff-collapsed-gaps`, `diff-150`, `diff-empty-hidden`,
   `diff-empty-shown`, `diff-multi-selection`, `sheet-tabs`, `spare-tail`, `toolbar-states`,
   `merge`, `merge-resolved`, `merge-three-way`, `merge-marketplace`, `search-highlight`,
-  `paste-cross-workbook`, `multi-row-selection`, `multi-column-selection`, `select-all`). These are
+  `paste-cross-workbook`, `multi-row-selection`, `multi-column-selection`, `select-all`,
+  `freeze-boundary`). These are
   generated offscreen and are the fastest way to check visuals without launching the IDE.
   `merge-three-way` is the whole merge panel - the three sources above the result, placeholders and
   conflict tints included - while `merge` and `merge-resolved` render the result grid alone.
@@ -1100,6 +1184,13 @@ Only when explicitly asked to release:
     the container limit, not by the visible extent. `XlsGridComponent.spareTail` only drives the
     "+" header marker and the disabled insert/delete entries on the spare row/column; the diff
     and read-only workbooks leave it off;
+  - a freeze may target the spare row/column: `applyFreezePanes` accepts `0 until rowCount`/
+    `colCount`, the virtual line included. Clearing trailing-empty cells of the last real
+    rows/columns afterwards makes `EditSession.assign`/`padded()` shrink the extent, while
+    `SheetModel.resized` copies `freezeRows`/`freezeCols` unclamped, so the freeze can equal
+    the new `rowCount`/`colCount` and the whole sheet body paints as "frozen". Known
+    transient state: "Unfreeze", the next edit or a re-parse after saving (the parser clamps
+    the freeze to the file extent) clears it - do not change the code for it;
   - a multi-row/column header selection is edited only through the range-aware APIs:
     `EditController.clearSelectionContents`/`clearSelectionFormatting` pass the grid's
     `selectionRanges()` to `EditSession.applyClearValues`/`applyClearFormat` with a list of

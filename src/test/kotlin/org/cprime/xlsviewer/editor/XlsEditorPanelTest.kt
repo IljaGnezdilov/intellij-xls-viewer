@@ -10,10 +10,13 @@ import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.util.ui.JBUI
 import org.apache.poi.hssf.usermodel.HSSFWorkbook
+import org.apache.poi.ss.usermodel.Workbook
+import org.apache.poi.xssf.usermodel.XSSFWorkbook
 import org.cprime.xlsviewer.XlsViewerBundle
 import org.cprime.xlsviewer.XlsViewerSettings
 import org.cprime.xlsviewer.edit.ClipboardBlock
 import org.cprime.xlsviewer.edit.ClipboardCell
+import org.cprime.xlsviewer.edit.EditSession
 import org.cprime.xlsviewer.edit.TsvCodec
 import org.cprime.xlsviewer.edit.WorkbookEdit
 import org.cprime.xlsviewer.editor.goto.GotoCellParser
@@ -2460,6 +2463,364 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
             grid.lineResizeEdgeAt(Axis.COLUMNS, grid.geometry.colX[3]),
         )
         panel.dispose()
+    }
+
+    fun testCellMenuFreezesRowsAndColumnsAboveAndToTheLeft() {
+        val panel = loadPanel("menu-freeze.xls", plainWorkbook())
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val sheetIndex = session.document.sheets.first().index
+        grid.selectCell(2, 1)
+        val selectionBefore = grid.selection
+        val activeBefore = grid.activeRow to grid.activeCol
+
+        val freeze = menuItem(panel.menusForTests().cellMenu(2, 1), "edit.menu.freeze")
+        assertTrue(freeze.isEnabled)
+        freeze.doClick(0)
+
+        val sheet = session.document.sheets.first()
+        assertEquals(2, sheet.freezeRows)
+        assertEquals(1, sheet.freezeCols)
+        assertEquals("the grid must show the updated sheet", 2, grid.sheet!!.freezeRows)
+        assertEquals(1, grid.sheet!!.freezeCols)
+        assertEquals(
+            listOf<WorkbookEdit>(WorkbookEdit.SetFreezePanes(sheetIndex, 2, 1)),
+            session.journalSnapshot(),
+        )
+        assertTrue(panel.isModified)
+        assertEquals("freezing must keep the selection", selectionBefore, grid.selection)
+        assertEquals("freezing must keep the active cell", activeBefore, grid.activeRow to grid.activeCol)
+
+        panel.undoForTests()
+        val restored = session.document.sheets.first()
+        assertEquals(0, restored.freezeRows)
+        assertEquals(0, restored.freezeCols)
+        assertEquals(0, grid.sheet!!.freezeRows)
+        assertFalse(panel.isModified)
+
+        panel.redo()
+        val redone = session.document.sheets.first()
+        assertEquals(2, redone.freezeRows)
+        assertEquals(1, redone.freezeCols)
+        assertEquals(2, grid.sheet!!.freezeRows)
+        panel.dispose()
+    }
+
+    fun testCellMenuFreezeIsDisabledOnTheCurrentFreezeBoundary() {
+        val panel = loadFormattingPanel("menu-freeze-boundary.xls")
+        val sheet = panel.gridForTests().sheet!!
+        assertEquals(2, sheet.freezeRows)
+        assertEquals(1, sheet.freezeCols)
+
+        val boundaryFreeze = menuItem(panel.menusForTests().cellMenu(2, 1), "edit.menu.freeze")
+        assertFalse("the current freeze position must not be offered as a change", boundaryFreeze.isEnabled)
+        assertTrue(menuItem(panel.menusForTests().cellMenu(1, 3), "edit.menu.freeze").isEnabled)
+
+        val a1 = panel.menusForTests().cellMenu(0, 0)
+        assertTrue(menuItem(a1, "edit.menu.unfreeze").isEnabled)
+        assertFalse(hasMenuItem(a1, "edit.menu.freeze"))
+        panel.dispose()
+    }
+
+    fun testCellMenuUnfreezeIsOfferedAtA1OnlyWhenFrozenAndRemovesTheFreeze() {
+        val panel = loadFormattingPanel("menu-unfreeze.xls")
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+
+        val unfreeze = menuItem(panel.menusForTests().cellMenu(0, 0), "edit.menu.unfreeze")
+        assertTrue(unfreeze.isEnabled)
+        assertFalse(hasMenuItem(panel.menusForTests().cellMenu(0, 0), "edit.menu.freeze"))
+        unfreeze.doClick(0)
+
+        val after = session.document.sheets.first()
+        assertEquals(0, after.freezeRows)
+        assertEquals(0, after.freezeCols)
+        assertEquals(0, grid.sheet!!.freezeRows)
+        assertTrue(panel.isModified)
+
+        val a1Unfrozen = panel.menusForTests().cellMenu(0, 0)
+        assertFalse(hasMenuItem(a1Unfrozen, "edit.menu.unfreeze"))
+        assertFalse(hasMenuItem(a1Unfrozen, "edit.menu.freeze"))
+        panel.dispose()
+
+        val plain = loadPanel("menu-a1-unfrozen.xls", plainWorkbook())
+        val plainMenu = plain.menusForTests().cellMenu(0, 0)
+        assertFalse(hasMenuItem(plainMenu, "edit.menu.unfreeze"))
+        assertFalse(hasMenuItem(plainMenu, "edit.menu.freeze"))
+        plain.dispose()
+    }
+
+    fun testCellMenuFreezeReplacesAnExistingFreeze() {
+        val panel = loadFormattingPanel("menu-freeze-replace.xls")
+        val session = panel.currentSessionForTests()!!
+        assertEquals(2, session.document.sheets.first().freezeRows)
+        assertEquals(1, session.document.sheets.first().freezeCols)
+
+        val freeze = menuItem(panel.menusForTests().cellMenu(1, 3), "edit.menu.freeze")
+        assertTrue(freeze.isEnabled)
+        freeze.doClick(0)
+
+        val sheet = session.document.sheets.first()
+        assertEquals(1, sheet.freezeRows)
+        assertEquals(3, sheet.freezeCols)
+        panel.dispose()
+    }
+
+    fun testCellMenuFreezeIsDisabledWhenNotEditable() {
+        val plain = loadReadOnlyPanel("menu-freeze-readonly-plain.xls", plainWorkbook())
+        val plainFreeze = menuItem(plain.menusForTests().cellMenu(2, 1), "edit.menu.freeze")
+        assertFalse(plainFreeze.isEnabled)
+        val plainA1 = plain.menusForTests().cellMenu(0, 0)
+        assertFalse(hasMenuItem(plainA1, "edit.menu.unfreeze"))
+        assertFalse(hasMenuItem(plainA1, "edit.menu.freeze"))
+        plain.dispose()
+
+        val frozen = loadReadOnlyPanel("menu-freeze-readonly-frozen.xls", createFormattingSample())
+        val unfreeze = menuItem(frozen.menusForTests().cellMenu(0, 0), "edit.menu.unfreeze")
+        assertFalse(unfreeze.isEnabled)
+        frozen.dispose()
+    }
+
+    fun testFreezeThroughTheMenuIsSavedAndReadBack() {
+        val fixtures = listOf(
+            "menu-freeze-save.xls" to plainWorkbook(),
+            "menu-freeze-save.xlsx" to plainWorkbook(xlsx = true),
+        )
+        for ((name, bytes) in fixtures) {
+            val panel = loadPanel(name, bytes)
+            XlsViewerSettings.getInstance().state.warnedAboutRewrite = true
+
+            val freeze = menuItem(panel.menusForTests().cellMenu(2, 1), "edit.menu.freeze")
+            assertTrue(freeze.isEnabled)
+            freeze.doClick(0)
+            assertTrue(panel.isModified)
+            assertTrue(panel.saveBlocking())
+
+            val saved = WorkbookParser.open(panel.fileForTests().contentsToByteArray(), Locale.US).sheets.first()
+            assertEquals("saved freeze rows of $name", 2, saved.freezeRows)
+            assertEquals("saved freeze cols of $name", 1, saved.freezeCols)
+            panel.dispose()
+        }
+    }
+
+    fun testFreezeKeepsSelectionAndGeometry() {
+        val panel = loadPanel("menu-freeze-selection.xls", plainWorkbook())
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        grid.selectRowForMenu(2)
+        val headerBefore = grid.headerSelection
+        val selectionBefore = grid.selection
+        val rowCountBefore = grid.geometry.rowCount
+        val colCountBefore = grid.geometry.colCount
+        val rowYBefore = grid.geometry.rowY.toList()
+        val colXBefore = grid.geometry.colX.toList()
+
+        val freeze = menuItem(panel.menusForTests().cellMenu(2, 1), "edit.menu.freeze")
+        assertTrue(freeze.isEnabled)
+        freeze.doClick(0)
+
+        val sheet = session.document.sheets.first()
+        assertEquals(2, sheet.freezeRows)
+        assertEquals(1, sheet.freezeCols)
+        assertEquals("freezing must keep the header selection", headerBefore, grid.headerSelection)
+        assertEquals(selectionBefore, grid.selection)
+        assertEquals(rowCountBefore, grid.geometry.rowCount)
+        assertEquals(colCountBefore, grid.geometry.colCount)
+        assertEquals(rowYBefore, grid.geometry.rowY.toList())
+        assertEquals(colXBefore, grid.geometry.colX.toList())
+        panel.dispose()
+    }
+
+    fun testFreezeCommitsAPendingCellEditBeforeApplyingTheFreeze() {
+        val panel = loadPanel("menu-freeze-pending-edit.xls", plainWorkbook())
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val sheetIndex = session.document.sheets.first().index
+        grid.beginEdit(2, 0, initialText = "pending value")
+        assertTrue("the cell editor must be open", grid.isEditing)
+
+        val freeze = menuItem(panel.menusForTests().cellMenu(2, 1), "edit.menu.freeze")
+        assertTrue(freeze.isEnabled)
+        freeze.doClick(0)
+
+        assertFalse("the freeze must close the cell editor", grid.isEditing)
+        val sheet = session.document.sheets.first()
+        assertEquals("pending value", sheet.cell(2, 0)?.text)
+        assertEquals(2, sheet.freezeRows)
+        assertEquals(1, sheet.freezeCols)
+        assertEquals("the grid must show the updated sheet", 2, grid.sheet!!.freezeRows)
+        assertEquals(1, grid.sheet!!.freezeCols)
+        val journal = session.journalSnapshot()
+        assertEquals(2, journal.size)
+        assertTrue("the cell value must be committed first", journal[0] is WorkbookEdit.SetCell)
+        assertEquals(WorkbookEdit.SetFreezePanes(sheetIndex, 2, 1), journal[1])
+        panel.dispose()
+    }
+
+    fun testFreezeIsNotAppliedWhenThePendingCellEditIsRejected() {
+        val panel = loadPanel("menu-freeze-rejected-edit.xls", plainWorkbook())
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        grid.onCellEditCommitted = { _, _, _ -> false }
+        grid.beginEdit(2, 0, initialText = "=1+1")
+        assertTrue("the cell editor must be open", grid.isEditing)
+
+        val freeze = menuItem(panel.menusForTests().cellMenu(2, 1), "edit.menu.freeze")
+        assertTrue(freeze.isEnabled)
+        freeze.doClick(0)
+
+        assertTrue("a rejected commit must keep the cell editor open", grid.isEditing)
+        assertTrue("the journal must stay empty", session.journalSnapshot().isEmpty())
+        val sheet = session.document.sheets.first()
+        assertEquals(0, sheet.freezeRows)
+        assertEquals(0, sheet.freezeCols)
+        assertEquals(0, grid.sheet!!.freezeRows)
+        assertEquals(0, grid.sheet!!.freezeCols)
+        assertFalse(panel.isModified)
+        panel.dispose()
+    }
+
+    fun testUndoAfterAStructuralInsertRestoresTheFreezeInOrder() {
+        val panel = loadPanel("freeze-structural-undo.xls", plainWorkbook())
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val sheetIndex = session.document.sheets.first().index
+        grid.selectCell(2, 1)
+
+        val freeze = menuItem(panel.menusForTests().cellMenu(2, 1), "edit.menu.freeze")
+        assertTrue(freeze.isEnabled)
+        freeze.doClick(0)
+        val freezeEdit = WorkbookEdit.SetFreezePanes(sheetIndex, 2, 1)
+        assertEquals(listOf<WorkbookEdit>(freezeEdit), session.journalSnapshot())
+        val freezeEntry = (session.planUndo() as EditSession.UndoPlan.Freeze).entry
+
+        val insert = menuItem(panel.menusForTests().rowMenu(2), "edit.menu.insertRowAbove")
+        assertTrue(insert.isEnabled)
+        insert.doClick(0)
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the row was not inserted" },
+            { session.journalSnapshot().any { it is WorkbookEdit.InsertRows } },
+            30,
+            null,
+        )
+        val insertEdit = WorkbookEdit.InsertRows(sheetIndex, 2, 1)
+        assertEquals(listOf<WorkbookEdit>(freezeEdit, insertEdit), session.journalSnapshot())
+        val afterInsert = session.document.sheets.first()
+        assertEquals("the freeze must survive the structural insert", 2, afterInsert.freezeRows)
+        assertEquals(1, afterInsert.freezeCols)
+        assertEquals(2, grid.sheet!!.freezeRows)
+        assertFalse(
+            "the freeze undo must be refused while the structural edit is last",
+            session.commitUndoFreeze(freezeEntry),
+        )
+        assertEquals(listOf<WorkbookEdit>(freezeEdit, insertEdit), session.journalSnapshot())
+
+        panel.undoForTests()
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the insert undo did not finish" },
+            { session.journalSnapshot().size == 1 },
+            30,
+            null,
+        )
+        assertEquals(listOf<WorkbookEdit>(freezeEdit), session.journalSnapshot())
+        val afterUndoInsert = session.document.sheets.first()
+        assertEquals("the freeze is restored with the row extent", 2, afterUndoInsert.freezeRows)
+        assertEquals(1, afterUndoInsert.freezeCols)
+        assertEquals(2, grid.sheet!!.freezeRows)
+        assertEquals(1, grid.sheet!!.freezeCols)
+        assertTrue(panel.isModified)
+
+        panel.undoForTests()
+        assertTrue("the whole journal must be undone", session.journalSnapshot().isEmpty())
+        val restored = session.document.sheets.first()
+        assertEquals(0, restored.freezeRows)
+        assertEquals(0, restored.freezeCols)
+        assertEquals(0, grid.sheet!!.freezeRows)
+        assertEquals(0, grid.sheet!!.freezeCols)
+        assertFalse(panel.isModified)
+        panel.dispose()
+    }
+
+    fun testStructuralInsertAfterUndoingAFreezeKeepsTheFreezeRemoved() {
+        val panel = loadPanel("freeze-undo-structural.xls", plainWorkbook())
+        val grid = panel.gridForTests()
+        val session = panel.currentSessionForTests()!!
+        val sheetIndex = session.document.sheets.first().index
+        grid.selectCell(2, 1)
+
+        val freeze = menuItem(panel.menusForTests().cellMenu(2, 1), "edit.menu.freeze")
+        assertTrue(freeze.isEnabled)
+        freeze.doClick(0)
+        assertEquals(2, session.document.sheets.first().freezeRows)
+
+        panel.undoForTests()
+        assertTrue(session.journalSnapshot().isEmpty())
+        assertEquals(0, session.document.sheets.first().freezeRows)
+        assertEquals(0, grid.sheet!!.freezeRows)
+        assertFalse(panel.isModified)
+
+        val insert = menuItem(panel.menusForTests().rowMenu(2), "edit.menu.insertRowAbove")
+        assertTrue(insert.isEnabled)
+        insert.doClick(0)
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the row was not inserted" },
+            { session.journalSnapshot().any { it is WorkbookEdit.InsertRows } },
+            30,
+            null,
+        )
+        assertEquals(
+            listOf<WorkbookEdit>(WorkbookEdit.InsertRows(sheetIndex, 2, 1)),
+            session.journalSnapshot(),
+        )
+        val afterInsert = session.document.sheets.first()
+        assertEquals("the undone freeze must not come back", 0, afterInsert.freezeRows)
+        assertEquals(0, afterInsert.freezeCols)
+        assertEquals(0, grid.sheet!!.freezeRows)
+        assertEquals(0, grid.sheet!!.freezeCols)
+
+        panel.undoForTests()
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the insert undo did not finish" },
+            { session.journalSnapshot().isEmpty() },
+            30,
+            null,
+        )
+        assertEquals(0, session.document.sheets.first().freezeRows)
+        assertEquals(0, grid.sheet!!.freezeRows)
+        assertFalse(panel.isModified)
+        panel.dispose()
+    }
+
+    private fun plainWorkbook(xlsx: Boolean = false): ByteArray {
+        val workbook: Workbook = if (xlsx) XSSFWorkbook() else HSSFWorkbook()
+        try {
+            val sheet = workbook.createSheet("Data")
+            for (row in 0 until 5) {
+                val sheetRow = sheet.createRow(row)
+                for (col in 0 until 4) sheetRow.createCell(col).setCellValue("r${row}c$col")
+            }
+            val buffer = ByteArrayOutputStream()
+            workbook.write(buffer)
+            return buffer.toByteArray()
+        } finally {
+            workbook.close()
+        }
+    }
+
+    private fun loadReadOnlyPanel(name: String, bytes: ByteArray): XlsEditorPanel {
+        val file = myFixture.tempDirFixture.createFile(name)
+        ApplicationManager.getApplication().runWriteAction {
+            file.setBinaryContent(bytes)
+            file.isWritable = false
+        }
+        val panel = XlsEditorPanel(project, file)
+        PlatformTestUtil.waitWithEventsDispatching(
+            { "the workbook was not loaded" },
+            { panel.currentSessionForTests() != null },
+            10,
+            null,
+        )
+        return panel
     }
 
     private fun menuItem(menu: JPopupMenu, key: String): JMenuItem {

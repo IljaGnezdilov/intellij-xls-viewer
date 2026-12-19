@@ -198,6 +198,20 @@ Writable workbooks open with editing enabled:
   position it could target. "Delete rows" is offered only when rows are part of the
   selection and "Delete columns" only when columns are (a column-only header
   selection disables "Delete rows", and vice versa);
+- right-click a cell and choose "Freeze" to freeze the rows above it and the
+  columns to its left: the clicked cell becomes the first unfrozen one, and
+  freezing another cell replaces the previous freeze. On cell `A1` the menu
+  offers "Unfreeze" while the sheet has a freeze (it removes it); on the cell
+  that already is the freeze boundary "Freeze" is shown but disabled. The freeze
+  is saved with the workbook and undone/redone like any other edit. View-only
+  workbooks (read-only files, files larger than 50 MiB, workbooks truncated by
+  the cell budget) keep "Freeze" disabled (and "Unfreeze" at `A1` of a frozen
+  sheet); at `A1` of a sheet without a freeze neither item is shown. The diff
+  and merge views do not offer it (the diff panes still draw the boundary of their
+  side's own freeze; the merge panes have no freeze). The frozen band is separated
+  from the scrolling area by a thicker line along its right and bottom edge,
+  continued across the row and column headers; the line is an indicator, not a
+  drag handle;
 - drag the right edge of a column header or the bottom edge of a row header to
   resize it. The pointer turns into a resize cursor within 3 px of the border,
   and a guide line follows it in the grid and in the header while you drag; the
@@ -427,9 +441,9 @@ incoming file.
   not claimed by the editor, the diff or the merge tool;
 - editing covers cell values, copy/paste (values, values only or formatting only,
   inside one workbook and between workbooks), row/column insertion/deletion,
-  row-height and column-width changes, and worksheet creation, renaming and
-  deletion. Cell and sheet formatting cannot be changed (no font/fill/border
-  editors) and formulas cannot be entered.
+  row-height and column-width changes, freeze panes, and worksheet creation,
+  renaming and deletion. Cell and sheet formatting cannot be changed (no
+  font/fill/border editors) and formulas cannot be entered.
   Copy/paste does not copy merged ranges, row heights or column widths;
 - formatting that goes through the HTML clipboard of Excel, LibreOffice or Google
   Sheets is limited to what those applications understand: a solid fill, four

@@ -4,6 +4,7 @@ import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.apache.poi.ss.usermodel.CellType
 import org.apache.poi.ss.usermodel.FillPatternType
 import org.apache.poi.ss.usermodel.IndexedColors
+import org.apache.poi.ss.usermodel.PaneType
 import org.apache.poi.ss.usermodel.Workbook
 import org.apache.poi.ss.util.CellRangeAddress
 import org.apache.poi.xssf.usermodel.XSSFWorkbook
@@ -577,6 +578,156 @@ class WorkbookWriterTest {
             val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
             assertEquals(2, sheet.freezeRows)
             assertEquals(2, sheet.freezeCols)
+        }
+    }
+
+    @Test
+    fun `freezes rows and columns in both formats`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                sheet.createRow(0).createCell(0).setCellValue("value")
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetFreezePanes(0, 2, 1)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals(2, sheet.freezeRows)
+            assertEquals(1, sheet.freezeCols)
+
+            openPoi(format, rendered).use { workbook ->
+                val pane = workbook.getSheetAt(0).paneInformation
+                assertNotNull(pane, "the pane must be written in $format")
+                assertTrue(pane.isFreezePane, "a freeze pane must be written in $format")
+                assertEquals(2, pane.horizontalSplitPosition)
+                assertEquals(1, pane.verticalSplitPosition)
+            }
+        }
+    }
+
+    @Test
+    fun `freezing one axis only`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                sheet.createRow(0).createCell(0).setCellValue("value")
+            }
+            val rowsOnly = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetFreezePanes(0, 2, 0)),
+                Locale.US,
+            )
+            val rowsSheet = WorkbookParser.open(rowsOnly, Locale.US).sheets.single()
+            assertEquals(2, rowsSheet.freezeRows, "only rows are frozen in $format")
+            assertEquals(0, rowsSheet.freezeCols, "no column may be frozen in $format")
+
+            val colsOnly = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetFreezePanes(0, 0, 1)),
+                Locale.US,
+            )
+            val colsSheet = WorkbookParser.open(colsOnly, Locale.US).sheets.single()
+            assertEquals(0, colsSheet.freezeRows, "no row may be frozen in $format")
+            assertEquals(1, colsSheet.freezeCols, "only columns are frozen in $format")
+        }
+    }
+
+    @Test
+    fun `replaces an existing freeze pane`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                sheet.createRow(0).createCell(0).setCellValue("value")
+                sheet.createFreezePane(1, 3)
+            }
+            val sourceSheet = WorkbookParser.open(source, Locale.US).sheets.single()
+            assertEquals(3, sourceSheet.freezeRows, "source freeze rows")
+            assertEquals(1, sourceSheet.freezeCols, "source freeze cols")
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetFreezePanes(0, 2, 0)),
+                Locale.US,
+            )
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals(2, sheet.freezeRows)
+            assertEquals(0, sheet.freezeCols, "the previous column freeze must be replaced, not kept")
+        }
+    }
+
+    @Test
+    fun `unfreezing removes the pane in both formats`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                sheet.createRow(0).createCell(0).setCellValue("value")
+                sheet.createFreezePane(1, 2)
+            }
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetFreezePanes(0, 0, 0)),
+                Locale.US,
+            )
+            openPoi(format, rendered).use { workbook ->
+                assertNull(
+                    workbook.getSheetAt(0).paneInformation,
+                    "the pane record must be removed in $format",
+                )
+            }
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals(0, sheet.freezeRows)
+            assertEquals(0, sheet.freezeCols)
+        }
+    }
+
+    @Test
+    fun `replaces a split pane with a freeze pane`() {
+        for (format in Format.values()) {
+            val source = write(format) { _, sheet ->
+                sheet.createRow(0).createCell(0).setCellValue("value")
+                sheet.createSplitPane(2000, 2000, 1, 1, PaneType.LOWER_RIGHT)
+            }
+            val sourcePane = openPoi(format, source).use { it.getSheetAt(0).paneInformation }
+            assertNotNull(sourcePane, "the split pane must be written in $format")
+            assertFalse(sourcePane.isFreezePane, "the source pane must be a split, not a freeze, in $format")
+
+            val rendered = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetFreezePanes(0, 2, 1)),
+                Locale.US,
+            )
+            openPoi(format, rendered).use { workbook ->
+                val pane = workbook.getSheetAt(0).paneInformation
+                assertNotNull(pane, "the pane must exist in $format")
+                assertTrue(pane.isFreezePane, "a split pane must be replaced by a freeze pane in $format")
+                assertEquals(2, pane.horizontalSplitPosition)
+                assertEquals(1, pane.verticalSplitPosition)
+            }
+            val sheet = WorkbookParser.open(rendered, Locale.US).sheets.single()
+            assertEquals(2, sheet.freezeRows)
+            assertEquals(1, sheet.freezeCols)
+        }
+    }
+
+    @Test
+    fun `freeze command replays in journal order with inserts and deletes`() {
+        for (format in Format.values()) {
+            val source = buildRowFixture(format)
+            val afterInsert = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetFreezePanes(0, 2, 1), WorkbookEdit.InsertRows(0, 0, 1)),
+                Locale.US,
+            )
+            val inserted = WorkbookParser.open(afterInsert, Locale.US).sheets.single()
+            assertEquals(3, inserted.freezeRows, "inserting a row before the freeze shifts it down in $format")
+            assertEquals(1, inserted.freezeCols)
+
+            val afterDelete = WorkbookWriter.render(
+                source,
+                listOf(WorkbookEdit.SetFreezePanes(0, 2, 1), WorkbookEdit.DeleteRows(0, 0, 1)),
+                Locale.US,
+            )
+            val deleted = WorkbookParser.open(afterDelete, Locale.US).sheets.single()
+            assertEquals(1, deleted.freezeRows, "deleting a row before the freeze shifts it up in $format")
+            assertEquals(1, deleted.freezeCols)
         }
     }
 

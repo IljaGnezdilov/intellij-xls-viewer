@@ -567,6 +567,25 @@ class EditSession(
     private fun SheetModel.withLineSizes(axis: HeaderSelection.Axis, sizes: Map<Int, Float>): SheetModel =
         if (axis == HeaderSelection.Axis.ROWS) withRowHeights(sizes) else withColumnWidths(sizes)
 
+    /**
+     * Freezes the top [rows] rows and the left [cols] columns of the sheet, replacing any
+     * existing freeze; `(0, 0)` removes it. Returns false when the sheet does not exist, the
+     * indexes are outside the sheet, or the freeze already is that position - nothing is
+     * recorded in the journal then.
+     */
+    fun applyFreezePanes(sheetIndex: Int, rows: Int, cols: Int): Boolean {
+        val sheet = sheetAt(sheetIndex) ?: return false
+        if (rows !in 0 until sheet.rowCount || cols !in 0 until sheet.colCount) return false
+        val updated = sheet.withFreezePanes(rows, cols)
+        if (updated === sheet) return false
+        assign(document.replaceSheet(sheetIndex, updated))
+        val edit = WorkbookEdit.SetFreezePanes(sheetIndex, rows, cols)
+        journal += edit
+        undoStack += AppliedEdit.Freeze(sheetIndex, edit, sheet.freezeRows, sheet.freezeCols)
+        redoStack.clear()
+        return true
+    }
+
     /** Ranges sorted so the journal edits built from them are in ascending coordinate order. */
     private fun sortedRanges(ranges: List<CellRange>): List<CellRange> =
         ranges.sortedWith(
@@ -593,6 +612,7 @@ class EditSession(
             is AppliedEdit.Structural -> UndoPlan.Render(entry, journal.dropLast(entry.edits.size))
             is AppliedEdit.Block -> UndoPlan.Block(entry)
             is AppliedEdit.LineSize -> UndoPlan.LineSize(entry)
+            is AppliedEdit.Freeze -> UndoPlan.Freeze(entry)
         }
     }
 
@@ -603,6 +623,7 @@ class EditSession(
             is AppliedEdit.Structural -> RedoPlan.Render(entry, journal + entry.edits)
             is AppliedEdit.Block -> RedoPlan.Block(entry)
             is AppliedEdit.LineSize -> RedoPlan.LineSize(entry)
+            is AppliedEdit.Freeze -> RedoPlan.Freeze(entry)
         }
     }
 
@@ -684,6 +705,31 @@ class EditSession(
         redoStack.removeLast()
         val after = entry.changes.associate { it.index to it.after }
         assign(document.replaceSheet(entry.sheetIndex, sheet.withLineSizes(entry.axis, after)))
+        return true
+    }
+
+    /**
+     * Undoes one freeze edit by restoring the [AppliedEdit.Freeze.beforeRows] and
+     * [AppliedEdit.Freeze.beforeCols] freeze in the model. The journal command has to be the
+     * last journal entry, otherwise the undo is refused without touching anything.
+     */
+    fun commitUndoFreeze(entry: AppliedEdit.Freeze): Boolean {
+        val sheet = sheetAt(entry.sheetIndex) ?: return false
+        if (journal.lastOrNull() != entry.edit) return false
+        journal.removeLast()
+        undoStack.removeLast()
+        redoStack += entry
+        assign(document.replaceSheet(entry.sheetIndex, sheet.withFreezePanes(entry.beforeRows, entry.beforeCols)))
+        return true
+    }
+
+    /** Redoes one freeze edit: re-applies the [WorkbookEdit.SetFreezePanes] position and the command. */
+    fun commitRedoFreeze(entry: AppliedEdit.Freeze): Boolean {
+        val sheet = sheetAt(entry.sheetIndex) ?: return false
+        journal += entry.edit
+        undoStack += entry
+        redoStack.removeLast()
+        assign(document.replaceSheet(entry.sheetIndex, sheet.withFreezePanes(entry.edit.rows, entry.edit.cols)))
         return true
     }
 
@@ -953,7 +999,8 @@ class EditSession(
             is WorkbookEdit.DeleteColumns -> sheet != null && edit.count > 0 && edit.col in 0..<maxCols
             is WorkbookEdit.SetCellFormat, is WorkbookEdit.SetCellStyle,
             is WorkbookEdit.ClearFormat, is WorkbookEdit.ClearValues,
-            is WorkbookEdit.SetRowHeights, is WorkbookEdit.SetColumnWidths -> false
+            is WorkbookEdit.SetRowHeights, is WorkbookEdit.SetColumnWidths,
+            is WorkbookEdit.SetFreezePanes -> false
             is WorkbookEdit.SetNumber -> false
             is WorkbookEdit.InsertSheet -> edit.sheetIndex in 0..document.sheets.size &&
                 SheetNames.problem(edit.name, document.sheets.map { it.name }) == null
@@ -1022,6 +1069,14 @@ class EditSession(
             val edit: WorkbookEdit,
             val changes: List<LineChange>,
         ) : AppliedEdit
+
+        /** One freeze-pane edit as a single undo step, with the freeze position before it. */
+        data class Freeze(
+            val sheetIndex: Int,
+            val edit: WorkbookEdit.SetFreezePanes,
+            val beforeRows: Int,
+            val beforeCols: Int,
+        ) : AppliedEdit
     }
 
     sealed interface Plan {
@@ -1049,6 +1104,9 @@ class EditSession(
 
         /** Undoes a row/column size edit in the model; no render is needed. */
         data class LineSize(val entry: AppliedEdit.LineSize) : UndoPlan
+
+        /** Undoes a freeze-pane edit in the model; no render is needed. */
+        data class Freeze(val entry: AppliedEdit.Freeze) : UndoPlan
     }
 
     sealed interface RedoPlan {
@@ -1063,6 +1121,9 @@ class EditSession(
 
         /** Redoes a row/column size edit in the model; no render is needed. */
         data class LineSize(val entry: AppliedEdit.LineSize) : RedoPlan
+
+        /** Redoes a freeze-pane edit in the model; no render is needed. */
+        data class Freeze(val entry: AppliedEdit.Freeze) : RedoPlan
     }
 }
 

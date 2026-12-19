@@ -1339,6 +1339,195 @@ class EditSessionTest {
         )
     }
 
+    @Test
+    fun `freeze panes are applied to the model and recorded as one journal command`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+
+        assertTrue(session.applyFreezePanes(0, 1, 1))
+
+        val sheet = session.document.sheets.single()
+        assertEquals(1, sheet.freezeRows)
+        assertEquals(1, sheet.freezeCols)
+        assertEquals(
+            listOf<WorkbookEdit>(WorkbookEdit.SetFreezePanes(0, 1, 1)),
+            session.journalSnapshot(),
+        )
+        assertTrue(session.isModified)
+        assertTrue(session.canUndo)
+    }
+
+    @Test
+    fun `freeze panes replace the previous freeze`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+
+        assertTrue(session.applyFreezePanes(0, 1, 1))
+        assertTrue(session.applyFreezePanes(0, 0, 1))
+
+        val sheet = session.document.sheets.single()
+        assertEquals(0, sheet.freezeRows, "the previous row freeze must be replaced, not merged")
+        assertEquals(1, sheet.freezeCols)
+        assertEquals(
+            listOf(
+                WorkbookEdit.SetFreezePanes(0, 1, 1),
+                WorkbookEdit.SetFreezePanes(0, 0, 1),
+            ),
+            session.journalSnapshot(),
+        )
+    }
+
+    @Test
+    fun `freeze panes with the current values are a no-op`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        assertTrue(session.applyFreezePanes(0, 1, 1))
+        val journal = session.journalSnapshot()
+
+        assertFalse(session.applyFreezePanes(0, 1, 1), "the sheet already has that freeze")
+        assertEquals(journal, session.journalSnapshot())
+        assertTrue(session.canUndo)
+        assertTrue(session.isModified)
+
+        val undo = session.planUndo() as EditSession.UndoPlan.Freeze
+        assertTrue(session.commitUndoFreeze(undo.entry))
+        assertTrue(session.canRedo)
+        assertFalse(session.applyFreezePanes(0, 0, 0), "the sheet is already unfrozen")
+        assertTrue(session.canRedo, "a no-op must not clear the redo stack")
+        assertTrue(session.journalSnapshot().isEmpty())
+        assertFalse(session.isModified)
+    }
+
+    @Test
+    fun `freeze panes reject out-of-range values and missing sheets`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        val sheet = session.document.sheets.single()
+
+        assertFalse(session.applyFreezePanes(0, sheet.rowCount, 0))
+        assertFalse(session.applyFreezePanes(0, 0, sheet.colCount))
+        assertFalse(session.applyFreezePanes(0, -1, 0))
+        assertFalse(session.applyFreezePanes(0, 0, -1))
+        assertFalse(session.applyFreezePanes(1, 1, 1), "there is no such sheet")
+        assertTrue(session.journalSnapshot().isEmpty())
+        assertFalse(session.isModified)
+        assertFalse(session.canUndo)
+        assertEquals(0, session.document.sheets.single().freezeRows)
+        assertEquals(0, session.document.sheets.single().freezeCols)
+    }
+
+    @Test
+    fun `undo and redo of a freeze edit`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        assertTrue(session.applyFreezePanes(0, 1, 1))
+
+        val undo = session.planUndo() as EditSession.UndoPlan.Freeze
+        assertEquals(0, undo.entry.sheetIndex)
+        assertEquals(0, undo.entry.beforeRows)
+        assertEquals(0, undo.entry.beforeCols)
+        assertTrue(session.commitUndoFreeze(undo.entry))
+        val restored = session.document.sheets.single()
+        assertEquals(0, restored.freezeRows)
+        assertEquals(0, restored.freezeCols)
+        assertTrue(session.journalSnapshot().isEmpty())
+        assertFalse(session.isModified)
+        assertTrue(session.canRedo)
+
+        val redo = session.planRedo() as EditSession.RedoPlan.Freeze
+        assertTrue(session.commitRedoFreeze(redo.entry))
+        val redone = session.document.sheets.single()
+        assertEquals(1, redone.freezeRows)
+        assertEquals(1, redone.freezeCols)
+        assertEquals(
+            listOf<WorkbookEdit>(WorkbookEdit.SetFreezePanes(0, 1, 1)),
+            session.journalSnapshot(),
+        )
+        assertTrue(session.isModified)
+        assertTrue(session.canUndo)
+        assertFalse(session.canRedo)
+
+        val secondUndo = session.planUndo() as EditSession.UndoPlan.Freeze
+        assertTrue(session.commitUndoFreeze(secondUndo.entry))
+        assertTrue(session.canRedo)
+        assertTrue(session.applyFreezePanes(0, 1, 1))
+        assertFalse(session.canRedo, "a new edit clears the redo stack")
+    }
+
+    @Test
+    fun `freeze survives cell and row height edits`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        assertTrue(session.applyFreezePanes(0, 1, 1))
+
+        assertTrue(session.applyCell(0, 0, 0, CellValue.Text("changed")) != null)
+        assertTrue(session.applyRowHeights(0, listOf(1), 30f))
+
+        val sheet = session.document.sheets.single()
+        assertEquals("changed", sheet.cell(0, 0)!!.text)
+        assertEquals(1, sheet.freezeRows)
+        assertEquals(1, sheet.freezeCols)
+    }
+
+    @Test
+    fun `unfreezing records (0,0)`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        assertTrue(session.applyFreezePanes(0, 1, 1))
+
+        assertTrue(session.applyFreezePanes(0, 0, 0))
+
+        val unfrozen = session.document.sheets.single()
+        assertEquals(0, unfrozen.freezeRows)
+        assertEquals(0, unfrozen.freezeCols)
+        assertEquals(
+            listOf(
+                WorkbookEdit.SetFreezePanes(0, 1, 1),
+                WorkbookEdit.SetFreezePanes(0, 0, 0),
+            ),
+            session.journalSnapshot(),
+        )
+
+        val undo = session.planUndo() as EditSession.UndoPlan.Freeze
+        assertEquals(1, undo.entry.beforeRows)
+        assertEquals(1, undo.entry.beforeCols)
+        assertTrue(session.commitUndoFreeze(undo.entry))
+        val restored = session.document.sheets.single()
+        assertEquals(1, restored.freezeRows, "undo returns to the previous freeze, not just to unfrozen")
+        assertEquals(1, restored.freezeCols)
+    }
+
+    @Test
+    fun `a freeze undo is refused when its journal entry is not last`() {
+        val bytes = buildWorkbook()
+        val session = EditSession(Locale.US, bytes, WorkbookParser.open(bytes, Locale.US))
+        assertTrue(session.applyFreezePanes(0, 1, 1))
+        val undo = session.planUndo() as EditSession.UndoPlan.Freeze
+        val entry = undo.entry
+        assertTrue(session.applyCell(0, 0, 0, CellValue.Text("changed")) != null)
+
+        assertFalse(
+            session.planUndo() is EditSession.UndoPlan.Freeze,
+            "the cell edit is on top of the freeze entry",
+        )
+        assertFalse(
+            session.commitUndoFreeze(entry),
+            "the freeze undo must be refused while another entry is last",
+        )
+        assertEquals(
+            listOf(
+                WorkbookEdit.SetFreezePanes(0, 1, 1),
+                WorkbookEdit.SetCell(0, 0, 0, CellValue.Text("changed")),
+            ),
+            session.journalSnapshot(),
+        )
+        val sheet = session.document.sheets.single()
+        assertEquals("changed", sheet.cell(0, 0)!!.text)
+        assertEquals(1, sheet.freezeRows)
+        assertEquals(1, sheet.freezeCols)
+        assertFalse(session.canRedo)
+    }
+
     private fun buildWorkbook(): ByteArray = HSSFWorkbook().use { workbook ->
         val sheet = workbook.createSheet("Data")
         sheet.createRow(0).createCell(0).setCellValue(1.0)

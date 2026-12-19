@@ -59,6 +59,9 @@ import kotlin.math.roundToInt
  */
 data class LineResizeGuide(val axis: HeaderSelection.Axis, val position: Int)
 
+/** Thickness of the frozen-pane boundary line in screen pixels at every zoom level. */
+internal const val FREEZE_BOUNDARY_WIDTH = 2
+
 /**
  * Virtualized owner-drawn spreadsheet grid.
  *
@@ -502,9 +505,10 @@ class XlsGridComponent : JComponent(), Scrollable {
     }
 
     /**
-     * Replaces the sheet after a row-height or column-width edit while keeping the selection,
-     * the header selection, the active cell and the scroll position. Falls back to
-     * [updateSheet] when the sheet dimensions changed.
+     * Replaces the sheet after a view-only edit - a row-height or column-width resize, a
+     * freeze-pane change or their undo/redo, all through `XlsEditorPanel.refreshMetricsKeepingView` -
+     * while keeping the selection, the header selection, the active cell and the scroll position.
+     * Falls back to [updateSheet] when the sheet dimensions changed.
      */
     fun updateSheetMetrics(newSheet: SheetModel) {
         if (newSheet.rowCount != geometryValue.rowCount || newSheet.colCount != geometryValue.colCount) {
@@ -1405,6 +1409,7 @@ class XlsGridComponent : JComponent(), Scrollable {
             if (visible.isEmpty) return
             g2.fillRect(visible.x, visible.y, visible.width, visible.height)
             paintPasses(g2, visible)
+            paintFreezeBoundary(g2, visible)
             paintResizeGuide(g2, visible)
         } finally {
             g2.dispose()
@@ -1435,6 +1440,26 @@ class XlsGridComponent : JComponent(), Scrollable {
             paintPass(g2, Rectangle(visible.x, bodyTop, frozenWidth, visible.height - frozenHeight), visible.x, 0, firstRow, lastRow, 0, frozenCols - 1)
         }
         paintPass(g2, Rectangle(bodyLeft, bodyTop, visible.width - frozenWidth, visible.height - frozenHeight), 0, 0, firstRow, lastRow, firstCol, lastCol)
+    }
+
+    /**
+     * Frozen-pane boundary: a 2px line on the trailing edge of the last frozen column and row at
+     * `[boundary-1, boundary]`, so the selection frame one pixel inside (`boundary-2`) and the
+     * active-cell outline stay clear of it. Painted above the cell contents and below the
+     * transient resize guide; nothing is drawn when the axis has no frozen lines.
+     */
+    private fun paintFreezeBoundary(g2: Graphics2D, visible: Rectangle) {
+        val sheet = sheet ?: return
+        val geo = geometry
+        val frozenHeight = geo.rowY[min(sheet.freezeRows, geo.rowCount)]
+        val frozenWidth = geo.colX[min(sheet.freezeCols, geo.colCount)]
+        if (frozenHeight <= 0 && frozenWidth <= 0) return
+        val oldClip = g2.clip
+        g2.clipRect(visible.x, visible.y, visible.width, visible.height)
+        g2.color = theme.freezeBoundary
+        if (frozenWidth > 0) g2.fillRect(visible.x + frozenWidth - 1, visible.y, FREEZE_BOUNDARY_WIDTH, visible.height)
+        if (frozenHeight > 0) g2.fillRect(visible.x, visible.y + frozenHeight - 1, visible.width, FREEZE_BOUNDARY_WIDTH)
+        g2.clip = oldClip
     }
 
     private fun paintResizeGuide(g2: Graphics2D, visible: Rectangle) {
