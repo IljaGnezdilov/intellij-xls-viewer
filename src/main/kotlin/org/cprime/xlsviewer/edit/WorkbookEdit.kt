@@ -148,6 +148,18 @@ sealed interface WorkbookEdit {
     ) : WorkbookEdit
 
     /**
+     * Freezes the [rows] top rows and the [cols] left columns, replacing any existing freeze or
+     * split pane; `(0, 0)` removes the freeze. The clicked cell becomes the first unfrozen cell:
+     * `rows` and `cols` are the click row and column, which is POI's
+     * `createFreezePane(colSplit = cols, rowSplit = rows)`.
+     */
+    data class SetFreezePanes(
+        override val sheetIndex: Int,
+        val rows: Int,
+        val cols: Int,
+    ) : WorkbookEdit
+
+    /**
      * Renames a worksheet. The name is validated by [SheetNames] before the edit is planned;
      * the writer validates it again against the workbook the journal is replayed on.
      */

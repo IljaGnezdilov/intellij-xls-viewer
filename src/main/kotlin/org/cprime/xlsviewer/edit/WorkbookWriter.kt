@@ -89,6 +89,7 @@ object WorkbookWriter {
                 is WorkbookEdit.DeleteColumns,
                 is WorkbookEdit.SetRowHeights,
                 is WorkbookEdit.SetColumnWidths,
+                is WorkbookEdit.SetFreezePanes,
                 -> {
                     val sheet = runCatching { workbook.getSheetAt(edit.sheetIndex) }.getOrNull()
                         ?: throw EditException("Sheet #${edit.sheetIndex + 1} does not exist")
@@ -121,6 +122,7 @@ object WorkbookWriter {
             is WorkbookEdit.DeleteColumns -> deleteColumns(sheet, edit.col, edit.count)
             is WorkbookEdit.SetRowHeights -> setRowHeights(sheet, edit)
             is WorkbookEdit.SetColumnWidths -> setColumnWidths(sheet, edit)
+            is WorkbookEdit.SetFreezePanes -> setFreezePanes(sheet, edit)
             is WorkbookEdit.InsertSheet, is WorkbookEdit.DeleteSheet, is WorkbookEdit.RenameSheet -> Unit
         }
     }
@@ -922,6 +924,23 @@ object WorkbookWriter {
         is Date1904Support -> runCatching { workbook.isDate1904() }.getOrDefault(false)
         is HSSFWorkbook -> runCatching { workbook.workbook.isUsing1904DateWindowing }.getOrDefault(false)
         else -> false
+    }
+
+    /**
+     * Replaces the sheet's freeze or split pane with a freeze of the top [WorkbookEdit.SetFreezePanes.rows]
+     * rows and the left [WorkbookEdit.SetFreezePanes.cols] columns; `(0, 0)` removes the pane.
+     *
+     * The two-argument `createFreezePane(colSplit, rowSplit)` is deliberate: it resets the
+     * top-left unfrozen cell to the split position. The four-argument form keeps the old
+     * top-left cell, which would leave a previous freeze or split position in place.
+     */
+    private fun setFreezePanes(sheet: Sheet, edit: WorkbookEdit.SetFreezePanes) {
+        val maxRows = sheet.workbook.spreadsheetVersion.lastRowIndex
+        val maxCols = sheet.workbook.spreadsheetVersion.lastColumnIndex
+        if (edit.rows !in 0..maxRows || edit.cols !in 0..maxCols) {
+            throw EditException("Freeze position ${edit.rows + 1}:${edit.cols + 1} is outside the sheet")
+        }
+        sheet.createFreezePane(edit.cols, edit.rows)
     }
 
     private fun adjustFreezePaneForRows(sheet: Sheet, row: Int, count: Int, insert: Boolean) {

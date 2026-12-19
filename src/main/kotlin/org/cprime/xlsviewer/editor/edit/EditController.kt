@@ -188,6 +188,23 @@ internal class EditController(
     }
 
     /**
+     * Freezes everything above and to the left of the cell [row], [col]: the clicked cell becomes
+     * the first unfrozen cell and any existing freeze is replaced. `(0, 0)` removes the freeze.
+     */
+    fun freezeAt(row: Int, col: Int): Boolean {
+        if (!editableNow()) return false
+        if (!chrome.grid.commitEdit()) return false
+        val session = state.editSession ?: return false
+        val sheet = chrome.grid.sheet ?: return false
+        val changed = session.applyFreezePanes(sheet.index, row, col)
+        if (changed) {
+            host.refreshAfterFreeze(session)
+            host.updateAfterEdit()
+        }
+        return changed
+    }
+
+    /**
      * Pastes the clipboard at the selection: a plain cell block at the top-left corner of its
      * range, a row or column header selection range by range (the packed block is unpacked back
      * onto the selected rows or columns, and block rows/columns beyond the selection are ignored).
@@ -351,6 +368,13 @@ internal class EditController(
                 }
             }
 
+            is UndoPlan.Freeze -> {
+                if (session.commitUndoFreeze(plan.entry)) {
+                    host.refreshAfterFreeze(session)
+                    host.updateAfterEdit()
+                }
+            }
+
             is UndoPlan.Render -> renderInBackground(
                 plan.edits,
                 XlsViewerBundle.message("edit.undo.title"),
@@ -386,6 +410,13 @@ internal class EditController(
             is RedoPlan.LineSize -> {
                 if (session.commitRedoLineSize(plan.entry)) {
                     host.refreshAfterResize(session)
+                    host.updateAfterEdit()
+                }
+            }
+
+            is RedoPlan.Freeze -> {
+                if (session.commitRedoFreeze(plan.entry)) {
+                    host.refreshAfterFreeze(session)
                     host.updateAfterEdit()
                 }
             }

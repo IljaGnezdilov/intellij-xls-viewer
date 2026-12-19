@@ -445,6 +445,43 @@ class SheetModel(
         )
     }
 
+    /**
+     * Returns a copy with [rows] top rows and [cols] left columns frozen, replacing any existing
+     * freeze; `(0, 0)` removes it. The values are clamped to the sheet extent, and `this` is
+     * returned when the clamped freeze equals the current one.
+     */
+    fun withFreezePanes(rows: Int, cols: Int): SheetModel {
+        val newRows = rows.coerceIn(0, rowCount)
+        val newCols = cols.coerceIn(0, colCount)
+        if (newRows == freezeRows && newCols == freezeCols) return this
+        return SheetModel(
+            index = index,
+            name = name,
+            hidden = hidden,
+            tabColor = tabColor,
+            rowCount = rowCount,
+            colCount = colCount,
+            rows = this.rows,
+            rowHeights = rowHeights,
+            colWidths = colWidths,
+            hiddenRows = hiddenRows,
+            hiddenCols = hiddenCols,
+            merged = merged,
+            freezeRows = newRows,
+            freezeCols = newCols,
+            showGridlines = showGridlines,
+            rtl = rtl,
+            styles = styles,
+            usedRows = usedRows,
+            usedCols = usedCols,
+            extraRows = extraRows,
+            extraCols = extraCols,
+            diff = diff,
+            defaultRowHeightPx = defaultRowHeightPx,
+            defaultColWidthPx = defaultColWidthPx,
+        )
+    }
+
     companion object {
         private val EMPTY_CELLS = emptyArray<CellModel?>()
 

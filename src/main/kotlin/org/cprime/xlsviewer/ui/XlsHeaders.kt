@@ -121,12 +121,29 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
             g2.color = grid.theme.headerBackground
             g2.fillRect(visible.x, visible.y, visible.width, visible.height)
             paintRows(g2, visible)
+            paintFreezeBoundary(g2, visible)
             g2.color = grid.theme.separator
             g2.drawLine(visible.x + visible.width - 1, visible.y, visible.x + visible.width - 1, visible.y + visible.height)
             paintResizeGuide(g2, visible)
         } finally {
             g2.dispose()
         }
+    }
+
+    /**
+     * Continues the grid's horizontal frozen-pane boundary across the row header, so the line of
+     * the last frozen row stays unbroken between the row numbers and the cells. Painted before the
+     * separator and below the transient resize guide; nothing is drawn without frozen rows.
+     */
+    private fun paintFreezeBoundary(g2: Graphics2D, visible: Rectangle) {
+        val sheet = grid.sheet ?: return
+        val frozenHeight = grid.geometry.rowY[min(sheet.freezeRows, grid.geometry.rowCount)]
+        if (frozenHeight <= 0) return
+        val oldClip = g2.clip
+        g2.clipRect(visible.x, visible.y, visible.width, visible.height)
+        g2.color = grid.theme.freezeBoundary
+        g2.fillRect(visible.x, visible.y + frozenHeight - 1, visible.width, FREEZE_BOUNDARY_WIDTH)
+        g2.clip = oldClip
     }
 
     private fun paintResizeGuide(g2: Graphics2D, visible: Rectangle) {
@@ -331,12 +348,30 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
             g2.color = grid.theme.headerBackground
             g2.fillRect(visible.x, visible.y, visible.width, visible.height)
             paintColumns(g2, visible)
+            paintFreezeBoundary(g2, visible)
             g2.color = grid.theme.separator
             g2.drawLine(visible.x, visible.y + visible.height - 1, visible.x + visible.width, visible.y + visible.height - 1)
             paintResizeGuide(g2, visible)
         } finally {
             g2.dispose()
         }
+    }
+
+    /**
+     * Continues the grid's vertical frozen-pane boundary across the column header, so the line of
+     * the last frozen column stays unbroken between the column letters and the cells. Painted
+     * before the separator and below the transient resize guide; nothing is drawn without frozen
+     * columns.
+     */
+    private fun paintFreezeBoundary(g2: Graphics2D, visible: Rectangle) {
+        val sheet = grid.sheet ?: return
+        val frozenWidth = grid.geometry.colX[min(sheet.freezeCols, grid.geometry.colCount)]
+        if (frozenWidth <= 0) return
+        val oldClip = g2.clip
+        g2.clipRect(visible.x, visible.y, visible.width, visible.height)
+        g2.color = grid.theme.freezeBoundary
+        g2.fillRect(visible.x + frozenWidth - 1, visible.y, FREEZE_BOUNDARY_WIDTH, visible.height)
+        g2.clip = oldClip
     }
 
     private fun paintResizeGuide(g2: Graphics2D, visible: Rectangle) {

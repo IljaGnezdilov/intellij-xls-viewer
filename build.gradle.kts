@@ -120,6 +120,7 @@ intellijPlatform {
               <li>double-click, <code>F2</code> or start typing to edit a cell value; numbers, dates and
               <code>TRUE</code>/<code>FALSE</code> are recognised; <code>Delete</code> clears a cell</li>
               <li>insert and delete rows and columns from the header or grid context menu</li>
+              <li>freeze and unfreeze panes from the cell context menu; undo restores the previous freeze</li>
               <li>rename a worksheet by double-clicking its tab, add one with the <code>+</code> tab,
               delete one from the tab menu; undo restores all of them</li>
               <li><code>Ctrl+S</code> / Save All, Undo and Redo; changes are written to the same file</li>
