@@ -94,10 +94,15 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
   `visible + geometry.colX[min(freezeCols, colCount)]` /
   `rowY[min(freezeRows, rowCount)]` (all three painters clamp the split to the sheet
   extent, so a transient freeze equal to `rowCount`/`colCount` stays in range), clipped
-  to the visible rect; it sits above the cell content and selection tint (the selection frame
-  one pixel inside and the active-cell outline stay clear of it) and below the transient
-  resize guide, does not depend on `gridlinesVisible()`, and is omitted on an axis
-  with no frozen lines. The diff shows the boundary because `DiffSides.mapFreeze`
+  to the visible rect; it is painted after `paintPasses`, so it sits above the cell content,
+  selection tint and the selection frame (which runs along the outside of a selected block, the
+  active cell's frame included) - the freeze line overwrites a selection frame it crosses - and
+  below the transient resize guide, does not depend on `gridlinesVisible()`, and is omitted
+  on an axis with no frozen lines. The same rule applies to a frame starting at the freeze
+  boundary (a selection whose first row/column is the first unfrozen one): the frozen pass skips
+  it and the body pass clip cuts its leading overshoot band at the line, so the frame starts
+  without that leading side and the freeze boundary is painted in its place. The diff shows the
+  boundary because `DiffSides.mapFreeze`
   maps the source freeze; `MergeSides` keeps `freezeRows = 0`/`freezeCols = 0`, so
   the merge panes never draw it. It is a plain indicator, not a drag handle - do not
   add hit testing, events or a drag to it.
@@ -198,7 +203,34 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
   2025.2 bundles stdlib 2.1.20 and the stdlib is not packaged with the plugin. Raising it
   without raising the supported IDE range breaks 2025.2 at runtime with `NoSuchMethodError`.
 - UI invariants that were fixed deliberately:
-  - the selection frame is a clean rectangle drawn only inside the selected block;
+  - the selection frame is an outside frame: a fixed 2 screen pixel band
+    (`SELECTION_FRAME_WIDTH = 2`, never scaled by zoom) occupying the pixels directly outside
+    the block edge (`SELECTION_FRAME_OVERSHOOT = 2` screen pixels outward), in
+    `theme.activeCellOutline`, drawn with axis-aligned `fillRect` bands (no stroke) for every
+    range of `selectionRanges()` - one rectangle for a plain selection, one closed frame per
+    range for a header multi-selection (never a bounding box), and the outer frame for a single
+    cell too. The active cell gets the same outer frame from the same pass through the shared
+    `paintRangeFrame` helper, resolved from `activeRow`/`activeCol` and `sheet.regionAt` (a
+    merged region in full); when the selection is a single cell or a merged region the active
+    cell frame coincides with it and is painted twice in the same colour. At every edge of the
+    sheet the band moves inside the block by geometry: the left band starts at 0 (the top band
+    at 0) when the block edge sits closer than `SELECTION_FRAME_OVERSHOOT` px to the component
+    edge or past it (`x1 - overshoot < 0` /
+    `y1 - overshoot < 0`), and the right band is placed at
+    `[x2 - SELECTION_FRAME_WIDTH, x2)` (the bottom at `[y2 - SELECTION_FRAME_WIDTH, y2)`) when
+    `x2 + overshoot > totalWidth` / `y2 + overshoot > totalHeight`. Hidden
+    rows or columns on an edge have zero extent and therefore count as that edge too, so the
+    frame closes inside the component's `preferredSize` and is never clipped.
+    `paintSelectionFrames` runs from `paintPass` after `paintCells`, in the clip of each frozen
+    quadrant, so the frame lies over cell fills, selection tint, diff marks and search outlines
+    but stays below `paintFreezeBoundary` and `paintResizeGuide`. It receives the pass's
+    row/column range and skips ranges that do not intersect it, so a frame
+    ending on the last frozen row/column breaks at the freeze line: the whole overshoot band lies
+    outside the quadrant clip and is dropped, the frame ends without that side at the freeze line
+    (intentionally), does not leak into the neighbouring quadrant and does not flicker while
+    scrolling. The former bold 3 px active-cell stroke in `paintCell` is gone, so there is no
+    inner outline around the active cell; there is no fill handle. The 1 px `accent` frames of a
+    header selection are unchanged;
   - row and column headers are drawn in the plain platform label font
     (`XlsGridComponent.headerFont()` is `UIUtil.getLabelFont()`) with desktop text antialiasing
     (`GraphicsUtil.setupAntialiasing` in `XlsRowHeader`/`XlsColumnHeader.paintComponent` - the
@@ -290,9 +322,10 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     panel re-applies the marks of the shown sheet after every sheet switch and model update.
     Matching uses `CellModel.text` (the displayed text), never the formula source; hidden rows
     and columns are skipped, and the whole-book toggle (off by default, as is "match case") is
-    the only way hidden sheets are included. The current hit's outline is painted after the
-    bold active-cell outline, so the search outline stays visible when the current match is the
-    active cell. The bar (`XlsSearchBar`) lays itself out with
+    the only way hidden sheets are included. The current hit's outline is drawn with the cell in
+    `paintCell`, while the active cell's frame is painted after the cells of the pass, so the
+    frame overlaps it only where its band moves inside the block at the sheet edge. The bar
+    (`XlsSearchBar`) lays itself out with
     `XlsHeaderLayout(leftCount = 1, actionsRightAligned = false)` - the only left-aligned
     consumer: the query field (`columns = 20`) on the left, then one compact action group pinned
     to the left edge right behind it - the two flat toggles, the `‹`/`›` navigation buttons
@@ -928,10 +961,24 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   axes, only the frozen axis drawing and no line without a freeze, the fixed 2 px
   width at 150% zoom, the scrolled viewport with a non-zero horizontal offset keeping
   the line pinned to the frozen band and aligned with the headers, the line above
-  selection tint with the outline surviving next to it, the transient resize guide
+  selection tint with the selection frame surviving in the frozen column pane and no old inner
+  active-cell outline next to the line, the transient resize guide
   over the line, header continuity with an untouched `XlsCorner`, the boundary on both
   frozen axes in a diff side through `DiffSides.mapFreeze`, and the Excel colors theme
-  pinning the boundary token to mid grey (0x808080).
+  pinning the boundary token to mid grey (0x808080). `SelectionFrameRenderTest` (JUnit 5,
+  offscreen, 16 cases) checks the selection frame: the two pixel bands and their 2 px overshoot
+  at 100%, 150% and 200% zoom, the old one pixel inside frame being gone, the frame closing
+  inside the top/left sheet edge, the bands closing inside at the bottom/right corner and the
+  whole-sheet selection at `preferredSize`, closure by geometry when edge rows and columns are
+  hidden, a single cell getting the outer frame with no inner outline, a multi-cell block
+  giving the active cell the same outer frame with no inner outline (the old bold 3 px
+  active-cell stroke is gone), a merged cell selected by `selectCell` selecting the whole region
+  with the outer frame around it and no inner outline, and a merged region at `(0, 0)` selected
+  by `setSheet`, one closed frame per range for a multi-range row and column header selection,
+  the frame painting over diff marks, the freeze boundary staying on top of the frame across the
+  quadrant passes, the frame ending without its right side at the freeze line for a selection on
+  the last frozen column, no fill handle pixels beyond the frame, and the `selection-frame` PNG
+  artifact.
 - After any rendering or diff-mark change, run `test` and inspect
   `build/reports/render/*.png` (`formatting`, `formatting-xlsx`, `formatting-scrolled`,
   `large`, `diff`, `diff-xlsx`,
@@ -939,7 +986,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   `diff-empty-shown`, `diff-multi-selection`, `sheet-tabs`, `spare-tail`, `toolbar-states`,
   `merge`, `merge-resolved`, `merge-three-way`, `merge-marketplace`, `search-highlight`,
   `paste-cross-workbook`, `multi-row-selection`, `multi-column-selection`, `select-all`,
-  `freeze-boundary`). These are
+  `freeze-boundary`, `selection-frame`). These are
   generated offscreen and are the fastest way to check visuals without launching the IDE.
   `merge-three-way` is the whole merge panel - the three sources above the result, placeholders and
   conflict tints included - while `merge` and `merge-resolved` render the result grid alone.
@@ -947,7 +994,8 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   the README and the Marketplace use. `diff-multi-selection` is the diff with several row headers
   selected in both panes; `multi-row-selection`, `multi-column-selection` and `select-all` are the
   viewer grid with a row header selection, a column header selection and the whole-sheet corner
-  selection.
+  selection; `selection-frame` is the viewer grid with a selected block above a multi-range
+  row header selection.
 - Public screenshots for the README are `docs/viewer.png`, `docs/diff.png` and `docs/merge.png`
   and are tracked. `docs/marketplace/` (raw shots and normalized 1600×800 Marketplace images) is
   gitignored and lives only locally.

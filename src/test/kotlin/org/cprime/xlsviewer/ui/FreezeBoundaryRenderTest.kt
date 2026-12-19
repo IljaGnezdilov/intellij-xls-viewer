@@ -59,8 +59,9 @@ class FreezeBoundaryRenderTest {
 
     @Test
     fun `the line changes the frame only on the boundary pixels`() {
-        // A blank sheet keeps antialiased text out of the colour check below.
-        val blank = blankSheet(freezeRows = 2, freezeCols = 1)
+        // A blank sheet keeps antialiased text out of the colour check below; the 2x2 frozen
+        // quadrant keeps the default A1 selection frame clear of the frozen edges.
+        val blank = blankSheet(freezeRows = 2, freezeCols = 2)
         val frozenGrid = grid(blank)
         val unfrozenGrid = grid(blank.withFreezePanes(0, 0))
         val frozen = paint(frozenGrid)
@@ -269,7 +270,9 @@ class FreezeBoundaryRenderTest {
         assertEquals(color, rgb(frozen, x - 1, py), "the line covers the selection tint")
         assertEquals(color, rgb(frozen, x, py), "the line covers the selection tint")
         assertNotEquals(color, rgb(unfrozen, x, py), "the boundary pixel is selection tint without the freeze")
-        assertEquals(outline, rgb(frozen, x - 2, py), "the active cell outline survives next to the line")
+        assertNotEquals(outline, rgb(frozen, x - 2, py), "no old bold active cell outline next to the line")
+        assertEquals(outline, rgb(frozen, 0, py), "the selection frame survives in the frozen column pane")
+        assertEquals(outline, rgb(frozen, 1, py), "the selection frame inner band survives in the frozen column pane")
         // Inside the selected block, past the line, the tint is identical to the unfrozen frame.
         assertEquals(unfrozen.getRGB(x + 5, py), frozen.getRGB(x + 5, py))
     }

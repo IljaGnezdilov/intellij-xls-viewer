@@ -62,6 +62,12 @@ data class LineResizeGuide(val axis: HeaderSelection.Axis, val position: Int)
 /** Thickness of the frozen-pane boundary line in screen pixels at every zoom level. */
 internal const val FREEZE_BOUNDARY_WIDTH = 2
 
+/** Thickness of the selection frame band in screen pixels at every zoom level. */
+internal const val SELECTION_FRAME_WIDTH = 2
+
+/** How far the selection frame sits outside the selected block, in screen pixels at every zoom level. */
+internal const val SELECTION_FRAME_OVERSHOOT = 2
+
 /**
  * Virtualized owner-drawn spreadsheet grid.
  *
@@ -444,9 +450,10 @@ class XlsGridComponent : JComponent(), Scrollable {
         clearHeaderSelection()
         anchorRow = 0
         anchorCol = 0
-        selection = CellRange.single(0, 0)
-        activeRow = 0
-        activeCol = 0
+        val region = sheet.regionAt(0, 0)
+        selection = region ?: CellRange.single(0, 0)
+        activeRow = region?.startRow ?: 0
+        activeCol = region?.startCol ?: 0
         revalidate()
         repaint()
     }
@@ -1444,9 +1451,9 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     /**
      * Frozen-pane boundary: a 2px line on the trailing edge of the last frozen column and row at
-     * `[boundary-1, boundary]`, so the selection frame one pixel inside (`boundary-2`) and the
-     * active-cell outline stay clear of it. Painted above the cell contents and below the
-     * transient resize guide; nothing is drawn when the axis has no frozen lines.
+     * `[boundary-1, boundary]`, painted above the cell contents and the selection frame (which
+     * runs along the outside of a selected block) but below the transient resize guide; nothing
+     * is drawn when the axis has no frozen lines.
      */
     private fun paintFreezeBoundary(g2: Graphics2D, visible: Rectangle) {
         val sheet = sheet ?: return
@@ -1486,8 +1493,103 @@ class XlsGridComponent : JComponent(), Scrollable {
         g2.clipRect(clip.x, clip.y, clip.width, clip.height)
         g2.translate(dx, dy)
         paintCells(g2, firstRow, lastRow, firstCol, lastCol)
+        paintSelectionFrames(
+            g2,
+            Rectangle(clip.x - dx, clip.y - dy, clip.width, clip.height),
+            firstRow,
+            lastRow,
+            firstCol,
+            lastCol,
+        )
         g2.translate(-dx, -dy)
         g2.clip = oldClip
+    }
+
+    /**
+     * Selection frame of every selected range and of the active cell: a [SELECTION_FRAME_WIDTH]
+     * band entirely outside the block, [SELECTION_FRAME_OVERSHOOT] screen pixels beyond its edge,
+     * drawn after the cells of the pass so neighbouring cells cannot cover it. Each range of a
+     * header selection gets its own frame (no bounding box); a single cell gets the outer frame
+     * too, and the active cell gets the same outer frame around its cell (or merged region), with
+     * no inner outline. At the top/left and bottom/right edges of the component the band moves
+     * inside the block so A1 and a whole-sheet selection stay closed - closure is decided by
+     * geometry, so hidden rows or columns on an edge count as that edge too. Only ranges
+     * intersecting the pass's row/column range are drawn, so a body block is left out of the
+     * frozen passes and vice versa; the overshoot band is trimmed to the pass quadrant clip
+     * exactly at the freeze line - the frozen quadrants clip the frame at the freeze line, so a
+     * frame ending on the last frozen row/column breaks there, which is intentional.
+     */
+    private fun paintSelectionFrames(
+        g2: Graphics2D,
+        passGeometryClip: Rectangle,
+        firstRow: Int,
+        lastRow: Int,
+        firstCol: Int,
+        lastCol: Int,
+    ) {
+        val geo = geometry
+        for (range in selectionRanges()) {
+            val norm = range.normalized()
+            val startRow = norm.startRow.coerceIn(0, geo.rowCount - 1)
+            val endRow = norm.endRow.coerceIn(startRow, geo.rowCount - 1)
+            val startCol = norm.startCol.coerceIn(0, geo.colCount - 1)
+            val endCol = norm.endCol.coerceIn(startCol, geo.colCount - 1)
+            paintRangeFrame(g2, startRow, endRow, startCol, endCol, passGeometryClip, firstRow, lastRow, firstCol, lastCol)
+        }
+        val sheet = sheet ?: return
+        val activeRow = activeRow.coerceIn(0, geo.rowCount - 1)
+        val activeCol = activeCol.coerceIn(0, geo.colCount - 1)
+        val activeRegion = sheet.regionAt(activeRow, activeCol)
+        val startRow = (activeRegion?.startRow ?: activeRow).coerceIn(0, geo.rowCount - 1)
+        val endRow = (activeRegion?.endRow ?: activeRow).coerceIn(startRow, geo.rowCount - 1)
+        val startCol = (activeRegion?.startCol ?: activeCol).coerceIn(0, geo.colCount - 1)
+        val endCol = (activeRegion?.endCol ?: activeCol).coerceIn(startCol, geo.colCount - 1)
+        paintRangeFrame(g2, startRow, endRow, startCol, endCol, passGeometryClip, firstRow, lastRow, firstCol, lastCol)
+    }
+
+    /**
+     * Outer frame of one cell range: [SELECTION_FRAME_WIDTH] screen pixel bands
+     * [SELECTION_FRAME_OVERSHOOT] pixels outside the range, closed inside the component by
+     * geometry. Skipped when the range lies outside this pass's row/column range or its bands
+     * do not meet [passGeometryClip].
+     */
+    private fun paintRangeFrame(
+        g2: Graphics2D,
+        startRow: Int,
+        endRow: Int,
+        startCol: Int,
+        endCol: Int,
+        passGeometryClip: Rectangle,
+        firstRow: Int,
+        lastRow: Int,
+        firstCol: Int,
+        lastCol: Int,
+    ) {
+        if (endRow < firstRow || startRow > lastRow || endCol < firstCol || startCol > lastCol) return
+        val geo = geometry
+        val band = SELECTION_FRAME_WIDTH
+        val overshoot = SELECTION_FRAME_OVERSHOOT
+        val x1 = geo.colX[startCol]
+        val y1 = geo.rowY[startRow]
+        val x2 = geo.colX[endCol + 1]
+        val y2 = geo.rowY[endRow + 1]
+        if (x2 <= x1 || y2 <= y1) return
+        val left = if (x1 - overshoot < 0) 0 else x1 - overshoot
+        val top = if (y1 - overshoot < 0) 0 else y1 - overshoot
+        val right = if (x2 + overshoot > geo.totalWidth) x2 else x2 + overshoot
+        val bottom = if (y2 + overshoot > geo.totalHeight) y2 else y2 + overshoot
+        if (right <= passGeometryClip.x || left >= passGeometryClip.x + passGeometryClip.width ||
+            bottom <= passGeometryClip.y || top >= passGeometryClip.y + passGeometryClip.height
+        ) {
+            return
+        }
+        g2.color = theme.activeCellOutline
+        val frameWidth = right - left
+        val frameHeight = bottom - top
+        g2.fillRect(left, top, band, frameHeight)
+        g2.fillRect(right - band, top, band, frameHeight)
+        g2.fillRect(left, top, frameWidth, band)
+        g2.fillRect(left, bottom - band, frameWidth, band)
     }
 
     private fun paintCells(g2: Graphics2D, firstRow: Int, lastRow: Int, firstCol: Int, lastCol: Int) {
@@ -1603,29 +1705,6 @@ class XlsGridComponent : JComponent(), Scrollable {
             g2.stroke = BasicStroke(1f)
         }
 
-        // Full rectangle around the selected range, drawn only for cells that actually belong to
-        // it (otherwise the sides would run along the whole column/row outside the selection).
-        if (selectedBlock != null && selectedBlock.rowCount * selectedBlock.colCount > 1) {
-            val topEdge = row == selectedBlock.startRow
-            val bottomEdge = endRow == selectedBlock.endRow
-            val leftEdge = col == selectedBlock.startCol
-            val rightEdge = endCol == selectedBlock.endCol
-            if (topEdge || bottomEdge || leftEdge || rightEdge) {
-                g2.color = theme.activeCellOutline
-                g2.stroke = BasicStroke(1.5f)
-                val inset = 1
-                val x1 = rect.x + inset
-                val y1 = rect.y + inset
-                val x2 = rect.x + rect.width - 1 - inset
-                val y2 = rect.y + rect.height - 1 - inset
-                if (topEdge) g2.drawLine(x1, y1, x2, y1)
-                if (bottomEdge) g2.drawLine(x1, y2, x2, y2)
-                if (leftEdge) g2.drawLine(x1, y1, x1, y2)
-                if (rightEdge) g2.drawLine(x2, y1, x2, y2)
-                g2.stroke = BasicStroke(1f)
-            }
-        }
-
         if (diff != null) {
             val gapStroke = BasicStroke(1f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 1f, floatArrayOf(2f, 2f), 0f)
             if (diff.startsRowRange(row)) {
@@ -1642,17 +1721,10 @@ class XlsGridComponent : JComponent(), Scrollable {
             }
         }
 
-        // Bold adaptive outline of the active cell, on top of selection tint, diff outlines
-        // and gap markers.
-        if (row == activeRow && col == activeCol) {
-            g2.color = theme.activeCellOutline
-            g2.stroke = BasicStroke(3f)
-            g2.drawRect(rect.x + 2, rect.y + 2, max(rect.width - 4, 0), max(rect.height - 4, 0))
-            g2.stroke = BasicStroke(1f)
-        }
-
-        // The outline of the current search hit comes last of all: a hit that is also the
-        // active cell would otherwise lose its search outline to the bold active one.
+        // The outline of the current search hit is one of the marks painted with the cell:
+        // the selection frames of the pass, the active cell frame included, are painted after
+        // the cells and cover it only where the frame band closes inside the block at a sheet
+        // edge - an accepted compromise, the frame then wins the sides it covers.
         if (hasSearch && searchKey == currentSearchMatch) {
             g2.color = theme.searchCurrent
             g2.stroke = BasicStroke(MARK_OUTLINE_WIDTH)
