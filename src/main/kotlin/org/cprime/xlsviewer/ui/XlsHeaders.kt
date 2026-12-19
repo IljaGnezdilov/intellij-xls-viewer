@@ -1,5 +1,6 @@
 package org.cprime.xlsviewer.ui
 
+import com.intellij.util.ui.GraphicsUtil
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
 import org.cprime.xlsviewer.model.HeaderSelection
@@ -87,6 +88,9 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
     override fun paintComponent(g: Graphics) {
         val g2 = g.create() as Graphics2D
         try {
+            // Same call JBTable.paint makes: desktop text hints (LCD on Windows); shape
+            // antialiasing stays off, so the 1px separators remain crisp.
+            GraphicsUtil.setupAntialiasing(g2)
             val visible = visibleRect
             if (visible.isEmpty) return
             g2.color = grid.theme.headerBackground
@@ -144,7 +148,7 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
         val spare = grid.isSpareRow(row)
         val label = grid.rowHeaderLabel(row)
         if (label != null) {
-            g2.color = if (spare || selected) grid.theme.accent else grid.theme.headerForeground
+            g2.color = if (spare) grid.theme.accent else grid.theme.headerForeground
             val textWidth = metrics.stringWidth(label)
             // The "+" marker of the virtual spare row is centred; row numbers stay right-aligned.
             val x = if (spare) (width - dotSpace - textWidth) / 2 else width - 7 - dotSpace - textWidth
@@ -253,6 +257,8 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
     override fun paintComponent(g: Graphics) {
         val g2 = g.create() as Graphics2D
         try {
+            // See XlsRowHeader.paintComponent: desktop text hints like JBTable.paint.
+            GraphicsUtil.setupAntialiasing(g2)
             val visible = visibleRect
             if (visible.isEmpty) return
             g2.color = grid.theme.headerBackground
@@ -315,7 +321,7 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
         val startX = x + (width - groupWidth) / 2
 
         if (label != null) {
-            g2.color = if (spare || selected) grid.theme.accent else grid.theme.headerForeground
+            g2.color = if (spare) grid.theme.accent else grid.theme.headerForeground
             val baseline = (height + metrics.ascent - metrics.descent) / 2
             g2.drawString(label, startX, baseline)
         }

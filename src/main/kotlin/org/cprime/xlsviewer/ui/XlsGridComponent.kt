@@ -783,7 +783,14 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     fun markerDiameter(metrics: FontMetrics): Int = max(3, metrics.ascent / 2)
 
-    fun headerFont(): Font = UIUtil.getLabelFont().deriveFont(Font.BOLD)
+    /**
+     * Font of the row and column headers: the platform label font (the one the IDE L&F uses
+     * for header captions in platform tables). Synthetic bold is deliberately not requested:
+     * the JBR Inter family has no Bold face, so `deriveFont(Font.BOLD)` only thickens the
+     * strokes artificially. The metrics (`height`/`ascent`/`descent`/`charWidth`) are
+     * unchanged by the style, so the geometry helpers below stay as they are.
+     */
+    fun headerFont(): Font = UIUtil.getLabelFont()
 
     fun headerHeight(): Int = getFontMetrics(headerFont()).height + 8
 
