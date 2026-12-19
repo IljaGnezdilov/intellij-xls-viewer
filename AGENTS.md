@@ -455,11 +455,23 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     (`["6"]B5`).
   - the sheet strip (`XlsSheetTabs`) puts the `+` tab *after the last sheet* (it scrolls with
     the tabs) and draws it flat: `ActionButton.hoverBackground` on hover, the accent color for
-    the glyph. Double-click starts an inline `JTextField` over the tab (Enter commits, Esc
-    cancels, focus loss commits); the field stays open when the owner rejects the name. A
-    right-click selects the sheet and then opens the menu, as in Excel. The diff sets
-    `editingEnabled = false`, which hides the `+` tab and disables renaming but keeps the
-    callback-driven revert menu.
+    the glyph. The selected tab carries the same marker as a selected row/column header band:
+    a solid `headerSelectionBackground` fill with an inverted `headerSelectionForeground` label
+    and no accent strip along the top - the fill and the inversion are the only marker (the same
+    header-selection tokens, independent of `originalColors`), while unselected tabs keep
+    `tabBackground`/`tabForeground` and their right separator. The 3 px `.xlsx` tab-color strip
+    is drawn along the bottom edge over the selected fill too, and diff dots stay on top of it.
+    The labels use desktop text antialiasing (`GraphicsUtil.setupAntialiasing` in
+    `paintComponent`, like the grid headers; shape antialiasing stays off, so the 1 px separators
+    stay crisp). The old `XlsTheme.tabSelected` token is gone - do not reintroduce a
+    tab-specific selected colour. Double-click starts an inline `JTextField` over the tab (Enter
+    commits, Esc cancels, focus loss commits); the field stays open when the owner rejects the
+    name, and while it is open it uses the selected-tab tokens (`headerSelectionBackground`
+    background, `headerSelectionForeground` text and caret) with the 1 px `accent` border. A
+    right-click selects the sheet and then opens the menu, as in Excel. The component is shared
+    by the editor (`EditorChrome`), the diff and the merge, so all three views show the same
+    tabs. The diff sets `editingEnabled = false`, which hides the `+` tab and disables renaming
+    but keeps the callback-driven revert menu.
   - a workbook with unsaved edits marks its tab as modified (blue title) and the file in the
     Project view, without writing anything: `editor.XlsFileStatusProvider` (extension point
     `com.intellij.vcs.fileStatusProvider`) answers `FileStatus.MODIFIED` while an `XlsFileEditor`
@@ -551,7 +563,8 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
          XlsHeaders            row/column headers, multi-selection drag/shift/toggle, selection
                                fill + inverted labels (`headerLabelColor`), corner whole-sheet
                                fill, border resize drag/hover cursor/guide, marker dots, tab colors
-         XlsSheetTabs          sheet tabs with dots, inline rename and the trailing "+" tab
+         XlsSheetTabs          sheet tabs with header-like selected tab fill, dots, inline
+                               rename and the trailing "+" tab
          XlsNavPad             hand-drawn 2x2 navigation pad
          XlsToolbarButton      flat header button with hover/pressed feedback
          XlsToggleButton       flat toggle button with a selected state (search filters)
@@ -813,14 +826,18 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 850 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 857 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
   fixture one context-menu action at a time (render, re-parse, re-diff) and asserts the workbooks
   converge, including the multi-range `cellsPlan`/`rowsPlan`/`columnsPlan` delta walk;
   `SheetEditTest` covers sheet create/rename/delete in both containers and their undo/redo;
-  `XlsSheetTabsTest` drives the tab strip with synthetic mouse events;
+  `XlsSheetTabsTest` drives the tab strip with synthetic mouse events and checks the rename
+  editor colors; `SheetTabsRenderTest` (6 offscreen cases) checks the selected tab's header
+  selection fill and inverted label with no top accent strip, unchanged unselected tabs with
+  their separator, the `.xlsx` tab-color strip over the selected fill, the "Excel colors" theme
+  and the diff dot on the selected tab;
   `WorkbookFileWriterTest` checks the lock, the notification between two editors, the conflict
   state of a modified editor and the reload after a write made outside the IDE (a plain
   `setBinaryContent` without the notifier, which is what a VCS revert does); the same external
@@ -1035,7 +1052,10 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   selected in both panes; `multi-row-selection`, `multi-column-selection` and `select-all` are the
   viewer grid with a row header selection, a column header selection and the whole-sheet corner
   selection; `selection-frame` is the viewer grid with a selected block above a multi-range
-  row header selection.
+  row header selection; `sheet-tabs` is the tab strip itself - the selected tab filled with the
+  header-selection background and an inverted label (every composite artifact that shows the
+  tab strip - the editor and all diff shots, `merge-three-way`, `merge-marketplace` - shows the
+  same tabs, because the editor, diff and merge share `XlsSheetTabs`).
 - Public screenshots for the README are `docs/viewer.png`, `docs/diff.png` and `docs/merge.png`
   and are tracked. `docs/marketplace/` (raw shots and normalized 1600×800 Marketplace images) is
   gitignored and lives only locally.

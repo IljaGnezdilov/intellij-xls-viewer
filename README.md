@@ -62,6 +62,8 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
   `Ctrl+PgUp` / `Ctrl+PgDn`;
 - hidden sheets are marked in the list;
 - sheet tab colors of `.xlsx` workbooks are shown as a strip under the tab;
+- the selected tab is highlighted like the selected row and column headers: a solid fill
+  with a contrasting label;
 - the selected sheet, cell and zoom level are remembered across IDE restarts;
 - in an editable workbook: double-click a tab to rename the sheet, right-click a
   tab for "Rename sheet" / "Delete sheet", and the `+` tab after the last sheet

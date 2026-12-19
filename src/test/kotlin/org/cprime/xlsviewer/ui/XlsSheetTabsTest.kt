@@ -88,6 +88,19 @@ class XlsSheetTabsTest {
     }
 
     @Test
+    fun `the rename editor uses the selected tab fill and inverted text`() {
+        val tabs = tabs()
+        paint(tabs)
+        tabs.beginRename(0)
+        val editor = tabs.renameEditorForTests()
+        assertNotNull(editor)
+        val theme = tabs.theme
+        assertEquals(theme.headerSelectionBackground, editor!!.background)
+        assertEquals(theme.headerSelectionForeground, editor.foreground)
+        assertEquals(theme.headerSelectionForeground, editor.caretColor)
+    }
+
+    @Test
     fun `renaming is unavailable when editing is disabled`() {
         val tabs = tabs()
         tabs.editingEnabled = false

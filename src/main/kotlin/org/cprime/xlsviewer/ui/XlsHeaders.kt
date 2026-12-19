@@ -526,8 +526,11 @@ class XlsCorner(private val grid: XlsGridComponent) : JComponent() {
 /**
  * Excel-like sheet tabs at the bottom, with an inline rename editor and a trailing "+" tab.
  *
- * The strip is owner-drawn: the selected tab is highlighted with an accent strip, tab colors of
- * `.xlsx` workbooks are drawn along the bottom edge, and diff marks are shown as dots. The "+"
+ * The strip is owner-drawn: the selected tab is filled with [XlsTheme.headerSelectionBackground]
+ * and its label is inverted to [XlsTheme.headerSelectionForeground] - the same marker as the
+ * selected row/column headers, with no accent strip. Tab colors of `.xlsx` workbooks are drawn
+ * along the bottom edge over the selected fill, and diff marks are shown as dots. Labels use
+ * desktop text antialiasing via [GraphicsUtil.setupAntialiasing], like the grid headers. The "+"
  * tab is part of the scrollable layout (it follows the last sheet), so it moves out of view when
  * a workbook has more tabs than fit, exactly like the sheets themselves.
  */
@@ -643,6 +646,9 @@ class XlsSheetTabs : JComponent() {
     override fun paintComponent(g: Graphics) {
         val g2 = g.create() as Graphics2D
         try {
+            // See XlsRowHeader.paintComponent: desktop text hints like JBTable.paint; shape
+            // antialiasing stays off, so the 1px separators remain crisp.
+            GraphicsUtil.setupAntialiasing(g2)
             g2.color = theme.tabBackground
             g2.fillRect(0, 0, width, height)
             g2.color = theme.separator
@@ -658,20 +664,17 @@ class XlsSheetTabs : JComponent() {
                     continue
                 }
                 val selected = entry.sheetIndex == selectedIndex
-                g2.color = if (selected) theme.tabSelected else theme.tabBackground
+                // The selected tab uses the header-selection marker: solid fill + inverted label.
+                g2.color = if (selected) theme.headerSelectionBackground else theme.tabBackground
                 g2.fillRect(bounds.x, bounds.y, bounds.width, bounds.height)
-                if (selected) {
-                    g2.color = theme.accent
-                    g2.fillRect(bounds.x, bounds.y, bounds.width, 2)
-                }
                 entry.tabColor?.let { argb ->
-                    // Excel draws a colored strip along the bottom edge of a tab.
+                    // Excel draws a colored strip along the bottom edge of a tab, over the selected fill.
                     g2.color = Color(argb, true)
                     g2.fillRect(bounds.x, bounds.y + bounds.height - 3, bounds.width, 3)
                 }
                 // The inline editor covers the label while the name is being typed.
                 if (entry.sheetIndex == renamingIndex) continue
-                g2.color = if (selected) theme.accent else theme.tabForeground
+                g2.color = if (selected) theme.headerSelectionForeground else theme.tabForeground
                 val label = entry.name
                 val textWidth = metrics.stringWidth(label)
                 val mark = entry.mark
@@ -808,9 +811,9 @@ class XlsSheetTabs : JComponent() {
         renamingIndex = index
         renameEditor.text = sheet.name
         renameEditor.font = UIUtil.getLabelFont()
-        renameEditor.background = theme.tabSelected
-        renameEditor.foreground = theme.tabForeground
-        renameEditor.caretColor = theme.tabForeground
+        renameEditor.background = theme.headerSelectionBackground
+        renameEditor.foreground = theme.headerSelectionForeground
+        renameEditor.caretColor = theme.headerSelectionForeground
         renameEditor.border = BorderFactory.createLineBorder(theme.accent, 1)
         renameEditor.setBounds(
             bounds.x + 1,

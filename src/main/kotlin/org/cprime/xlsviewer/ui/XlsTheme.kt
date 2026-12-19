@@ -21,16 +21,17 @@ class XlsTheme private constructor(
     val headerBackground: Color,
     val headerForeground: Color,
     /**
-     * Solid fill of a selected row/column header band: [accent] blended 18% towards black
-     * ([HEADER_SELECTION_SHADE]), so the inverted white label stays readable. It does not depend on
-     * [originalColors] - the accent comes from the IDE theme, and in the "use Excel colors" mode
-     * the blue stays visible on the light grey header background.
+     * Solid fill of a selected row/column header band - and of the selected sheet tab
+     * ([XlsSheetTabs]): [accent] blended 18% towards black ([HEADER_SELECTION_SHADE]), so the
+     * inverted white label stays readable. It does not depend on [originalColors] - the accent
+     * comes from the IDE theme, and in the "use Excel colors" mode the blue stays visible on
+     * the light grey header background.
      */
     val headerSelectionBackground: Color,
     /**
-     * Label colour inside a selected header band, inverted against
-     * [headerSelectionBackground] through [headerSelectionText]: white for the standard accent,
-     * black for an anomalously light accent.
+     * Label colour inside a selected header band and the selected sheet tab ([XlsSheetTabs]),
+     * inverted against [headerSelectionBackground] through [headerSelectionText]: white for the
+     * standard accent, black for an anomalously light accent.
      */
     val headerSelectionForeground: Color,
     val selectionFill: Color,
@@ -40,7 +41,6 @@ class XlsTheme private constructor(
     val separator: Color,
     val accent: Color,
     val tabBackground: Color,
-    val tabSelected: Color,
     val tabForeground: Color,
     val diffChanged: Color,
     val diffAdded: Color,
@@ -150,7 +150,6 @@ class XlsTheme private constructor(
                 separator = blend(sheetBackground, defaultText, 0.18),
                 accent = accent,
                 tabBackground = headerBackground,
-                tabSelected = if (originalColors) Color.WHITE else blend(sheetBackground, defaultText, 0.02),
                 tabForeground = headerForeground,
                 diffChanged = if (dark) Color(0xF2C14E) else Color(0xD89E00),
                 diffAdded = if (dark) Color(0x4CC26A) else Color(0x2C9A48),
