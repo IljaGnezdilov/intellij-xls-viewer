@@ -88,6 +88,19 @@ class XlsSheetTabsTest {
     }
 
     @Test
+    fun `the rename editor uses the selected tab fill and inverted text`() {
+        val tabs = tabs()
+        paint(tabs)
+        tabs.beginRename(0)
+        val editor = tabs.renameEditorForTests()
+        assertNotNull(editor)
+        val theme = tabs.theme
+        assertEquals(theme.headerSelectionBackground, editor!!.background)
+        assertEquals(theme.headerSelectionForeground, editor.foreground)
+        assertEquals(theme.headerSelectionForeground, editor.caretColor)
+    }
+
+    @Test
     fun `renaming is unavailable when editing is disabled`() {
         val tabs = tabs()
         tabs.editingEnabled = false
@@ -122,6 +135,41 @@ class XlsSheetTabsTest {
         assertEquals(2, selected)
     }
 
+    @Test
+    fun `the wheel rotated toward the user scrolls toward the later tabs`() {
+        val tabs = scrollableTabs()
+        paint(tabs)
+
+        tabs.scrollWheel(+1)
+
+        assertEquals(24, tabs.offsetForTests(), "a toward-the-user wheel step scrolls right by one notch")
+    }
+
+    @Test
+    fun `the wheel rotated away from the user scrolls back`() {
+        val tabs = scrollableTabs()
+        paint(tabs)
+        tabs.scrollWheel(+3)
+        val scrolled = tabs.offsetForTests()
+
+        tabs.scrollWheel(-1)
+
+        assertEquals(scrolled - 24, tabs.offsetForTests(), "an away-from-the-user wheel step scrolls back one notch")
+    }
+
+    @Test
+    fun `scrolling past the last tab clamps at the end of the strip`() {
+        val tabs = scrollableTabs()
+        paint(tabs)
+
+        repeat(10) { tabs.scrollWheel(+100) }
+        val atEnd = tabs.offsetForTests()
+        tabs.scrollWheel(+100)
+
+        assertTrue(atEnd > 0, "the strip must scroll before it clamps")
+        assertEquals(atEnd, tabs.offsetForTests(), "the offset never grows past the end of the strip")
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private fun tabs(): XlsSheetTabs {
@@ -134,6 +182,16 @@ class XlsSheetTabsTest {
         tabs.selectedIndex = 0
         tabs.theme = XlsTheme.current(false)
         tabs.size = Dimension(600, tabs.preferredSize.height)
+        return tabs
+    }
+
+    /**
+     * A strip too narrow for its tabs, so the scroll offset can actually grow: `maxOffset()` is
+     * positive and the wheel handler has somewhere to scroll.
+     */
+    private fun scrollableTabs(): XlsSheetTabs {
+        val tabs = tabs()
+        tabs.size = Dimension(40, tabs.preferredSize.height)
         return tabs
     }
 

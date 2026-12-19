@@ -1375,8 +1375,10 @@ class XlsDiffPanel(
             "${XlsViewerBundle.message("diff.after")}: $after"
         leftRowHeader.repaint()
         leftColumnHeader.repaint()
+        leftCorner.repaint()
         rightRowHeader.repaint()
         rightColumnHeader.repaint()
+        rightCorner.repaint()
     }
 
     private fun shorten(text: String?): String {

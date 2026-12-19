@@ -17,6 +17,7 @@ import org.cprime.xlsviewer.model.FontModel
 import org.cprime.xlsviewer.model.HAlign
 import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.model.MergeMark
+import org.cprime.xlsviewer.model.SheetDiffMarks
 import org.cprime.xlsviewer.model.SheetModel
 import org.cprime.xlsviewer.model.VAlign
 import org.cprime.xlsviewer.parse.LineMetrics
@@ -62,6 +63,12 @@ data class LineResizeGuide(val axis: HeaderSelection.Axis, val position: Int)
 /** Thickness of the frozen-pane boundary line in screen pixels at every zoom level. */
 internal const val FREEZE_BOUNDARY_WIDTH = 2
 
+/** Thickness of the selection frame band in screen pixels at every zoom level. */
+internal const val SELECTION_FRAME_WIDTH = 2
+
+/** How far the selection frame sits outside the selected block, in screen pixels at every zoom level. */
+internal const val SELECTION_FRAME_OVERSHOOT = 2
+
 /**
  * Virtualized owner-drawn spreadsheet grid.
  *
@@ -81,6 +88,27 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     private var geometryValue: GridGeometry = GridGeometry(SheetModel.empty(), 1f)
     val geometry: GridGeometry get() = geometryValue
+
+    /**
+     * Cached mark-area geometry of the shown sheet at the current zoom. Stores mark ordinals
+     * (not colours), so a theme change keeps it valid. Rebuilt by [rebuildMarkAreas] whenever the
+     * sheet, zoom, sheet dimensions or cell marks change; all fields are empty/null when the
+     * sheet carries no cell mark.
+     */
+    private class MarkAreas(
+        val diffAnchors: Set<Long>,              // keys of anchors carrying a diff mark
+        val mergeAnchors: Map<Long, MergeMark>,  // keys of anchors -> merge mark
+        val diffOutline: MarkAreaOutline?,
+        val mergeOutline: MarkAreaOutline?,
+    )
+    private var markAreas = MarkAreas(emptySet(), emptyMap(), null, null)
+
+    /**
+     * Number of mark-area geometry builds that found cell marks: incremented once per
+     * [rebuildMarkAreas] run with marks present, so tests can pin that painting never rebuilds
+     * the cache.
+     */
+    internal var markAreaBuildsForTests: Int = 0
 
     var selection: CellRange = CellRange.single(0, 0)
         private set
@@ -444,9 +472,10 @@ class XlsGridComponent : JComponent(), Scrollable {
         clearHeaderSelection()
         anchorRow = 0
         anchorCol = 0
-        selection = CellRange.single(0, 0)
-        activeRow = 0
-        activeCol = 0
+        val region = sheet.regionAt(0, 0)
+        selection = region ?: CellRange.single(0, 0)
+        activeRow = region?.startRow ?: 0
+        activeCol = region?.startCol ?: 0
         revalidate()
         repaint()
     }
@@ -500,6 +529,10 @@ class XlsGridComponent : JComponent(), Scrollable {
                     it.endCol.coerceIn(0, newSheet.colCount - 1),
                 )
             }
+        } else {
+            // A mark change without a size change never goes through rebuildGeometry(); the
+            // size-changed branch above already rebuilds the marks there.
+            rebuildMarkAreas()
         }
         repaint()
     }
@@ -825,6 +858,104 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     private fun rebuildGeometry() {
         geometryValue = GridGeometry(sheet ?: SheetModel.empty(), zoom)
+        rebuildMarkAreas()
+    }
+
+    /**
+     * Rebuilds the cached mark-area outlines ([markAreas]) from the current sheet and geometry.
+     * Called from [rebuildGeometry] (sheet, zoom, size and metrics changes) and from
+     * [updateCellValues] when the size did not change, where the marks can change without a
+     * geometry change - the size-changed path already rebuilds through [rebuildGeometry] - so
+     * every setSheet/updateSheet/updateCellValues/updateSheetMetrics/setZoom builds the cache
+     * exactly once. A sheet without cell marks resets the cache to empty without incrementing
+     * [markAreaBuildsForTests]; a theme change needs no rebuild because the cache stores mark
+     * ordinals, not colours.
+     */
+    private fun rebuildMarkAreas() {
+        val sheet = sheet
+        val diff = sheet?.diff
+        if (sheet == null || diff == null || !diff.hasAnyCellMark) {
+            markAreas = MarkAreas(emptySet(), emptyMap(), null, null)
+            return
+        }
+        markAreaBuildsForTests++
+
+        val diffAnchors = HashSet<Long>()
+        val diffRects = ArrayList<MarkedRect>()
+        for ((key, mark) in diff.changedCells) {
+            val row = (key ushr 32).toInt()
+            val col = (key and 0xFFFF_FFFFL).toInt()
+            val range = markableRange(sheet, diff, row, col) ?: continue
+            diffAnchors.add(CellRange.keyOf(row, col))
+            diffRects.add(
+                MarkedRect(
+                    range.startRow, range.startCol, range.endRow, range.endCol,
+                    group = 0, token = mark.ordinal, thin = false,
+                )
+            )
+        }
+
+        val mergeAnchors = HashMap<Long, MergeMark>()
+        val mergeRects = ArrayList<MarkedRect>()
+        for ((key, unresolved) in diff.mergeConflicts) {
+            val row = (key ushr 32).toInt()
+            val col = (key and 0xFFFF_FFFFL).toInt()
+            val range = markableRange(sheet, diff, row, col) ?: continue
+            val mark = if (unresolved) MergeMark.CONFLICT else MergeMark.RESOLVED
+            mergeAnchors[CellRange.keyOf(row, col)] = mark
+            mergeRects.add(
+                MarkedRect(
+                    range.startRow, range.startCol, range.endRow, range.endCol,
+                    group = mark.ordinal, token = mark.ordinal, thin = mark == MergeMark.RESOLVED,
+                )
+            )
+        }
+
+        // Diff and merge use separate builds with their own membership check: diff marks share
+        // one group (0), which would collide with MergeMark.CONFLICT (ordinal 0) in one outline.
+        // All merge marks share one outline - the run token and the thin flag keep CONFLICT and
+        // RESOLVED apart, with CONFLICT painted over RESOLVED at equal coordinates.
+        val geo = geometryValue
+        val diffOutline = if (diffRects.isEmpty()) null else MarkAreaOutline.build(
+            geo.colX, geo.rowY, diffRects
+        ) { row, col, _ -> diffAnchors.contains(markAnchorKey(row, col)) }
+        val mergeOutline = if (mergeRects.isEmpty()) null else MarkAreaOutline.build(
+            geo.colX, geo.rowY, mergeRects
+        ) { row, col, group -> mergeAnchors[markAnchorKey(row, col)]?.ordinal == group }
+
+        markAreas = MarkAreas(diffAnchors, mergeAnchors, diffOutline, mergeOutline)
+    }
+
+    /**
+     * Cell range a mark key at ([row], [col]) covers, or `null` when the key contributes no
+     * area: outside the sheet, not the anchor of its merged region, or its anchor cell is hidden
+     * or a placeholder - the cells [paintCell] draws no mark for. A merged region is clamped to
+     * the sheet extent (the same clamp [paintCell] applies), so a region reaching past the last
+     * row/column cannot index the geometry arrays out of bounds.
+     */
+    private fun markableRange(sheet: SheetModel, diff: SheetDiffMarks, row: Int, col: Int): CellRange? {
+        if (row < 0 || col < 0 || row >= sheet.rowCount || col >= sheet.colCount) return null
+        if (sheet.isHidden(row) || sheet.isHiddenColumn(col)) return null
+        if (diff.isPlaceholderRow(row) || diff.isPlaceholderCol(col)) return null
+        val region = sheet.regionAt(row, col)
+        if (region != null) {
+            if (region.startRow != row || region.startCol != col) return null
+            return CellRange(
+                region.startRow,
+                region.startCol,
+                min(region.endRow, sheet.rowCount - 1),
+                min(region.endCol, sheet.colCount - 1),
+            )
+        }
+        return CellRange.single(row, col)
+    }
+
+    /** Key of the merged-region anchor holding cell ([row], [col]); `-1` outside the sheet. */
+    private fun markAnchorKey(row: Int, col: Int): Long {
+        val sheet = sheet ?: return -1L
+        if (row < 0 || col < 0 || row >= sheet.rowCount || col >= sheet.colCount) return -1L
+        val region = sheet.regionAt(row, col)
+        return if (region != null) region.anchorKey() else CellRange.keyOf(row, col)
     }
 
     // ------------------------------------------------------------------ line resizing
@@ -1444,9 +1575,9 @@ class XlsGridComponent : JComponent(), Scrollable {
 
     /**
      * Frozen-pane boundary: a 2px line on the trailing edge of the last frozen column and row at
-     * `[boundary-1, boundary]`, so the selection frame one pixel inside (`boundary-2`) and the
-     * active-cell outline stay clear of it. Painted above the cell contents and below the
-     * transient resize guide; nothing is drawn when the axis has no frozen lines.
+     * `[boundary-1, boundary]`, painted above the cell contents and the selection frame (which
+     * runs along the outside of a selected block) but below the transient resize guide; nothing
+     * is drawn when the axis has no frozen lines.
      */
     private fun paintFreezeBoundary(g2: Graphics2D, visible: Rectangle) {
         val sheet = sheet ?: return
@@ -1485,9 +1616,220 @@ class XlsGridComponent : JComponent(), Scrollable {
         val oldClip = g2.clip
         g2.clipRect(clip.x, clip.y, clip.width, clip.height)
         g2.translate(dx, dy)
+        val passGeometryClip = Rectangle(clip.x - dx, clip.y - dy, clip.width, clip.height)
         paintCells(g2, firstRow, lastRow, firstCol, lastCol)
+        paintMarkContours(g2, passGeometryClip)
+        paintSelectionFrames(
+            g2,
+            passGeometryClip,
+            firstRow,
+            lastRow,
+            firstCol,
+            lastCol,
+        )
         g2.translate(-dx, -dy)
         g2.clip = oldClip
+    }
+
+    /**
+     * Perimeter contours of the cached mark areas for one pass, in geometry coordinates.
+     * Painted after [paintCells] (so a contour lies over the cell text and the gap lines) and
+     * before [paintSelectionFrames]: the selection frame, the freeze boundary and the resize
+     * guide stay on top. Diff contour first, then the merge contour; a null outline is a no-op.
+     */
+    private fun paintMarkContours(g2: Graphics2D, passGeometryClip: Rectangle) {
+        val areas = markAreas
+        val diffOutline = areas.diffOutline
+        if (diffOutline != null) {
+            paintContour(g2, diffOutline, passGeometryClip) { token -> theme.markColor(DiffMark.entries[token]) }
+        }
+        val mergeOutline = areas.mergeOutline
+        if (mergeOutline != null) {
+            paintContour(g2, mergeOutline, passGeometryClip) { token -> theme.mergeColor(MergeMark.entries[token]) }
+        }
+    }
+
+    /**
+     * Draws the runs and corners of [outline] that intersect [clip] (the pass clip in geometry
+     * coordinates; the pass's Graphics2D clip already limits the pixels to the pass).
+     *
+     * Order: within `horizontal` and within `vertical` all thin runs come first, then all thick
+     * ones, then `corners`. A thin run is recognised by its thickness (`height` for horizontal,
+     * `width` for vertical); the separate thin->thick passes guarantee a thick `CONFLICT` band
+     * stays on top of a thin `RESOLVED` one regardless of the array order - even if the
+     * token-descending order placed the thin run after the thick one on a shared line, the thin
+     * pass still paints first. Inside one thickness the array order stands (smaller token last,
+     * on top). Runs are located by a binary search on the primary coordinate (first run whose
+     * band reaches into the clip) - no per-paint allocations, cost O(log N + visible runs).
+     */
+    private fun paintContour(
+        g2: Graphics2D,
+        outline: MarkAreaOutline,
+        clip: Rectangle,
+        colorOf: (Int) -> Color,
+    ) {
+        paintContourRuns(g2, outline.horizontal, clip, horizontal = true, thin = true, colorOf = colorOf)
+        paintContourRuns(g2, outline.horizontal, clip, horizontal = true, thin = false, colorOf = colorOf)
+        paintContourRuns(g2, outline.vertical, clip, horizontal = false, thin = true, colorOf = colorOf)
+        paintContourRuns(g2, outline.vertical, clip, horizontal = false, thin = false, colorOf = colorOf)
+        paintContourCorners(g2, outline.corners, clip, colorOf)
+    }
+
+    private fun paintContourRuns(
+        g2: Graphics2D,
+        runs: Array<MarkContourRun>,
+        clip: Rectangle,
+        horizontal: Boolean,
+        thin: Boolean,
+        colorOf: (Int) -> Color,
+    ) {
+        if (runs.isEmpty()) return
+        val lineStart = if (horizontal) clip.y else clip.x
+        val lineEnd = lineStart + (if (horizontal) clip.height else clip.width)
+        val crossStart = if (horizontal) clip.x else clip.y
+        val crossEnd = crossStart + (if (horizontal) clip.width else clip.height)
+        var low = 0
+        var high = runs.size - 1
+        var start = runs.size
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            val line = if (horizontal) runs[mid].y else runs[mid].x
+            if (line + MARK_CONTOUR_WIDTH > lineStart) {
+                start = mid
+                high = mid - 1
+            } else {
+                low = mid + 1
+            }
+        }
+        for (index in start until runs.size) {
+            val run = runs[index]
+            val line = if (horizontal) run.y else run.x
+            if (line >= lineEnd) break
+            val thickness = if (horizontal) run.height else run.width
+            if ((thickness == MARK_CONTOUR_THIN_WIDTH) != thin) continue
+            val cross = if (horizontal) run.x else run.y
+            val crossLength = if (horizontal) run.width else run.height
+            if (cross + crossLength <= crossStart || cross >= crossEnd) continue
+            g2.color = colorOf(run.token)
+            g2.fillRect(run.x, run.y, run.width, run.height)
+        }
+    }
+
+    private fun paintContourCorners(
+        g2: Graphics2D,
+        corners: Array<MarkContourCorner>,
+        clip: Rectangle,
+        colorOf: (Int) -> Color,
+    ) {
+        if (corners.isEmpty()) return
+        val clipRight = clip.x + clip.width
+        val clipBottom = clip.y + clip.height
+        var low = 0
+        var high = corners.size - 1
+        var start = corners.size
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            if (corners[mid].y >= clip.y) {
+                start = mid
+                high = mid - 1
+            } else {
+                low = mid + 1
+            }
+        }
+        for (index in start until corners.size) {
+            val corner = corners[index]
+            if (corner.y >= clipBottom) break
+            if (corner.x < clip.x || corner.x >= clipRight) continue
+            g2.color = colorOf(corner.token)
+            g2.fillRect(corner.x, corner.y, 1, 1)
+        }
+    }
+
+    /**
+     * Selection frame of every selected range and of the active cell: a [SELECTION_FRAME_WIDTH]
+     * band entirely outside the block, [SELECTION_FRAME_OVERSHOOT] screen pixels beyond its edge,
+     * drawn after the cells of the pass so neighbouring cells cannot cover it. Each range of a
+     * header selection gets its own frame (no bounding box); a single cell gets the outer frame
+     * too, and the active cell gets the same outer frame around its cell (or merged region), with
+     * no inner outline. At the top/left and bottom/right edges of the component the band moves
+     * inside the block so A1 and a whole-sheet selection stay closed - closure is decided by
+     * geometry, so hidden rows or columns on an edge count as that edge too. Only ranges
+     * intersecting the pass's row/column range are drawn, so a body block is left out of the
+     * frozen passes and vice versa; the overshoot band is trimmed to the pass quadrant clip
+     * exactly at the freeze line - the frozen quadrants clip the frame at the freeze line, so a
+     * frame ending on the last frozen row/column breaks there, which is intentional.
+     */
+    private fun paintSelectionFrames(
+        g2: Graphics2D,
+        passGeometryClip: Rectangle,
+        firstRow: Int,
+        lastRow: Int,
+        firstCol: Int,
+        lastCol: Int,
+    ) {
+        val geo = geometry
+        for (range in selectionRanges()) {
+            val norm = range.normalized()
+            val startRow = norm.startRow.coerceIn(0, geo.rowCount - 1)
+            val endRow = norm.endRow.coerceIn(startRow, geo.rowCount - 1)
+            val startCol = norm.startCol.coerceIn(0, geo.colCount - 1)
+            val endCol = norm.endCol.coerceIn(startCol, geo.colCount - 1)
+            paintRangeFrame(g2, startRow, endRow, startCol, endCol, passGeometryClip, firstRow, lastRow, firstCol, lastCol)
+        }
+        val sheet = sheet ?: return
+        val activeRow = activeRow.coerceIn(0, geo.rowCount - 1)
+        val activeCol = activeCol.coerceIn(0, geo.colCount - 1)
+        val activeRegion = sheet.regionAt(activeRow, activeCol)
+        val startRow = (activeRegion?.startRow ?: activeRow).coerceIn(0, geo.rowCount - 1)
+        val endRow = (activeRegion?.endRow ?: activeRow).coerceIn(startRow, geo.rowCount - 1)
+        val startCol = (activeRegion?.startCol ?: activeCol).coerceIn(0, geo.colCount - 1)
+        val endCol = (activeRegion?.endCol ?: activeCol).coerceIn(startCol, geo.colCount - 1)
+        paintRangeFrame(g2, startRow, endRow, startCol, endCol, passGeometryClip, firstRow, lastRow, firstCol, lastCol)
+    }
+
+    /**
+     * Outer frame of one cell range: [SELECTION_FRAME_WIDTH] screen pixel bands
+     * [SELECTION_FRAME_OVERSHOOT] pixels outside the range, closed inside the component by
+     * geometry. Skipped when the range lies outside this pass's row/column range or its bands
+     * do not meet [passGeometryClip].
+     */
+    private fun paintRangeFrame(
+        g2: Graphics2D,
+        startRow: Int,
+        endRow: Int,
+        startCol: Int,
+        endCol: Int,
+        passGeometryClip: Rectangle,
+        firstRow: Int,
+        lastRow: Int,
+        firstCol: Int,
+        lastCol: Int,
+    ) {
+        if (endRow < firstRow || startRow > lastRow || endCol < firstCol || startCol > lastCol) return
+        val geo = geometry
+        val band = SELECTION_FRAME_WIDTH
+        val overshoot = SELECTION_FRAME_OVERSHOOT
+        val x1 = geo.colX[startCol]
+        val y1 = geo.rowY[startRow]
+        val x2 = geo.colX[endCol + 1]
+        val y2 = geo.rowY[endRow + 1]
+        if (x2 <= x1 || y2 <= y1) return
+        val left = if (x1 - overshoot < 0) 0 else x1 - overshoot
+        val top = if (y1 - overshoot < 0) 0 else y1 - overshoot
+        val right = if (x2 + overshoot > geo.totalWidth) x2 else x2 + overshoot
+        val bottom = if (y2 + overshoot > geo.totalHeight) y2 else y2 + overshoot
+        if (right <= passGeometryClip.x || left >= passGeometryClip.x + passGeometryClip.width ||
+            bottom <= passGeometryClip.y || top >= passGeometryClip.y + passGeometryClip.height
+        ) {
+            return
+        }
+        g2.color = theme.activeCellOutline
+        val frameWidth = right - left
+        val frameHeight = bottom - top
+        g2.fillRect(left, top, band, frameHeight)
+        g2.fillRect(right - band, top, band, frameHeight)
+        g2.fillRect(left, top, frameWidth, band)
+        g2.fillRect(left, bottom - band, frameWidth, band)
     }
 
     private fun paintCells(g2: Graphics2D, firstRow: Int, lastRow: Int, firstCol: Int, lastCol: Int) {
@@ -1549,7 +1891,7 @@ class XlsGridComponent : JComponent(), Scrollable {
         }
 
         // Merge view: an unresolved conflict gets a stronger tint than a diff mark; a resolved
-        // one stays tint-free (only its outline below) so handled spots do not shout.
+        // one stays tint-free (its contour is painted by the pass) so handled spots do not shout.
         val mergeMark = diff?.mergeCellMark(row, col)
         if (mergeMark == MergeMark.CONFLICT) {
             g2.color = theme.mergeTint(mergeMark)
@@ -1582,82 +1924,148 @@ class XlsGridComponent : JComponent(), Scrollable {
 
         if (style.borders.visible) paintBorders(g2, rect, style.borders)
 
+        val diffMark = diff?.cellMark(row, col)
+        paintInternalMarkEdges(g2, rect, row, col, endRow, endCol, diffMark, mergeMark)
+
         if (cell != null && cell.text.isNotEmpty() &&
             !(isEditing && row == editRow && col == editCol)
         ) {
             paintText(g2, cell, style, rect)
         }
 
-        val outlineMark = diff?.cellMark(row, col)
-        if (outlineMark != null) {
-            g2.color = theme.markColor(outlineMark)
-            g2.stroke = BasicStroke(MARK_OUTLINE_WIDTH)
-            g2.drawRect(rect.x + 1, rect.y + 1, max(rect.width - 3, 0), max(rect.height - 3, 0))
-            g2.stroke = BasicStroke(1f)
-        }
-
-        if (mergeMark != null) {
-            g2.color = theme.mergeColor(mergeMark)
-            g2.stroke = BasicStroke(if (mergeMark == MergeMark.CONFLICT) MARK_OUTLINE_WIDTH else 1f)
-            g2.drawRect(rect.x + 1, rect.y + 1, max(rect.width - 3, 0), max(rect.height - 3, 0))
-            g2.stroke = BasicStroke(1f)
-        }
-
-        // Full rectangle around the selected range, drawn only for cells that actually belong to
-        // it (otherwise the sides would run along the whole column/row outside the selection).
-        if (selectedBlock != null && selectedBlock.rowCount * selectedBlock.colCount > 1) {
-            val topEdge = row == selectedBlock.startRow
-            val bottomEdge = endRow == selectedBlock.endRow
-            val leftEdge = col == selectedBlock.startCol
-            val rightEdge = endCol == selectedBlock.endCol
-            if (topEdge || bottomEdge || leftEdge || rightEdge) {
-                g2.color = theme.activeCellOutline
-                g2.stroke = BasicStroke(1.5f)
-                val inset = 1
-                val x1 = rect.x + inset
-                val y1 = rect.y + inset
-                val x2 = rect.x + rect.width - 1 - inset
-                val y2 = rect.y + rect.height - 1 - inset
-                if (topEdge) g2.drawLine(x1, y1, x2, y1)
-                if (bottomEdge) g2.drawLine(x1, y2, x2, y2)
-                if (leftEdge) g2.drawLine(x1, y1, x1, y2)
-                if (rightEdge) g2.drawLine(x2, y1, x2, y2)
-                g2.stroke = BasicStroke(1f)
-            }
-        }
-
         if (diff != null) {
-            val gapStroke = BasicStroke(1f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 1f, floatArrayOf(2f, 2f), 0f)
             if (diff.startsRowRange(row)) {
                 g2.color = theme.gapLine
-                g2.stroke = gapStroke
+                g2.stroke = MARK_DASH_STROKE
                 g2.drawLine(rect.x, rect.y, rect.x + rect.width - 1, rect.y)
                 g2.stroke = BasicStroke(1f)
             }
             if (diff.startsColRange(col)) {
                 g2.color = theme.gapLine
-                g2.stroke = gapStroke
+                g2.stroke = MARK_DASH_STROKE
                 g2.drawLine(rect.x, rect.y, rect.x, rect.y + rect.height - 1)
                 g2.stroke = BasicStroke(1f)
             }
         }
 
-        // Bold adaptive outline of the active cell, on top of selection tint, diff outlines
-        // and gap markers.
-        if (row == activeRow && col == activeCol) {
-            g2.color = theme.activeCellOutline
-            g2.stroke = BasicStroke(3f)
-            g2.drawRect(rect.x + 2, rect.y + 2, max(rect.width - 4, 0), max(rect.height - 4, 0))
-            g2.stroke = BasicStroke(1f)
-        }
-
-        // The outline of the current search hit comes last of all: a hit that is also the
-        // active cell would otherwise lose its search outline to the bold active one.
+        // The outline of the current search hit is one of the marks painted with the cell:
+        // the selection frames of the pass, the active cell frame included, are painted after
+        // the cells and cover it only where the frame band closes inside the block at a sheet
+        // edge - an accepted compromise, the frame then wins the sides it covers.
         if (hasSearch && searchKey == currentSearchMatch) {
             g2.color = theme.searchCurrent
             g2.stroke = BasicStroke(MARK_OUTLINE_WIDTH)
             g2.drawRect(rect.x + 1, rect.y + 1, max(rect.width - 3, 0), max(rect.height - 3, 0))
             g2.stroke = BasicStroke(1f)
+        }
+    }
+
+    /**
+     * Dashed internal border between two cells of one mark area. The right edge is dashed along
+     * every contiguous run of rows `row..endRow` whose neighbour at `endCol + 1` belongs to the
+     * same group; the bottom edge along every contiguous run of columns `col..endCol` whose
+     * neighbour at `endRow + 1` does. A single cell therefore checks its one neighbour per edge
+     * as before, while a merged region with a partially marked side gets the dash exactly on the
+     * span its contour leaves open (the contour builder tests the neighbour row by row and column
+     * by column too). The stroke is 1px, dashed 2/2, in the colour of the current (left/top)
+     * cell's mark; membership resolves each neighbour through [markAnchorKey] against the cached
+     * [markAreas] (diff: anchor set; merge: same mark ordinal = same group), so a neighbour
+     * outside the sheet or in another group draws nothing. Layer: on top of the fill, gridlines
+     * and cell borders, below the text and below the selection frame. Diff edge first, merge edge
+     * second. Reads the cache without rebuilding; a no-op when the cell carries no mark or the
+     * cache is empty.
+     */
+    private fun paintInternalMarkEdges(
+        g2: Graphics2D,
+        rect: Rectangle,
+        row: Int,
+        col: Int,
+        endRow: Int,
+        endCol: Int,
+        diffMark: DiffMark?,
+        mergeMark: MergeMark?,
+    ) {
+        if (diffMark == null && mergeMark == null) return
+        val right = rect.x + rect.width - 1
+        val bottom = rect.y + rect.height - 1
+        val areas = markAreas
+        if (diffMark != null && areas.diffAnchors.isNotEmpty()) {
+            val anchors = areas.diffAnchors
+            g2.color = theme.markColor(diffMark)
+            g2.stroke = MARK_DASH_STROKE
+            paintInternalRightEdge(g2, right, row, endRow, endCol) { r, c -> anchors.contains(markAnchorKey(r, c)) }
+            paintInternalBottomEdge(g2, bottom, endRow, col, endCol) { r, c -> anchors.contains(markAnchorKey(r, c)) }
+            g2.stroke = BasicStroke(1f)
+        }
+        if (mergeMark != null && areas.mergeAnchors.isNotEmpty()) {
+            val anchors = areas.mergeAnchors
+            val mark = mergeMark
+            g2.color = theme.mergeColor(mergeMark)
+            g2.stroke = MARK_DASH_STROKE
+            paintInternalRightEdge(g2, right, row, endRow, endCol) { r, c ->
+                anchors[markAnchorKey(r, c)]?.ordinal == mark.ordinal
+            }
+            paintInternalBottomEdge(g2, bottom, endRow, col, endCol) { r, c ->
+                anchors[markAnchorKey(r, c)]?.ordinal == mark.ordinal
+            }
+            g2.stroke = BasicStroke(1f)
+        }
+    }
+
+    /**
+     * Vertical dashed run along the right edge [x] of a region: one continuous segment per run of
+     * consecutive rows in `row..endRow` whose neighbour at `endCol + 1` satisfies [member]. A run
+     * of rows with zero height (hidden rows) draws nothing.
+     */
+    private inline fun paintInternalRightEdge(
+        g2: Graphics2D,
+        x: Int,
+        row: Int,
+        endRow: Int,
+        endCol: Int,
+        member: (row: Int, col: Int) -> Boolean,
+    ) {
+        var r = row
+        while (r <= endRow) {
+            if (!member(r, endCol + 1)) {
+                r++
+                continue
+            }
+            val start = r
+            while (r < endRow && member(r + 1, endCol + 1)) r++
+            val top = geometry.rowY[start]
+            val bottom = geometry.rowY[r + 1] - 1
+            if (bottom >= top) g2.drawLine(x, top, x, bottom)
+            r++
+        }
+    }
+
+    /**
+     * Horizontal dashed run along the bottom edge [y] of a region: one continuous segment per run
+     * of consecutive columns in `col..endCol` whose neighbour at `endRow + 1` satisfies [member].
+     * A run of columns with zero width (hidden columns) draws nothing.
+     */
+    private inline fun paintInternalBottomEdge(
+        g2: Graphics2D,
+        y: Int,
+        endRow: Int,
+        col: Int,
+        endCol: Int,
+        member: (row: Int, col: Int) -> Boolean,
+    ) {
+        val below = endRow + 1
+        var c = col
+        while (c <= endCol) {
+            if (!member(below, c)) {
+                c++
+                continue
+            }
+            val start = c
+            while (c < endCol && member(below, c + 1)) c++
+            val left = geometry.colX[start]
+            val right = geometry.colX[c + 1] - 1
+            if (right >= left) g2.drawLine(left, y, right, y)
+            c++
         }
     }
 
@@ -1924,6 +2332,9 @@ class XlsGridComponent : JComponent(), Scrollable {
         const val MIN_FONT_SIZE = 5
         const val MAX_PREPAINTED_REGIONS = 4_000
         const val MARK_OUTLINE_WIDTH = 2f
+
+        /** 1px 2/2 dashed stroke of the internal mark-area borders and the compressed-range gap lines. */
+        val MARK_DASH_STROKE = BasicStroke(1f, BasicStroke.CAP_BUTT, BasicStroke.JOIN_MITER, 1f, floatArrayOf(2f, 2f), 0f)
 
         /** Distance in pixels from a row/column border that still hits that border. */
         const val RESIZE_HOT_PX = 3

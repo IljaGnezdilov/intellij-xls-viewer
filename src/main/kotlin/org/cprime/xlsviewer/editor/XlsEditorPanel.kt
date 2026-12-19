@@ -310,6 +310,7 @@ class XlsEditorPanel(
         }
         chrome.rowHeader.repaint()
         chrome.columnHeader.repaint()
+        chrome.corner.repaint()
     }
 
     /** Applies a write that arrived while a save or a structural render was running. */

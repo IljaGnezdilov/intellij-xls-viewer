@@ -62,6 +62,8 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
   `Ctrl+PgUp` / `Ctrl+PgDn`;
 - hidden sheets are marked in the list;
 - sheet tab colors of `.xlsx` workbooks are shown as a strip under the tab;
+- the selected tab is highlighted like the selected row and column headers: a solid fill
+  with a contrasting label;
 - the selected sheet, cell and zoom level are remembered across IDE restarts;
 - in an editable workbook: double-click a tab to rename the sheet, right-click a
   tab for "Rename sheet" / "Delete sheet", and the `+` tab after the last sheet
@@ -73,8 +75,9 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
   `Shift`+click to extend from the anchor, `Ctrl`/`⌘`+click to add or remove a
   row/column (adjacent ranges merge), and click the corner to select the whole sheet;
   only one axis is selected at a time — an operation on the other axis replaces the
-  selection; the selected headers are highlighted and every contiguous range gets an
-  accent frame;
+  selection; the selected headers get an Excel-like solid accent fill with a contrasting
+  (usually white) label — no frame around the range — and selecting the whole sheet highlights
+  the corner too;
 - `Ctrl+C` copies the selection as TSV, as an HTML table and as a rich block, and
   `Ctrl+V` pastes it back with cell formatting (`⌘C` / `⌘V` on macOS); the HTML
   table also pastes into Excel, LibreOffice and Google Sheets with its
@@ -283,8 +286,10 @@ against an `.xlsx` one) are supported too.
 - **Markers** — a round dot the height of a capital letter right after the label:
   - yellow — changed, green — added, red — deleted;
   - on sheet tabs, in row and column headers.
-- **Outlines** — only on changed cells (yellow); added and deleted
-  rows/columns are not outlined.
+- **Outlines** — 4-connected marked cells share one 2 px contour that sits right on
+  the cell borders (no gaps between neighbouring cells), yellow for changed, green for
+  added and red for deleted cells, with a dashed line between the cells inside an
+  area; added and deleted rows/columns are not outlined.
 - Translucent band fills: yellow — changed row/column, green — added, red —
   deleted.
 - **"Only changes"** — collapsed view: only changed rows and columns are shown
@@ -409,7 +414,8 @@ incoming file.
   ancestor shows two source panes, not three.
 - The result grid has one-sided changes already applied. A cell both sides changed differently is
   a **conflict** — an orange tint plus a thick outline; a resolved conflict keeps a thin outline
-  until the merge is applied.
+  until the merge is applied. Touching conflicts share one outline, and a conflict next to a
+  resolved cell keeps its thick outline over the thin one.
 - Right-click a cell or a block in the result for "Take our value" / "Take their value". "All
   ours" / "All theirs" in the toolbar resolve every conflict of the whole workbook at once, and
   the `‹` `›` buttons walk the conflicts of the current sheet, wrapping at the ends.

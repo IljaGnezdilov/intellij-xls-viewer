@@ -17,7 +17,7 @@ class SheetDiffMarks(
     /** Mark per aligned column, null when unchanged or missing on this side. */
     private val colMarks: Array<DiffMark?>,
     /** Changed cells only, keyed by aligned coordinates. */
-    private val changedCells: Map<Long, DiffMark>,
+    internal val changedCells: Map<Long, DiffMark>,
     private val placeholderRows: BooleanArray,
     private val placeholderCols: BooleanArray,
     /** 1-based row numbers to render in the row header, 0 for placeholders. */
@@ -31,7 +31,7 @@ class SheetDiffMarks(
      * Merge conflicts of a merge view, keyed by [CellRange.keyOf]; `true` means the conflict is
      * still unresolved. Empty for every diff and viewer model.
      */
-    private val mergeConflicts: Map<Long, Boolean> = emptyMap(),
+    internal val mergeConflicts: Map<Long, Boolean> = emptyMap(),
 ) {
     fun rowMark(row: Int): DiffMark? = rowMarks.getOrNull(row)
 
@@ -65,4 +65,8 @@ class SheetDiffMarks(
 
     val hasAnyMark: Boolean
         get() = rowMarks.any { it != null } || colMarks.any { it != null } || changedCells.isNotEmpty()
+
+    /** True when any cell carries a diff or merge cell mark (row/column marks do not count). */
+    internal val hasAnyCellMark: Boolean
+        get() = changedCells.isNotEmpty() || mergeConflicts.isNotEmpty()
 }

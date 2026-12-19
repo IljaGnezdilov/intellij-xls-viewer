@@ -87,10 +87,37 @@ class GridSearchMarkTest {
         val theme = XlsTheme.current(false)
         val marked = paint(grid)
 
-        // The search outline is drawn after the bold active outline, so the theme colour
-        // survives on the rect edge even where both outlines land on the same cell.
+        // The search outline is drawn with the cell, so the theme colour survives on the rect
+        // edge even where the active cell frame surrounds the same cell; the bottom edge is
+        // checked because the selection frame of the merged title covers the top one.
         val cx = titleRect.x + titleRect.width / 2
-        assertEquals(theme.searchCurrent.rgb, marked.getRGB(cx, titleRect.y + 1))
+        assertEquals(theme.searchCurrent.rgb, marked.getRGB(cx, titleRect.y + titleRect.height - 2))
+    }
+
+    @Test
+    fun `the frame closing inside the left edge covers the current hit outline sides`() {
+        // The parser pads a small sheet to 50x12, so the sample's last content row is not the
+        // sheet bottom; column 0 is the edge that closes the frame band. A current hit there
+        // that is also the active cell loses its outline on the closed side, keeps it elsewhere.
+        val leftKey = CellRange.keyOf(5, 0) // a product cell of column 0, inside the viewport
+        val grid = XlsGridComponent()
+        grid.setSheet(sheet, 1f)
+        grid.searchMatches = (matches + leftKey).also { it.sort() }
+        grid.currentSearchMatch = leftKey
+        grid.selectCell(5, 0) // the hit is the active cell too, so its frame wraps the same cell
+        grid.size = Dimension(WIDTH, HEIGHT)
+        val hitRect = grid.geometry.rectOf(5, 0, 5, 0)
+
+        val theme = XlsTheme.current(false)
+        val marked = paint(grid)
+
+        // Both sides of the compromise: the frame band that closes inside the block wins the
+        // outline side it covers (left at column 0), while the opposite non-edge sides of the
+        // hit keep the outline colour.
+        val cx = hitRect.x + hitRect.width / 2
+        assertEquals(theme.activeCellOutline.rgb, marked.getRGB(hitRect.x + 1, hitRect.y + hitRect.height / 2))
+        assertEquals(theme.searchCurrent.rgb, marked.getRGB(cx, hitRect.y + 1))
+        assertEquals(theme.searchCurrent.rgb, marked.getRGB(cx, hitRect.y + hitRect.height - 2))
     }
 
     private fun unmarkedGrid(): XlsGridComponent = XlsGridComponent().apply {

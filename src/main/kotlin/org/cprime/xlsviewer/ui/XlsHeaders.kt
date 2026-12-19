@@ -3,6 +3,7 @@ package org.cprime.xlsviewer.ui
 import com.intellij.util.ui.GraphicsUtil
 import com.intellij.util.ui.JBUI
 import com.intellij.util.ui.UIUtil
+import org.cprime.xlsviewer.model.CellRange
 import org.cprime.xlsviewer.model.HeaderSelection
 import org.cprime.xlsviewer.model.SheetTab
 import java.awt.Color
@@ -29,6 +30,18 @@ import javax.swing.JTextField
 import javax.swing.KeyStroke
 import javax.swing.SwingUtilities
 import kotlin.math.min
+
+/**
+ * Colour of a row or column header label. A selected header band inverts its label to
+ * [XlsTheme.headerSelectionForeground] - the spare "+" included, because the selection fill wins
+ * over the accent marker of the spare line. An unselected spare line keeps its accent "+", every
+ * other unselected label uses [XlsTheme.headerForeground].
+ */
+internal fun headerLabelColor(theme: XlsTheme, selected: Boolean, spare: Boolean): Color = when {
+    selected -> theme.headerSelectionForeground
+    spare -> theme.accent
+    else -> theme.headerForeground
+}
 
 /** Row numbers on the left of the grid, with frozen rows pinned to the top. */
 class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
@@ -189,7 +202,9 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
         val range = if (header != null) grid.rowHeaderRange(row) else null
         val selected = range != null || (header == null && row in grid.selection.startRow..grid.selection.endRow)
         if (selected) {
-            g2.color = grid.theme.headerSelection
+            // Excel-like marker: a solid fill of the whole header band plus the inverted label.
+            // There is no accent frame around a row header range any more.
+            g2.color = grid.theme.headerSelectionBackground
             g2.fillRect(0, y, width, height)
         }
 
@@ -198,7 +213,7 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
         val spare = grid.isSpareRow(row)
         val label = grid.rowHeaderLabel(row)
         if (label != null) {
-            g2.color = if (spare) grid.theme.accent else grid.theme.headerForeground
+            g2.color = headerLabelColor(grid.theme, selected, spare)
             val textWidth = metrics.stringWidth(label)
             // The "+" marker of the virtual spare row is centred; row numbers stay right-aligned.
             val x = if (spare) (width - dotSpace - textWidth) / 2 else width - 7 - dotSpace - textWidth
@@ -221,17 +236,11 @@ class XlsRowHeader(private val grid: XlsGridComponent) : JComponent() {
             for (step in -1..1) g2.fillRect(4, centerY + step * 4 - 1, 2, 2)
         }
 
+        // A selected band is one solid fill without internal separators; the unselected neighbour
+        // below keeps its own bottom grid line.
         if (!selected) {
             g2.color = grid.theme.gridLine
             g2.drawLine(0, y + height - 1, width, y + height - 1)
-        }
-
-        if (range != null) {
-            g2.color = grid.theme.accent
-            g2.drawLine(0, y, 0, y + height - 1)
-            g2.drawLine(width - 1, y, width - 1, y + height - 1)
-            if (row == range.first) g2.drawLine(0, y, width - 1, y)
-            if (row == range.last) g2.drawLine(0, y + height - 1, width - 1, y + height - 1)
         }
     }
 }
@@ -417,7 +426,9 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
         val range = if (header != null) grid.columnHeaderRange(col) else null
         val selected = range != null || (header == null && col in grid.selection.startCol..grid.selection.endCol)
         if (selected) {
-            g2.color = grid.theme.headerSelection
+            // Excel-like marker: a solid fill of the whole header band plus the inverted label.
+            // There is no accent frame around a column header range any more.
+            g2.color = grid.theme.headerSelectionBackground
             g2.fillRect(x, 0, width, height)
         }
 
@@ -431,7 +442,7 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
         val startX = x + (width - groupWidth) / 2
 
         if (label != null) {
-            g2.color = if (spare) grid.theme.accent else grid.theme.headerForeground
+            g2.color = headerLabelColor(grid.theme, selected, spare)
             val baseline = (height + metrics.ascent - metrics.descent) / 2
             g2.drawString(label, startX, baseline)
         }
@@ -449,22 +460,21 @@ class XlsColumnHeader(private val grid: XlsGridComponent) : JComponent() {
             for (step in -1..1) g2.fillRect(centerX + step * 4 - 1, 3, 2, 2)
         }
 
+        // A selected band is one solid fill without internal separators; the unselected neighbour
+        // to the right keeps its own trailing grid line.
         if (!selected) {
             g2.color = grid.theme.gridLine
             g2.drawLine(x + width - 1, 0, x + width - 1, height)
         }
-
-        if (range != null) {
-            g2.color = grid.theme.accent
-            g2.drawLine(x, 0, x, height - 1)
-            g2.drawLine(x + width - 1, 0, x + width - 1, height - 1)
-            if (col == range.first) g2.drawLine(x, 0, x + width - 1, 0)
-            if (col == range.last) g2.drawLine(x, height - 1, x + width - 1, height - 1)
-        }
     }
 }
 
-/** Small box above the row numbers. */
+/**
+ * Small box above the row numbers. Its whole-sheet highlight is part of the header-selection
+ * contract: like the owner-drawn selection bands it stays plain while
+ * [XlsGridComponent.headerSelectionEnabled] is off, so panes that resolve per cell (the merge
+ * panes) never light it up on a whole-sheet selection.
+ */
 class XlsCorner(private val grid: XlsGridComponent) : JComponent() {
     init {
         isOpaque = false
@@ -479,10 +489,30 @@ class XlsCorner(private val grid: XlsGridComponent) : JComponent() {
 
     override fun getPreferredSize(): Dimension = Dimension(grid.rowHeaderWidth(), grid.headerHeight())
 
+    /**
+     * True when the whole sheet is selected, as in Excel after a click on the corner: no row or
+     * column header selection is active and the cell selection covers every line of the shown
+     * sheet. The comparison uses [XlsGridComponent.sheet]'s own extent, so the spare trailing
+     * row/column of an editable (padded) sheet is included - [XlsGridComponent.selectAllCells]
+     * selects `0 until rowCount` x `0 until colCount` of that model. A single cell of a 1x1 sheet
+     * has the same selection and is indistinguishable from a whole-sheet selection.
+     *
+     * The highlight is part of the header-selection contract and is gated on
+     * [XlsGridComponent.headerSelectionEnabled]: a grid that never performs a header selection
+     * (the merge panes) never highlights the corner, even when a whole-sheet selection matches
+     * on a 1x1 sheet or a merged region covering the whole sheet.
+     */
+    private fun wholeSheetSelected(): Boolean {
+        val sheet = grid.sheet ?: return false
+        if (!grid.headerSelectionEnabled) return false
+        if (grid.headerSelection != null) return false
+        return grid.selection == CellRange(0, 0, sheet.rowCount - 1, sheet.colCount - 1)
+    }
+
     override fun paintComponent(g: Graphics) {
         val g2 = g.create() as Graphics2D
         try {
-            g2.color = grid.theme.headerBackground
+            g2.color = if (wholeSheetSelected()) grid.theme.headerSelectionBackground else grid.theme.headerBackground
             g2.fillRect(0, 0, width, height)
             g2.color = grid.theme.separator
             g2.drawLine(width - 1, 0, width - 1, height)
@@ -496,8 +526,11 @@ class XlsCorner(private val grid: XlsGridComponent) : JComponent() {
 /**
  * Excel-like sheet tabs at the bottom, with an inline rename editor and a trailing "+" tab.
  *
- * The strip is owner-drawn: the selected tab is highlighted with an accent strip, tab colors of
- * `.xlsx` workbooks are drawn along the bottom edge, and diff marks are shown as dots. The "+"
+ * The strip is owner-drawn: the selected tab is filled with [XlsTheme.headerSelectionBackground]
+ * and its label is inverted to [XlsTheme.headerSelectionForeground] - the same marker as the
+ * selected row/column headers, with no accent strip. Tab colors of `.xlsx` workbooks are drawn
+ * along the bottom edge over the selected fill, and diff marks are shown as dots. Labels use
+ * desktop text antialiasing via [GraphicsUtil.setupAntialiasing], like the grid headers. The "+"
  * tab is part of the scrollable layout (it follows the last sheet), so it moves out of view when
  * a workbook has more tabs than fit, exactly like the sheets themselves.
  */
@@ -598,11 +631,7 @@ class XlsSheetTabs : JComponent() {
                 repaint()
             }
         })
-        addMouseWheelListener { event ->
-            if (tabsLayout.isEmpty()) return@addMouseWheelListener
-            offset = (offset - event.unitsToScroll * 24).coerceIn(0, maxOffset())
-            repaint()
-        }
+        addMouseWheelListener { event -> scrollWheel(event.unitsToScroll) }
     }
 
     override fun getPreferredSize(): Dimension {
@@ -613,6 +642,9 @@ class XlsSheetTabs : JComponent() {
     override fun paintComponent(g: Graphics) {
         val g2 = g.create() as Graphics2D
         try {
+            // See XlsRowHeader.paintComponent: desktop text hints like JBTable.paint; shape
+            // antialiasing stays off, so the 1px separators remain crisp.
+            GraphicsUtil.setupAntialiasing(g2)
             g2.color = theme.tabBackground
             g2.fillRect(0, 0, width, height)
             g2.color = theme.separator
@@ -628,20 +660,17 @@ class XlsSheetTabs : JComponent() {
                     continue
                 }
                 val selected = entry.sheetIndex == selectedIndex
-                g2.color = if (selected) theme.tabSelected else theme.tabBackground
+                // The selected tab uses the header-selection marker: solid fill + inverted label.
+                g2.color = if (selected) theme.headerSelectionBackground else theme.tabBackground
                 g2.fillRect(bounds.x, bounds.y, bounds.width, bounds.height)
-                if (selected) {
-                    g2.color = theme.accent
-                    g2.fillRect(bounds.x, bounds.y, bounds.width, 2)
-                }
                 entry.tabColor?.let { argb ->
-                    // Excel draws a colored strip along the bottom edge of a tab.
+                    // Excel draws a colored strip along the bottom edge of a tab, over the selected fill.
                     g2.color = Color(argb, true)
                     g2.fillRect(bounds.x, bounds.y + bounds.height - 3, bounds.width, 3)
                 }
                 // The inline editor covers the label while the name is being typed.
                 if (entry.sheetIndex == renamingIndex) continue
-                g2.color = if (selected) theme.accent else theme.tabForeground
+                g2.color = if (selected) theme.headerSelectionForeground else theme.tabForeground
                 val label = entry.name
                 val textWidth = metrics.stringWidth(label)
                 val mark = entry.mark
@@ -736,6 +765,18 @@ class XlsSheetTabs : JComponent() {
         tabsLayout = layoutTabs(metrics)
     }
 
+    /**
+     * Scrolls the tab strip for one wheel event; [unitsToScroll] is the raw wheel delta. The
+     * wheel rotated TOWARD the user (positive `unitsToScroll` on the Windows JDK convention)
+     * scrolls toward the later sheet tabs; away from the user scrolls back. The sign was
+     * inverted here on 2026-12 at the user's request - do not flip it back.
+     */
+    internal fun scrollWheel(unitsToScroll: Int) {
+        if (tabsLayout.isEmpty()) return
+        offset = (offset + unitsToScroll * 24).coerceIn(0, maxOffset())
+        repaint()
+    }
+
     // ------------------------------------------------------------------ inline rename
 
     private fun installRenameEditor() {
@@ -778,9 +819,9 @@ class XlsSheetTabs : JComponent() {
         renamingIndex = index
         renameEditor.text = sheet.name
         renameEditor.font = UIUtil.getLabelFont()
-        renameEditor.background = theme.tabSelected
-        renameEditor.foreground = theme.tabForeground
-        renameEditor.caretColor = theme.tabForeground
+        renameEditor.background = theme.headerSelectionBackground
+        renameEditor.foreground = theme.headerSelectionForeground
+        renameEditor.caretColor = theme.headerSelectionForeground
         renameEditor.border = BorderFactory.createLineBorder(theme.accent, 1)
         renameEditor.setBounds(
             bounds.x + 1,
@@ -842,6 +883,9 @@ class XlsSheetTabs : JComponent() {
         if (tabsLayout.isEmpty()) tabsLayout = layoutTabs(getFontMetrics(UIUtil.getLabelFont()))
         return tabsLayout.firstOrNull { it.isAdd }?.bounds
     }
+
+    /** Test hook: the horizontal scroll offset the strip is currently scrolled to. */
+    internal fun offsetForTests(): Int = offset
 
     private data class TabEntry(
         val sheetIndex: Int,

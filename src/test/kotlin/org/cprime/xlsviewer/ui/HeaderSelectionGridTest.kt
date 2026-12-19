@@ -229,7 +229,9 @@ class HeaderSelectionGridTest {
         grid.headerPressed(Axis.ROWS, 2, shift = false, toggle = false)
         grid.setSheet(sheet, 1f)
         assertNull(grid.headerSelection)
-        assertEquals(CellRange.single(0, 0), grid.selection)
+        // setSheet normalises the initial selection to the merged region at (0, 0),
+        // the same way updateSheet does; the sample's title row is merged (0,0)-(0,5).
+        assertEquals(CellRange(0, 0, 0, 5), grid.selection)
     }
 
     @Test
