@@ -73,8 +73,9 @@ License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PAR
   `Shift`+click to extend from the anchor, `Ctrl`/`⌘`+click to add or remove a
   row/column (adjacent ranges merge), and click the corner to select the whole sheet;
   only one axis is selected at a time — an operation on the other axis replaces the
-  selection; the selected headers are highlighted and every contiguous range gets an
-  accent frame;
+  selection; the selected headers get an Excel-like solid accent fill with a contrasting
+  (usually white) label — no frame around the range — and selecting the whole sheet highlights
+  the corner too;
 - `Ctrl+C` copies the selection as TSV, as an HTML table and as a rich block, and
   `Ctrl+V` pastes it back with cell formatting (`⌘C` / `⌘V` on macOS); the HTML
   table also pastes into Excel, LibreOffice and Google Sheets with its

@@ -20,7 +20,19 @@ class XlsTheme private constructor(
     val gridLine: Color,
     val headerBackground: Color,
     val headerForeground: Color,
-    val headerSelection: Color,
+    /**
+     * Solid fill of a selected row/column header band: [accent] blended 18% towards black
+     * ([HEADER_SELECTION_SHADE]), so the inverted white label stays readable. It does not depend on
+     * [originalColors] - the accent comes from the IDE theme, and in the "use Excel colors" mode
+     * the blue stays visible on the light grey header background.
+     */
+    val headerSelectionBackground: Color,
+    /**
+     * Label colour inside a selected header band, inverted against
+     * [headerSelectionBackground] through [headerSelectionText]: white for the standard accent,
+     * black for an anomalously light accent.
+     */
+    val headerSelectionForeground: Color,
     val selectionFill: Color,
     val selectionOutline: Color,
     val defaultText: Color,
@@ -105,6 +117,12 @@ class XlsTheme private constructor(
         /** Stronger than [SEARCH_TINT_ALPHA]: the active hit has to stand out from the other matches. */
         private const val SEARCH_CURRENT_TINT_ALPHA = 110
 
+        /** Share of black blended into [accent] for the selected header band, darkening it for white text. */
+        private const val HEADER_SELECTION_SHADE = 0.18
+
+        /** Relative luminance above which a selected header band takes black text instead of white. */
+        private const val HEADER_SELECTION_TEXT_THRESHOLD = 0.55f
+
         fun current(originalColors: Boolean): XlsTheme {
             val dark = !JBColor.isBright()
             val sheetBackground = if (originalColors) Color.WHITE else UIUtil.getPanelBackground()
@@ -115,6 +133,7 @@ class XlsTheme private constructor(
             val accent = UIManager.getColor("Component.focusColor")?.takeIf { it.alpha > 0 }
                 ?: Color(0x35, 0x7A, 0xD6)
             val selectionBase = UIManager.getColor("Table.selectionBackground")?.takeIf { it.alpha > 0 } ?: accent
+            val headerSelectionBackground = blend(accent, Color.BLACK, HEADER_SELECTION_SHADE)
             return XlsTheme(
                 originalColors = originalColors,
                 dark = dark,
@@ -122,7 +141,8 @@ class XlsTheme private constructor(
                 gridLine = gridLine,
                 headerBackground = headerBackground,
                 headerForeground = headerForeground,
-                headerSelection = Color(selectionBase.red, selectionBase.green, selectionBase.blue, 110),
+                headerSelectionBackground = headerSelectionBackground,
+                headerSelectionForeground = headerSelectionText(headerSelectionBackground),
                 selectionFill = Color(selectionBase.red, selectionBase.green, selectionBase.blue, SELECTION_ALPHA),
                 selectionOutline = selectionBase,
                 defaultText = defaultText,
@@ -155,6 +175,13 @@ class XlsTheme private constructor(
                 (base.blue + (other.blue - base.blue) * r).toInt().coerceIn(0, 255),
             )
         }
+
+        /**
+         * Label colour of a selected header band on [background]: white for the usual dark accent,
+         * black when the relative luminance is above [HEADER_SELECTION_TEXT_THRESHOLD].
+         */
+        fun headerSelectionText(background: Color): Color =
+            if (luminance(background) > HEADER_SELECTION_TEXT_THRESHOLD) Color.BLACK else Color.WHITE
 
         /** Relative luminance, 0..1. */
         fun luminance(color: Color): Float {

@@ -229,8 +229,9 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     outside the quadrant clip and is dropped, the frame ends without that side at the freeze line
     (intentionally), does not leak into the neighbouring quadrant and does not flicker while
     scrolling. The former bold 3 px active-cell stroke in `paintCell` is gone, so there is no
-    inner outline around the active cell; there is no fill handle. The 1 px `accent` frames of a
-    header selection are unchanged;
+    inner outline around the active cell; there is no fill handle. A selected header band carries
+    no frame any more: the 1 px `accent` range frames were removed and the solid
+    `headerSelectionBackground` fill with the inverted label is the only marker;
   - row and column headers are drawn in the plain platform label font
     (`XlsGridComponent.headerFont()` is `UIUtil.getLabelFont()`) with desktop text antialiasing
     (`GraphicsUtil.setupAntialiasing` in `XlsRowHeader`/`XlsColumnHeader.paintComponent` - the
@@ -238,13 +239,26 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     crisp; do not use the deprecated `UIUtil.applyRenderingHints`). Synthetic bold is
     deliberately not requested: the JBR `Inter` family has no Bold face, so
     `deriveFont(Font.BOLD)` only thickened the strokes artificially; the metrics and geometry
-    (`headerHeight`, `rowHeaderWidth`) did not change. Header labels use `headerForeground` even
-    when the row/column is selected, and `accent` is reserved for the spare "+"; the
-    `headerSelection` fill and accent frames of a header selection are unchanged. The virtual
-    spare row/column shows a centered accent "+" instead of its number/letter
-    (`rowHeaderLabel`/`columnHeaderLabel`). At the container limit the last row/column is real, so
-    the number/letter comes back and the "+" is not drawn. Read-only views and the diff never
-    show the marker;
+    (`headerHeight`, `rowHeaderWidth`) did not change. A selected header band is painted as in
+    Excel: one solid fill of `theme.headerSelectionBackground` over the whole band, both for a
+    `HeaderSelection` range and for the row/column span of a plain cell selection (the
+    `XlsHeaders` branches are not split), with the inverted label from the file-level
+    `headerLabelColor(theme, selected, spare)`: selected -> `headerSelectionForeground` (the
+    spare "+" included), unselected spare -> `accent`, otherwise `headerForeground`.
+    `headerSelectionBackground` is `blend(accent, Color.BLACK, 0.18)` (`HEADER_SELECTION_SHADE`,
+    private) and does not depend on `originalColors`, so in the "use Excel colors" mode the blue
+    stays visible on the light grey header background; `headerSelectionForeground` comes from the
+    public companion `XlsTheme.headerSelectionText(background)`: white when the relative
+    luminance is at most `0.55f` (`HEADER_SELECTION_TEXT_THRESHOLD`) - the standard accent - and
+    black for an anomalously light accent. The old `headerSelection` token (alpha 110) is gone.
+    There is no accent frame around a header range any more, and internal separators inside a
+    selected band are not drawn (the existing `if (!selected) gridLine` keeps the line of the
+    unselected neighbour). Diff markers (dot, gap line) and the paint order are unchanged: fill ->
+    label and markers -> `paintFreezeBoundary` -> separator -> `paintResizeGuide`, so the freeze
+    boundary and the resize guide stay on top of the fill. The virtual spare row/column shows a
+    centered accent "+" instead of its number/letter (`rowHeaderLabel`/`columnHeaderLabel`). At
+    the container limit the last row/column is real, so the number/letter comes back and the "+"
+    is not drawn. Read-only views and the diff never show the marker;
   - the `▲▼◀▶` navigation pad is one 2×2 block without gaps (50×50, four 25×25 cells);
   - diff markers: yellow = changed, green = added, red = deleted;
   - outlines only on changed cells; added/deleted rows and columns get hatched fill, not outlines;
@@ -293,9 +307,20 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
     `setSheet`, `updateSheet`, `updateCellValues` when the size changes) clears the header
     selection; `updateCellValues` keeps it when the sheet size is unchanged. A header press
     commits a pending cell edit first and does nothing when the edit cannot be committed. The
-    headers of the selected axis are highlighted, with a 1px accent frame around the outer
-    edges of every contiguous range; the grid paints each range's band as selected, and the
-    headers of the other axis are not highlighted. `XlsMergePanel` sets
+    headers of the selected axis are highlighted with a solid `headerSelectionBackground` fill
+    and an inverted `headerSelectionForeground` label (no accent frame) - the same Excel-like
+    marker the row/column span of a plain cell block gets; the grid paints each range's band as
+    selected, including the spare row/column when it is part of the selection, and the headers of
+    the other axis are not highlighted. When the whole sheet is selected (`selectAllCells`: no
+    header selection and `selection` covers `0 until rowCount` x `0 until colCount` of the shown
+    model, the spare trailing line of a padded sheet included) the corner is filled with
+    `headerSelectionBackground`, as in Excel (`XlsCorner.wholeSheetSelected`) while
+    `headerSelectionEnabled` is on; a 1x1 sheet is indistinguishable from a single selected
+    cell, and the merge panes are not affected - the corner highlight is part of the
+    header-selection contract and stays off there (`headerSelectionEnabled` false).
+    `XlsEditorPanel.updateStatus` repaints `chrome.corner` and `XlsDiffPanel.updateStatus`
+    repaints `leftCorner`/`rightCorner` next to the headers, because the corner can change colour
+    on a selection change alone. `XlsMergePanel` sets
     `grid.headerSelectionEnabled = false` (with it off the header presses and `selectAllCells`
     are no-ops and `selectRow`/`selectColumn` leave the header selection unset): the merge
     resolves per cell and mirrors one selection across four panes, which is a separate design.
@@ -523,9 +548,9 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
                                diff tint/outlines, search tints, filler hatching, selection,
                                header multi-selection, line resize drag + guide, cell editor)
          XlsClipboard          clipboard flavors: rich block, HTML table (CF_HTML), TSV text
-         XlsHeaders            row/column headers, multi-selection drag/shift/toggle and
-                               accent range frames, border resize drag/hover cursor/guide,
-                               marker dots, tab colors
+         XlsHeaders            row/column headers, multi-selection drag/shift/toggle, selection
+                               fill + inverted labels (`headerLabelColor`), corner whole-sheet
+                               fill, border resize drag/hover cursor/guide, marker dots, tab colors
          XlsSheetTabs          sheet tabs with dots, inline rename and the trailing "+" tab
          XlsNavPad             hand-drawn 2x2 navigation pad
          XlsToolbarButton      flat header button with hover/pressed feedback
@@ -537,7 +562,9 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
                                `menuMask+G`; the sheet navigation strokes (`sheetStrokes`,
                                `Ctrl+PgDn`/`Ctrl+PgUp`) are reserved by default (`reserved`
                                in `forMenuMask`) and dropped from every derived binding
-         XlsTheme              IDE-theme colors, "Excel colors", diff colors, search colors
+         XlsTheme              IDE-theme colors, "Excel colors", diff colors, search colors,
+                               header selection tokens (`headerSelectionBackground`/
+                               `headerSelectionForeground`, `headerSelectionText`)
 editor/  XlsFileEditorProvider, XlsFileEditor, XlsEditorState
          XlsEditorPanel         thin coordinator: callback wiring, refresh/status/action updates,
                                 dispose order, view-preserving refreshAfterResize/
@@ -786,7 +813,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 814 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 850 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
@@ -823,7 +850,20 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   plain, single-range and multi-range selections, packed copy blocks and the copy-range limit,
   right-click inside/outside a selected row) and `HeaderMouseInputTest` (synthetic mouse events
   on row and column headers: press, drag, release, lost release on exit, Shift/Ctrl/Meta, Alt and
-  non-left clicks ignored, corner, disabled mode, `copySelectionFrom`).
+  non-left clicks ignored, corner, disabled mode, `copySelectionFrom`). Header selection look:
+  `HeaderSelectionThemeTest` (5 cases: `headerSelectionBackground` is `blend(accent, BLACK, 0.18)`
+  in the default and in the "Excel colors" theme, the standard accent keeps the white label,
+  `headerSelectionText` flips black/white at the 0.55 luminance threshold, and the four
+  `headerLabelColor(selected, spare)` combinations) and `HeaderSelectionRenderTest` (14 offscreen
+  cases: solid fill + inverted label for a single-row range and multi-range, column range with
+  the separator on top, selected header labels inverted while unselected ones keep
+  `headerForeground`, a plain cell block highlighting its row/column span when
+  `headerSelection == null`, the spare row/column inverted when selected and keeping the accent
+  "+" otherwise, the freeze boundary staying over the fill, disabled header selection painting
+  no highlight and leaving the corner plain even at a whole-sheet selection, the "Excel colors"
+  theme, select-all filling every band and the corner, the same on a padded sheet with the spare
+  line included, a single cell leaving the corner plain, and one corner instance repainting
+  between a plain and a whole-sheet selection).
   Search tests: `WorkbookSearchTest` (displayed text of
   numbers, dates, booleans and formula results, the case flag for Latin and Cyrillic, hidden
   rows/columns and hidden sheets, the match limit and truncation, a result that fills the limit
