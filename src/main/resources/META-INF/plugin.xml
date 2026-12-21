@@ -15,7 +15,7 @@
         workbook files outside version control.</p>
     ]]></description>
 
-    <idea-version since-build="252"/>
+    <idea-version since-build="251"/>
 
     <depends>com.intellij.modules.platform</depends>
 

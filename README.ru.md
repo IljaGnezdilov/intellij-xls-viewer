@@ -5,7 +5,7 @@
 [![JetBrains Marketplace](https://img.shields.io/badge/Marketplace-XLS%20Viewer-blue?logo=jetbrains)](https://plugins.jetbrains.com/plugin/36262-xls-viewer)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Плагин для IntelliJ IDEA **2025.2+ (build 252)**: просмотр книг Excel — старых
+Плагин для IntelliJ IDEA **2025.1+ (build 251)**: просмотр книг Excel — старых
 `.xls` (BIFF8) и современных `.xlsx` — с отображением форматирования так, как его показывает
 сам Excel, простое редактирование значений ячеек, копирование и вставка с форматированием,
 работа со строками и столбцами, сравнение двух книг
@@ -35,7 +35,7 @@
 2. **Settings → Plugins → ⚙ → Install Plugin from Disk…** → выбрать архив.
 3. Перезапустить IDE.
 
-Один и тот же архив подходит для IntelliJ IDEA 2025.2–2026.3 и новее.
+Один и тот же архив подходит для IntelliJ IDEA 2025.1–2026.3 и новее.
 
 Лицензия — [MIT](LICENSE), сторонние библиотеки — [THIRD-PARTY.md](THIRD-PARTY.md).
 
@@ -490,15 +490,15 @@ git lfs pull
 
 ## Сборка и установка
 
-Требуется IntelliJ IDEA **2025.2+ (build 252)**. Артефакт собирается против 2025.2, поэтому
-один архив работает на 2025.2–2026.3 и новее. Для компиляции нужен JDK 25, но байткод
-намеренно **Java 21**: 2025.2–2026.1 работают на JBR 21 и не смогут загрузить классы Java 25.
+Требуется IntelliJ IDEA **2025.1+ (build 251)**. Артефакт собирается против 2025.1, поэтому
+один архив работает на 2025.1–2026.3 и новее. Для компиляции нужен JDK 25, но байткод
+намеренно **Java 21**: 2025.1–2026.1 работают на JBR 21 и не смогут загрузить классы Java 25.
 
-Дистрибутив 2025.2 (около 1.3 ГБ) скачивает IntelliJ Platform Gradle Plugin при первой сборке,
+Дистрибутив 2025.1 (около 1.3 ГБ) скачивает IntelliJ Platform Gradle Plugin при первой сборке,
 ставить IDE вручную не нужно.
 
 ```bash
-# релизная сборка: компиляция против 2025.2, минимальной поддерживаемой версии
+# релизная сборка: компиляция против 2025.1, минимальной поддерживаемой версии
 gradlew clean build buildPlugin
 
 # повседневная разработка против локально установленной IDE
@@ -514,6 +514,7 @@ gradlew -PtargetIde=local "-PidePath=<путь к IntelliJ IDEA>" runIde
 
 ```powershell
 .\install-plugin.ps1                                    # новая локальная IDE (2026.3)
+.\install-plugin.ps1 -IdeConfigName IntelliJIdea2025.1  # 2025.1
 .\install-plugin.ps1 -IdeConfigName IntelliJIdea2025.2  # 2025.2
 .\install-plugin.ps1 -IdeConfigName IntelliJIdea2026.2  # 2026.2
 ```

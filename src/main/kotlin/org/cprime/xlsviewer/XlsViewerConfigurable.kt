@@ -53,7 +53,7 @@ class XlsViewerConfigurable : SearchableConfigurable {
 
     init {
         // `SimpleListCellRenderer.create` is deprecated for removal in 2026.2+; the Kotlin UI DSL
-        // renderer exists since 2025.2 and paints the selection the way the platform does.
+        // renderer is available in 2025.1 as well and paints the selection the way the platform does.
         closeAction.renderer = textListCellRenderer<CloseAction> { action ->
             XlsViewerBundle.message("settings.closeAction.${action.name}")
         }

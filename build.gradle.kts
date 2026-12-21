@@ -12,11 +12,11 @@ plugins {
 }
 
 group = "org.cprime"
-version = "1.5.0"
+version = "1.6.0"
 
 /**
  * IDE used to compile against. The release artifact is built against the oldest supported
- * IDE (2025.2, build 252) so that one jar works on 2025.2 through 2026.3 and newer:
+ * IDE (2025.1, build 251) so that one jar works on 2025.1 through 2026.3 and newer:
  *
  *   gradlew clean build buildPlugin
  *
@@ -24,7 +24,7 @@ version = "1.5.0"
  * `-PtargetIde=local` builds against the locally installed IDE selected by `-PidePath`
  * instead, which is handy for day-to-day development against the current release.
  */
-val targetIde: String = providers.gradleProperty("targetIde").getOrElse("2025.2")
+val targetIde: String = providers.gradleProperty("targetIde").getOrElse("2025.1")
 
 /**
  * IntelliJ IDEA Community is not published for 2025.3 and newer; those releases ship as the
@@ -75,7 +75,7 @@ dependencies {
 }
 
 kotlin {
-    // JDK 25 compiles the code; the class files must stay at 21. IntelliJ 2025.2-2026.1 run on
+    // JDK 25 compiles the code; the class files must stay at 21. IntelliJ 2025.1-2026.1 run on
     // JBR 21, so a 25 target would fail there with UnsupportedClassVersionError. 2026.2+ is the
     // first platform on Java 25, and 21 bytecode runs there as well.
     jvmToolchain(25)
@@ -155,31 +155,19 @@ intellijPlatform {
               unsaved edits are never lost</li>
               <li>one switch in Settings | Tools | XLS Viewer turns the merge off</li>
             </ul>
-            <p>Requires IntelliJ IDEA 2025.2 or newer.
+            <p>Requires IntelliJ IDEA 2025.1 or newer.
             Source code and issue tracker: <a href="https://github.com/IljaGnezdilov/intellij-xls-viewer">GitHub</a>.
             Licensed under MIT.</p>
         """.trimIndent()
 
         changeNotes = """
             <ul>
-              <li><b>Resize rows and columns in the editor</b>: drag a row or column header border,
-              or use "Row height&#8230;" / "Column width&#8230;" and "Reset" in the header menu.
-              A header multi-selection of rows or columns is resized in one step, undo and redo
-              work, and both <code>.xls</code> and <code>.xlsx</code> files keep the new sizes.</li>
-              <li><b>Freeze panes in the editor</b>: right-click a cell and choose "Freeze" to keep
-              the rows above it and the columns to its left in view; "Unfreeze" at <code>A1</code>
-              removes the freeze. The frozen area is separated by a boundary line in the grid and
-              the headers, and the freeze is saved to the workbook.</li>
-              <li><b>Row and column multi-selection</b>: click a row or column header, drag to
-              extend, <code>Shift</code>+click to span from the anchor, <code>Ctrl</code>/&#8984;+click
-              to add or remove lines, or click the corner to select the whole sheet. Clearing,
-              deleting and reverting in the diff act on the whole selection as one undo step.</li>
-              <li><b>New look</b>: the selection frame is drawn outside the selected block and the
-              active cell gets the same frame; selected headers and sheet tabs use a solid
-              accent-derived fill with inverted text; diff and merge marks form one 2 px contour per
-              area with dashed internal borders between cells of the same mark.</li>
-              <li>The sheet tab strip scrolls with the mouse wheel in the natural direction.</li>
-              <li>Requires IntelliJ IDEA 2025.2 or newer.</li>
+              <li><b>Supports IntelliJ IDEA 2025.1</b>: the minimum supported IDE is now
+              2025.1 (build 251). The same archive runs on 2025.1 through 2026.3 and newer
+              and is verified on 2025.1, 2025.2, 2026.2 and 2026.3.</li>
+              <li>No behaviour changes: viewing, editing, diff, revert and the workbook merge
+              are the same as in 1.5.0.</li>
+              <li>Requires IntelliJ IDEA 2025.1 or newer.</li>
             </ul>
         """.trimIndent()
 
@@ -190,7 +178,7 @@ intellijPlatform {
         }
 
         ideaVersion {
-            sinceBuild = "252"
+            sinceBuild = "251"
         }
     }
 
@@ -201,9 +189,11 @@ intellijPlatform {
     }
 
     pluginVerification {
-        // Check both ends of the supported range plus the current release. The compile target is
-        // 2025.2, so verifying it proves the artifact is binary compatible with the minimum.
+        // Check both ends of the supported range plus the previous minimum (2025.2) and the
+        // previous release (2026.2). The compile target is 2025.1, so verifying it proves the
+        // artifact is binary compatible with the minimum.
         ides {
+            create(IntelliJPlatformType.IntellijIdeaCommunity, "2025.1")
             create(IntelliJPlatformType.IntellijIdeaCommunity, "2025.2")
             create(IntelliJPlatformType.IntellijIdea, "2026.2")
             create(IntelliJPlatformType.IntellijIdea, "2026.3")
@@ -255,7 +245,7 @@ tasks {
         compilerOptions {
             freeCompilerArgs.add("-Xjsr305=strict")
             jvmTarget.set(JvmTarget.JVM_21)
-            // 2025.2 bundles Kotlin stdlib 2.1.20 and the stdlib is not packaged with the plugin.
+            // 2025.1 bundles Kotlin stdlib 2.1.10 and the stdlib is not packaged with the plugin.
             // Pinning the language/API level keeps the compiler from emitting calls to newer stdlib
             // declarations that would only fail at runtime on the oldest supported IDE.
             languageVersion.set(KotlinVersion.KOTLIN_2_1)

@@ -5,7 +5,7 @@
 [![JetBrains Marketplace](https://img.shields.io/badge/Marketplace-XLS%20Viewer-blue?logo=jetbrains)](https://plugins.jetbrains.com/plugin/36262-xls-viewer)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Plugin for IntelliJ IDEA **2025.2+ (build 252)**: views Excel workbooks —
+Plugin for IntelliJ IDEA **2025.1+ (build 251)**: views Excel workbooks —
 legacy `.xls` (BIFF8) and modern `.xlsx` — renders the formatting the way Excel
 shows it, provides lightweight editing of cell values, copy/paste with cell
 formatting and row/column editing, compares two workbooks in a diff view
@@ -34,7 +34,7 @@ Install → restart the IDE. Plugin page —
 2. **Settings → Plugins → ⚙ → Install Plugin from Disk…** → select the archive.
 3. Restart the IDE.
 
-The same archive works on IntelliJ IDEA 2025.2 through 2026.3 and newer.
+The same archive works on IntelliJ IDEA 2025.1 through 2026.3 and newer.
 
 License — [MIT](LICENSE), third-party libraries — [THIRD-PARTY.md](THIRD-PARTY.md).
 
@@ -487,16 +487,16 @@ incoming file.
 
 ## Build and installation
 
-Requires IntelliJ IDEA **2025.2+ (build 252)**. The artifact is compiled against
-2025.2, so one archive runs on 2025.2 through 2026.3 and newer. Compilation
-needs JDK 25, but the bytecode is deliberately **Java 21**: 2025.2–2026.1 run on
+Requires IntelliJ IDEA **2025.1+ (build 251)**. The artifact is compiled against
+2025.1, so one archive runs on 2025.1 through 2026.3 and newer. Compilation
+needs JDK 25, but the bytecode is deliberately **Java 21**: 2025.1–2026.1 run on
 JBR 21 and cannot load Java 25 classes.
 
-The IntelliJ Platform Gradle Plugin downloads the 2025.2 IDE on the first build
+The IntelliJ Platform Gradle Plugin downloads the 2025.1 IDE on the first build
 (~1.3 GB), no manual IDE installation is needed.
 
 ```bash
-# release build: compiles against 2025.2, the minimum supported version
+# release build: compiles against 2025.1, the minimum supported version
 gradlew clean build buildPlugin
 
 # day-to-day development against the locally installed IDE instead
@@ -512,6 +512,7 @@ Local installation without a dialog (the IDE must be closed):
 
 ```powershell
 .\install-plugin.ps1                                    # newest local IDE (2026.3)
+.\install-plugin.ps1 -IdeConfigName IntelliJIdea2025.1  # 2025.1
 .\install-plugin.ps1 -IdeConfigName IntelliJIdea2025.2  # 2025.2
 .\install-plugin.ps1 -IdeConfigName IntelliJIdea2026.2  # 2026.2
 ```

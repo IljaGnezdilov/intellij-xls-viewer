@@ -11,7 +11,7 @@ Excel workbooks - legacy `.xls` (BIFF8) and modern `.xlsx` (OOXML) - with lightw
 cell values, rows/columns and worksheets, a two-workbook diff that is picked up by the
 platform diff view for Git and file comparisons, and a three-way cell merge of workbooks that
 serves as the VCS conflict resolver and as a standalone `Tools | Merge Workbooks…` command. One
-artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2026.3 and newer.
+artifact serves IntelliJ IDEA 2025.1+ (`since-build=251`), i.e. 2025.1 through 2026.3 and newer.
 
 ## Non-negotiable constraints
 
@@ -194,14 +194,14 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
   `XlsDiffToolRegistrar`; do not reintroduce `com.intellij.diff.impl.DiffToolSubstitutor`
   or `ApplicationInitializedListener`.
 - Do not rename the plugin id, the `org.cprime.xlsviewer` package or the vendor metadata.
-- Releases must stay compatible with **build 252**: compile against the 2025.2 IDE.
-- **Bytecode target is Java 21, never 25.** 2025.2–2026.1 run on JBR 21; Java 25 classes fail
+- Releases must stay compatible with **build 251**: compile against the 2025.1 IDE.
+- **Bytecode target is Java 21, never 25.** 2025.1–2026.1 run on JBR 21; Java 25 classes fail
   there with `UnsupportedClassVersionError` before any plugin code runs. JDK 25 is only the
   compiler (`jvmToolchain(25)` + `jvmTarget = JVM_21`). The Verifier catches this only because
-  2025.2 is in its matrix — do not drop it.
+  the oldest IDE (JBR 21) is in its matrix — do not drop the 2025.1 target.
 - **Kotlin API level is pinned to 2.1** (`apiVersion`/`languageVersion` on `compileKotlin`):
-  2025.2 bundles stdlib 2.1.20 and the stdlib is not packaged with the plugin. Raising it
-  without raising the supported IDE range breaks 2025.2 at runtime with `NoSuchMethodError`.
+  2025.1 bundles stdlib 2.1.10 and the stdlib is not packaged with the plugin. Raising it
+  without raising the supported IDE range breaks 2025.1 at runtime with `NoSuchMethodError`.
 - UI invariants that were fixed deliberately:
   - the selection frame is an outside frame: a fixed 2 screen pixel band
     (`SELECTION_FRAME_WIDTH = 2`, never scaled by zoom) occupying the pixels directly outside
@@ -532,7 +532,7 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
 - JDK 25 (`jvmToolchain(25)`) compiling to Java 21 bytecode; Gradle wrapper 9.4.1;
   IntelliJ Platform Gradle Plugin 2.20.1; Kotlin 2.4.21 (language/API 2.1); Apache POI 5.5.1
   (`poi` for HSSF plus `poi-ooxml`/`xmlbeans` for XSSF).
-- By default the build targets the **downloaded 2025.2** (build 252) distribution, so the
+- By default the build targets the **downloaded 2025.1** (build 251) distribution, so the
   artifact is binary compatible with every supported IDE. `-PtargetIde=local` switches to the
   locally installed IDE behind `-PidePath` (default
   `D:/Program Files/JetBrains/Toolbox2/IntelliJ IDEA Community Edition`) for the dev loop.
@@ -547,16 +547,16 @@ artifact serves IntelliJ IDEA 2025.2+ (`since-build=252`), i.e. 2025.2 through 2
 | Compile | `.\gradlew.bat compileKotlin` |
 | All tests | `.\gradlew.bat test` |
 | One test | `.\gradlew.bat test --tests "org.cprime.xlsviewer.diff.SheetDifferTest"` |
-| Release build (2025.2, default) | `.\gradlew.bat clean build buildPlugin` |
+| Release build (2025.1, default) | `.\gradlew.bat clean build buildPlugin` |
 | Dev build against the local IDE | `.\gradlew.bat -PtargetIde=local buildPlugin` |
-| Plugin Verifier (2025.2, 2026.2, 2026.3) | `.\gradlew.bat verifyPlugin` |
+| Plugin Verifier (2025.1, 2025.2, 2026.2, 2026.3) | `.\gradlew.bat verifyPlugin` |
 | Metadata/structure checks | `.\gradlew.bat verifyPluginStructure verifyPluginProjectConfiguration` |
 | Sandbox with a demo file | `.\gradlew.bat runIde -Psample=build/samples/formatting.xls` |
 | Regenerate demo workbooks | `.\gradlew.bat generateSamples` |
 
 Quote the `-PidePath` argument in PowerShell: the path contains spaces. The first build against
-2025.2 downloads that distribution (~1.3 GB); the Verifier downloads 2026.2 and 2026.3 as well.
-Artifact: `build/distributions/xls-viewer-<version>.zip`.
+2025.1 downloads that distribution (~1.3 GB); the Verifier downloads 2025.2, 2026.2 and 2026.3
+as well. Artifact: `build/distributions/xls-viewer-<version>.zip`.
 
 ## Source map
 
@@ -1141,8 +1141,8 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 Only when explicitly asked to release:
 
 1. Bump `version`, write `changeNotes` in `build.gradle.kts`.
-2. Release build against 2025.2 (the default command); tests must be green.
-3. `verifyPlugin` against 2025.2, 2026.2 and 2026.3 (configured in `pluginVerification`).
+2. Release build against 2025.1 (the default command); tests must be green.
+3. `verifyPlugin` against 2025.1, 2025.2, 2026.2 and 2026.3 (configured in `pluginVerification`).
    Requirements: **Compatible, 0 internal API usages, 0 deprecated API usages**. Three
    experimental API usages are expected and reported: two from `VirtualFilePreCloseCheck`
    (the tab-close Save/Discard prompt) and one reference to `LightEditCompatible` from
@@ -1181,12 +1181,12 @@ Only when explicitly asked to release:
   build failed with "inputDirectory ... doesn't exist" as soon as the settings page was added.
 - `kotlin.stdlib.default.dependency=false` — the Kotlin stdlib ships with the platform; never
   bundle a second copy.
-- `idea-version since-build="252"` is set explicitly. Removing it would default to the major of
+- `idea-version since-build="251"` is set explicitly. Removing it would default to the major of
   the build IDE (263 when building against 2026.3) and silently drop every older IDE.
-- Java target 21 and Kotlin API 2.1 are the floor set by 2025.2 (JBR 21, stdlib 2.1.20). Kotlin
+- Java target 21 and Kotlin API 2.1 are the floor set by 2025.1 (JBR 21, stdlib 2.1.10). Kotlin
   warns that language version 2.1 is deprecated; that warning is expected here and can only be
   removed by raising the minimum IDE. Do not silence it by bumping the version.
-- Compiling against 2025.2 is what guarantees binary compatibility; `-PtargetIde=local` builds
+- Compiling against 2025.1 is what guarantees binary compatibility; `-PtargetIde=local` builds
   are for the dev loop only and must never be published.
 - The configuration cache is disabled for the platform plugin; do not enable it blindly.
 - OOXML theme references are resolved by POI for fills and fonts
