@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "org.cprime"
-version = "1.6.0"
+version = "1.6.1"
 
 /**
  * IDE used to compile against. The release artifact is built against the oldest supported
@@ -162,11 +162,15 @@ intellijPlatform {
 
         changeNotes = """
             <ul>
-              <li><b>Supports IntelliJ IDEA 2025.1</b>: the minimum supported IDE is now
-              2025.1 (build 251). The same archive runs on 2025.1 through 2026.3 and newer
-              and is verified on 2025.1, 2025.2, 2026.2 and 2026.3.</li>
-              <li>No behaviour changes: viewing, editing, diff, revert and the workbook merge
-              are the same as in 1.5.0.</li>
+              <li><b>Ctrl+Z in the editor grid undoes the workbook edit again</b>: with focus
+              in the grid, Undo and Redo now always apply to the workbook edits, even while
+              the IDE has a pending global undo (for example, a file deleted by an IDE
+              command), where the platform's undo-confirmation dialog could take Ctrl+Z
+              over before.</li>
+              <li>The in-place cell editor keeps its own undo, and focus outside the grid
+              keeps the platform behaviour.</li>
+              <li>No other behaviour changes: viewing, editing, diff, revert and the workbook
+              merge are the same as in 1.6.0.</li>
               <li>Requires IntelliJ IDEA 2025.1 or newer.</li>
             </ul>
         """.trimIndent()
