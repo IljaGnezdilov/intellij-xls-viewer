@@ -98,7 +98,7 @@ class XlsMergeToolTest : BasePlatformTestCase() {
             assertNull(viewer.getResolveAction(MergeResult.CANCEL))
             assertNotNull(viewer.getResolveAction(MergeResult.RESOLVED))
 
-            val panel = viewer.component as XlsMergePanel
+            val panel = viewer.getComponent() as XlsMergePanel
             PlatformTestUtil.waitWithEventsDispatching(
                 { "the merge panel was not loaded" },
                 { panel.isLoadedForTests() },
@@ -119,7 +119,7 @@ class XlsMergeToolTest : BasePlatformTestCase() {
         val file = myFixture.tempDirFixture.createFile("dispose.xls")
         val request = TestMergeRequest(listOf(baseWorkbook(), baseWorkbook(), baseWorkbook()), TestFileContent(file))
         val viewer = XlsMergeTool().createComponent(TestMergeContext(project), request)
-        val panel = viewer.component as XlsMergePanel
+        val panel = viewer.getComponent() as XlsMergePanel
         PlatformTestUtil.waitWithEventsDispatching(
             { "the merge panel was not loaded" },
             { panel.isLoadedForTests() },

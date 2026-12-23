@@ -324,6 +324,12 @@ class XlsGridComponent : JComponent(), Scrollable {
     /** Strokes the find binding currently occupies; empty while no owner listens. */
     private var findStrokes: List<KeyStroke> = emptyList()
 
+    /** Undo strokes of the last [installKeyBindings]; read by [consumeUndoRedoKey]. */
+    private var undoStrokes: List<KeyStroke> = emptyList()
+
+    /** Redo strokes of the last [installKeyBindings]; read by [consumeUndoRedoKey]. */
+    private var redoStrokes: List<KeyStroke> = emptyList()
+
     val isEditing: Boolean get() = cellEditor.isVisible
 
     init {
@@ -1436,6 +1442,8 @@ class XlsGridComponent : JComponent(), Scrollable {
         for (stroke in shortcutStrokes) inputMap.remove(stroke)
         shortcutStrokes.clear()
 
+        undoStrokes = bindings.undo
+        redoStrokes = bindings.redo
         bindStrokes("xls-undo", bindings.undo) { if (!isEditing) onUndo?.invoke() }
         bindStrokes("xls-redo", bindings.redo) { if (!isEditing) onRedo?.invoke() }
         bindStrokes("xls-copy", bindings.copy) { copySelection() }
@@ -1453,6 +1461,39 @@ class XlsGridComponent : JComponent(), Scrollable {
         if (onFind != null) {
             findStrokes = bindings.find
             bindStrokes("xls-find", bindings.find) { if (!isEditing) onFind?.invoke() }
+        }
+    }
+
+    /**
+     * Consumes the grid's undo/redo keystrokes before the IDE keymap dispatcher sees them.
+     *
+     * The IDE keymap dispatcher runs `$Undo`/`$Redo` before the key reaches the input map of
+     * this grid whenever `UndoManager` holds any global undo group - for example `FileUndoProvider`
+     * records a deleted file as a `GlobalUndoableAction` in the project's global stack, and
+     * `isUndoAvailable(FileEditor)` for our document-less `XlsFileEditor` then falls back onto
+     * the global stack and shows a confirmation dialog instead of undoing the workbook edit.
+     *
+     * Called by the application-level `XlsUndoKeyDispatcher` (registered through
+     * `com.intellij.ideEventQueueDispatcher`) on the EDT, ahead of the keymap dispatcher; a
+     * `true` result consumes the event. An undo (redo) stroke calls [onUndo] ([onRedo]) and is
+     * consumed even when the callback is null - a diff or merge grid without the callback and a
+     * read-only / non-undoable session must not hand the key to the platform's `$Undo` with its
+     * dialog either. A non-matching event, a non-key-pressed event and an open in-place cell
+     * editor (which undoes its own typing) return `false`.
+     */
+    internal fun consumeUndoRedoKey(e: KeyEvent): Boolean {
+        if (e.id != KeyEvent.KEY_PRESSED || isEditing) return false
+        val stroke = KeyStroke.getKeyStrokeForEvent(e) ?: return false
+        return when {
+            stroke in undoStrokes -> {
+                onUndo?.invoke()
+                true
+            }
+            stroke in redoStrokes -> {
+                onRedo?.invoke()
+                true
+            }
+            else -> false
         }
     }
 

@@ -623,7 +623,21 @@ ui/      GridGeometry          prefix sums + binary search for hit testing
                                macOS-aware; goto uses the string id `GotoLine`, fallback
                                `menuMask+G`; the sheet navigation strokes (`sheetStrokes`,
                                `Ctrl+PgDn`/`Ctrl+PgUp`) are reserved by default (`reserved`
-                               in `forMenuMask`) and dropped from every derived binding
+                               in `forMenuMask`) and dropped from every derived binding;
+                               `XlsGridComponent.installKeyBindings` caches the undo/redo
+                               strokes for `XlsUndoKeyDispatcher`
+         XlsUndoKeyDispatcher  application-level `IdeEventQueue.EventDispatcher` (extension
+                               point `com.intellij.ideEventQueueDispatcher`) that consumes the
+                               focused grid's undo/redo strokes before the IDE keymap
+                               dispatcher (`XlsGridComponent.consumeUndoRedoKey`, strokes
+                               cached by `installKeyBindings`), so a pending global undo (a
+                               file deleted by an IDE command) cannot turn Ctrl+Z into the
+                               platform's undo-confirmation dialog; the grid is resolved by
+                               `resolveUndoGrid` from the event component chain first and the
+                               keyboard focus owner chain second (`dispatchWithFocusOwner` is
+                               the internal seam that injects the focus owner for tests);
+                               the inline cell editor, text fields and everything outside the
+                               grid keep their own undo
          XlsTheme              IDE-theme colors, "Excel colors", diff colors, search colors,
                                header selection tokens (`headerSelectionBackground`/
                                `headerSelectionForeground`, `headerSelectionText`)
@@ -875,7 +889,7 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
 
 ## Tests and visual artifacts
 
-- 911 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
+- 928 tests, 131 of them for the merge. Plain logic tests use JUnit 5; platform tests extend
   `BasePlatformTestCase` (JUnit 4 + `testFramework(TestFrameworkType.Platform)`).
   `WorkbookParserTest` and `XlsxParserTest` build their fixtures on the fly with HSSF/XSSF; diff
   tests cover both containers and mixed `.xls` vs `.xlsx` comparisons. `DiffRevertTest` reverts a
@@ -1001,7 +1015,37 @@ it), and leave `plugin.xml` alone. `pluginConfiguration.id/name` are still requi
   edited and open it after the edit is cancelled), the field being reset by a document reload
   (a write made outside the IDE), dispose with the field open; the sheet-only asymmetry is
   covered by `GotoCellParserTest` because the fixture gives every sheet the same padded
-  extent). Merge tests:
+  extent). Undo key dispatcher tests: `XlsUndoKeyDispatcherTest` (13 cases: an undo stroke
+  invoking `onUndo` and consuming the event, both redo strokes, a stroke that is neither undo
+  nor redo not consumed, an event whose component is not the grid and has no grid focus owner
+  not consumed, `KEY_RELEASED` and `KEY_TYPED` not consumed, a grid without callbacks still
+  consuming the undo stroke, an open cell editor keeping the key, the strokes following the
+  last `installKeyBindings` call, a grid in a read-only state still consuming the stroke, an
+  event from a descendant of the grid (`JTextField` child) resolving to the grid and being
+  consumed, `resolveUndoGrid` falling back to a focus owner inside the grid (synthetic
+  container -> grid -> child hierarchy: an ancestor as the event component plus a focus owner
+  in the grid resolves the grid), and `resolveUndoGrid` returning null when neither chain
+  reaches a grid (the walk only goes up, so an ancestor component or an unrelated focus owner
+  is not consumed and `onUndo` is not called), and `dispatchWithFocusOwner` resolving the grid
+  through a non-grid event component (the event component is a container, an ancestor of the
+  grid; an injected grid focus owner consumes the undo stroke and calls `onUndo`, while a focus
+  owner outside any grid is not consumed and `onUndo` is not called)) and
+  `XlsEditorPanelTest.testGridUndoIsNotTakenByAnIdeGlobalUndo` (a real `GlobalUndoableAction`
+  recorded through `CommandProcessor` makes `UndoManager.isUndoAvailable(null)` true, and a
+  Ctrl+Z through the dispatcher undoes the workbook edit and clears the modified state),
+  `XlsEditorPanelTest.testGridUndoKeyThroughRealIdeEventQueue` (guarded by an `Assume` on the
+  AWT queue being an `IdeEventQueue`: the Ctrl+Z `KeyEvent` is dispatched through the real
+  `IdeEventQueue.dispatchEvent`, pinning the extension point path that the direct
+  `dispatch` calls miss - the cell reverts, the panel is clean and the global undo stays
+  available) and
+  `XlsEditorPanelTest.testGridUndoResolvesThroughFocusOwnerWithNonGridEventComponent` (the
+  live-IDE case made deterministic: the event component is the panel, an ancestor of the grid,
+  and the focus owner is injected directly through the internal `dispatchWithFocusOwner` seam -
+  no real focus, polling, event queue or `Assume` - so the `KeyEvent` is consumed, the cell
+  reverts, the panel is clean and the global undo stays available) and
+  `XlsUndoKeyDispatcherRegistrationTest` (a platform test: the
+  `com.intellij.ideEventQueueDispatcher` extension point exposes `XlsUndoKeyDispatcher`, pinning
+  the `plugin.xml` registration that the direct-dispatch unit tests do not cover). Merge tests:
   `MergeEngineTest` (the cell rules, sheet and line alignment, inserted/dropped sheets,
   structural conflicts, the base index of every sheet kind), `MergeWriterTest` (journal plan and
   render in both containers, values and number formats from theirs, formatting kept from
@@ -1172,6 +1216,50 @@ Only when explicitly asked to release:
   (the Windows keymap undoes with `Alt+Backspace`, while Backspace clears the selection), and
   `Ctrl+Y` is never added on macOS (`⌘Y` is QuickImplementations). Navigation keys
   (`Ctrl+Home/End`, `Ctrl+PgUp/PgDn`) stay on Control, as in Excel for Mac.
+- Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y (`⌘Z` on macOS) while the focused component is an
+  `XlsGridComponent` are consumed by `ui.XlsUndoKeyDispatcher` - registered through the
+  `com.intellij.ideEventQueueDispatcher` extension point in `plugin.xml` - before the IDE keymap
+  dispatcher. Without it `$Undo`/`$Redo` win whenever `UndoManager` holds any global undo group:
+  `FileUndoProvider` records a file deleted by an IDE command as a `GlobalUndoableAction` on the
+  project's global stack, `UndoManager.isUndoAvailable(FileEditor)` for our document-less
+  `XlsFileEditor` falls back onto it, and the user gets the platform's undo-confirmation dialog
+  instead of undoing the workbook edit. The dispatcher handles only `KEY_PRESSED` events and
+  resolves the grid with `resolveUndoGrid(e.component, focusOwner)` - the event component chain
+  first (a key event from a descendant of the grid), then the keyboard focus owner chain
+  (`KeyboardFocusManager.focusOwner`) - and matches the strokes cached by
+  `XlsGridComponent.installKeyBindings` from the same `XlsKeyBindings` as the input map. The
+  focus owner chain is the live-IDE fix, not a fallback nicety: the platform delivers a key event
+  with the frame (`IdeFrameImpl`, an ancestor of the grid) as its component even while the grid
+  holds the focus, because routing to the focused component happens only *after* the EP
+  dispatchers ran. A guard on `e.component is XlsGridComponent` never fired in a real window, so
+  Ctrl+Z fell through to `$Undo` and the undo-confirmation dialog again; resolving through
+  `focusOwner` fixes it only when the focus really is inside a grid (an editor grid, not the
+  project tree), while an event whose component chain already holds a grid still resolves there
+  first (the in-place cell editor is a descendant of the grid, and `consumeUndoRedoKey` refuses
+  while `isEditing`). Synthetic dispatcher tests that pass the grid as the event component
+  cannot see this defect - they pass on the broken guard - which is why the two platform tests
+  exist: `testGridUndoKeyThroughRealIdeEventQueue` drives the real `IdeEventQueue.dispatchEvent`
+  path with the grid as the event component and closes the event-queue blind spot, while
+  `testGridUndoResolvesThroughFocusOwnerWithNonGridEventComponent` pins the live focus-owner
+  resolution branch - a non-grid event component (the panel, an ancestor of the grid) with the
+  focus owner injected through the internal `dispatchWithFocusOwner` seam, deterministically
+  and without a real AWT focus. The inline `JTextField` cell
+  editor, the toolbar, the search and goto fields keep their own undo (a non-key event, a
+  non-`KEY_PRESSED` event, an open cell editor or a grid not reached through either chain
+  returns `false`, so the key falls through).
+  `XlsGridComponent.consumeUndoRedoKey` calls `onUndo`/`onRedo` and returns `true` even when the
+  callback is null: a diff or merge grid sets no callback at all, while a read-only editor has
+  the callback (`XlsEditorPanel.init` sets `onUndo`/`onRedo` unconditionally) and refuses the
+  edit inside `EditController.undo`/`redo` (`if (!editableNow()) return`). The stroke is
+  consumed as a no-op in both cases, because an unconsumed undo stroke falls through to the
+  platform. There is no double
+  undo - the dispatcher preempts the keymap dispatcher, and when it does not consume (another
+  stroke, an open cell editor, another component) the event follows the usual path. Never call
+  `IdeEventQueue.addDispatcher`/`removeDispatcher`: both are deprecated since 2026.2 and
+  `verifyPlugin` fails on `DEPRECATED_API_USAGES`. Do not use
+  `nonLockedIdeEventQueueDispatcher`/`NonLockedEventDispatcher` either: absent in 2025.1 (the EP
+  exists in every IDE of the matrix); moving there is a separate task for a later minimum-IDE
+  bump.
 - `buildSearchableOptions` is disabled on purpose; do not re-enable it. It is switched off twice:
   `intellijPlatform { buildSearchableOptions.set(false) }` and `matching { it.name ==
   "buildSearchableOptions" }.configureEach { enabled = false }`. The extension flag is the one that

@@ -1,13 +1,19 @@
 package org.cprime.xlsviewer.editor
 
 import com.intellij.icons.AllIcons
+import com.intellij.ide.IdeEventQueue
 import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.actionSystem.KeyboardShortcut
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.command.CommandProcessor
+import com.intellij.openapi.command.undo.DocumentReferenceManager
+import com.intellij.openapi.command.undo.GlobalUndoableAction
+import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.ide.CopyPasteManager
 import com.intellij.openapi.keymap.KeymapManager
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.intellij.testFramework.runInEdtAndWait
 import com.intellij.util.ui.JBUI
 import org.apache.poi.hssf.usermodel.HSSFWorkbook
 import org.apache.poi.ss.usermodel.Workbook
@@ -29,6 +35,8 @@ import org.cprime.xlsviewer.tools.createFormattingSample
 import org.cprime.xlsviewer.ui.XlsClipboard
 import org.cprime.xlsviewer.ui.XlsKeyBindings
 import org.cprime.xlsviewer.ui.XlsToolbarButton
+import org.cprime.xlsviewer.ui.XlsUndoKeyDispatcher
+import org.junit.Assume
 import java.awt.Component
 import java.awt.Container
 import java.awt.Dimension
@@ -770,6 +778,168 @@ class XlsEditorPanelTest : BasePlatformTestCase() {
         val inputMap = panel.gridForTests().getInputMap(JComponent.WHEN_FOCUSED)
         for (stroke in undoStrokes) {
             assertNotNull("$stroke must undo in the grid", inputMap.get(stroke))
+        }
+        panel.dispose()
+    }
+
+    fun testGridUndoIsNotTakenByAnIdeGlobalUndo() {
+        val panel = loadFormattingPanel("global-undo.xls")
+        val grid = panel.gridForTests()
+        val deleted = myFixture.tempDirFixture.createFile("deleted.txt")
+        CommandProcessor.getInstance().executeCommand(project, {
+            val ref = DocumentReferenceManager.getInstance().create(deleted)
+            UndoManager.getInstance(project).undoableActionPerformed(object : GlobalUndoableAction(ref) {
+                override fun undo() {}
+                override fun redo() {}
+            })
+        }, "Delete", null)
+        ApplicationManager.getApplication().runWriteAction {
+            assertTrue(
+                "the IDE must have a global undo pending",
+                UndoManager.getInstance(project).isUndoAvailable(null),
+            )
+        }
+
+        val before = panel.currentSessionForTests()!!.document.sheets.first().cell(0, 0)?.text
+        assertTrue(panel.editCellForTests(0, 0, "changed"))
+        assertTrue(
+            "the edit must change the cell",
+            panel.currentSessionForTests()!!.document.sheets.first().cell(0, 0)?.text != before,
+        )
+
+        grid.installKeyBindings(XlsKeyBindings.forMenuMask(InputEvent.CTRL_DOWN_MASK))
+        assertTrue(
+            XlsUndoKeyDispatcher().dispatch(
+                KeyEvent(
+                    grid,
+                    KeyEvent.KEY_PRESSED,
+                    System.currentTimeMillis(),
+                    InputEvent.CTRL_DOWN_MASK,
+                    KeyEvent.VK_Z,
+                    KeyEvent.CHAR_UNDEFINED,
+                ),
+            ),
+        )
+        assertEquals(before, panel.currentSessionForTests()!!.document.sheets.first().cell(0, 0)?.text)
+        assertFalse(panel.isModified)
+        panel.dispose()
+    }
+
+    /**
+     * Drives the undo keystroke through the real event queue instead of calling
+     * `XlsUndoKeyDispatcher.dispatch` directly, proving the extension point registration
+     * consumes the key and leaves the IDE global undo untouched.
+     */
+    fun testGridUndoKeyThroughRealIdeEventQueue() {
+        val queue = Toolkit.getDefaultToolkit().systemEventQueue
+        Assume.assumeTrue(
+            "the test AWT event queue must be an IdeEventQueue (was ${queue.javaClass.name})",
+            queue is IdeEventQueue,
+        )
+        val ideQueue = queue as IdeEventQueue
+        val panel = loadFormattingPanel("queue-undo.xls")
+        val grid = panel.gridForTests()
+        val deleted = myFixture.tempDirFixture.createFile("deleted-queue.txt")
+        CommandProcessor.getInstance().executeCommand(project, {
+            val ref = DocumentReferenceManager.getInstance().create(deleted)
+            UndoManager.getInstance(project).undoableActionPerformed(object : GlobalUndoableAction(ref) {
+                override fun undo() {}
+                override fun redo() {}
+            })
+        }, "Delete", null)
+        ApplicationManager.getApplication().runWriteAction {
+            assertTrue(
+                "the IDE must have a global undo pending",
+                UndoManager.getInstance(project).isUndoAvailable(null),
+            )
+        }
+
+        val before = panel.currentSessionForTests()!!.document.sheets.first().cell(0, 0)?.text
+        assertTrue(panel.editCellForTests(0, 0, "changed"))
+        assertTrue(
+            "the edit must change the cell",
+            panel.currentSessionForTests()!!.document.sheets.first().cell(0, 0)?.text != before,
+        )
+
+        grid.installKeyBindings(XlsKeyBindings.forMenuMask(InputEvent.CTRL_DOWN_MASK))
+        val savedUndo = grid.onUndo
+        var undoCalls = 0
+        grid.onUndo = { undoCalls++; savedUndo?.invoke() }
+        val event = KeyEvent(
+            grid,
+            KeyEvent.KEY_PRESSED,
+            System.currentTimeMillis(),
+            InputEvent.CTRL_DOWN_MASK,
+            KeyEvent.VK_Z,
+            KeyEvent.CHAR_UNDEFINED,
+        )
+        runInEdtAndWait { ideQueue.dispatchEvent(event) }
+
+        assertEquals(before, panel.currentSessionForTests()!!.document.sheets.first().cell(0, 0)?.text)
+        assertFalse(panel.isModified)
+        ApplicationManager.getApplication().runWriteAction {
+            assertTrue(
+                "the grid undo must leave the IDE global undo untouched",
+                UndoManager.getInstance(project).isUndoAvailable(null),
+            )
+        }
+        assertEquals("the event must trigger exactly one undo", 1, undoCalls)
+        panel.dispose()
+    }
+
+    /**
+     * Live-IDE regression: the platform hands the key event of Ctrl+Z with the frame as its
+     * component even while the grid holds the focus (routing to the focused component happens
+     * after the custom dispatchers ran). The dispatcher must resolve the grid through the focus
+     * owner chain instead of `e.component`, and leave the IDE global undo untouched. The focus
+     * owner is injected through the internal seam, so the case is pinned deterministically
+     * without depending on the real AWT focus of the test harness.
+     */
+    fun testGridUndoResolvesThroughFocusOwnerWithNonGridEventComponent() {
+        val panel = loadFormattingPanel("focus-undo.xls")
+        val grid = panel.gridForTests()
+        val deleted = myFixture.tempDirFixture.createFile("deleted-focus.txt")
+        CommandProcessor.getInstance().executeCommand(project, {
+            val ref = DocumentReferenceManager.getInstance().create(deleted)
+            UndoManager.getInstance(project).undoableActionPerformed(object : GlobalUndoableAction(ref) {
+                override fun undo() {}
+                override fun redo() {}
+            })
+        }, "Delete", null)
+        ApplicationManager.getApplication().runWriteAction {
+            assertTrue(
+                "the IDE must have a global undo pending",
+                UndoManager.getInstance(project).isUndoAvailable(null),
+            )
+        }
+
+        val before = panel.currentSessionForTests()!!.document.sheets.first().cell(0, 0)?.text
+        assertTrue(panel.editCellForTests(0, 0, "changed"))
+        val edited = panel.currentSessionForTests()!!.document.sheets.first().cell(0, 0)?.text
+        assertTrue("the edit must change the cell", edited != before)
+        grid.installKeyBindings(XlsKeyBindings.forMenuMask(InputEvent.CTRL_DOWN_MASK))
+
+        // The panel is an ancestor of the grid, like the frame in the live IDE.
+        val consumed = XlsUndoKeyDispatcher().dispatchWithFocusOwner(
+            KeyEvent(
+                panel,
+                KeyEvent.KEY_PRESSED,
+                System.currentTimeMillis(),
+                InputEvent.CTRL_DOWN_MASK,
+                KeyEvent.VK_Z,
+                KeyEvent.CHAR_UNDEFINED,
+            ),
+            grid,
+        )
+
+        assertTrue("the focus owner chain must resolve the grid", consumed)
+        assertEquals(before, panel.currentSessionForTests()!!.document.sheets.first().cell(0, 0)?.text)
+        assertFalse(panel.isModified)
+        ApplicationManager.getApplication().runWriteAction {
+            assertTrue(
+                "the grid undo must leave the IDE global undo untouched",
+                UndoManager.getInstance(project).isUndoAvailable(null),
+            )
         }
         panel.dispose()
     }

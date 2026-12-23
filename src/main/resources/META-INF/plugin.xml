@@ -34,6 +34,12 @@
         <!-- VCS conflict resolver for workbooks. `order="first"` puts it in front of the patch
              merge tool; the built-in BinaryMergeTool always comes last (DiffManagerImpl). -->
         <diff.merge.MergeTool implementation="org.cprime.xlsviewer.merge.XlsMergeTool" order="first"/>
+        <!-- Consumes the grid's undo/redo strokes ahead of the IDE keymap dispatcher: it runs
+             $Undo/$Redo whenever UndoManager holds a global undo group (e.g. a file deleted by an
+             IDE command), which would show the platform's confirmation dialog instead of undoing
+             the workbook edit. Not addDispatcher: deprecated since 2026.2; not
+             nonLockedIdeEventQueueDispatcher: absent in 2025.1. -->
+        <ideEventQueueDispatcher implementation="org.cprime.xlsviewer.ui.XlsUndoKeyDispatcher"/>
     </extensions>
 
     <!-- Standalone merge: Tools | Merge Workbooks… merges three workbook files outside VCS.
